@@ -220,6 +220,36 @@ COMM_POLICY: dict[str, tuple[tuple[Limit, ...], tuple[Limit, ...]]] = {
 }
 
 
+# Property-location proxy (/owner/places/*). Kept OUT of COMM_POLICY so the
+# approved M8 table stays exactly as approved; same per-user AND per-IP
+# mechanics via _apply_limits. Each call costs a paid Google request, so the
+# per-user caps bound abuse of the server key while leaving room for
+# debounced typing and a few pin adjustments.
+PLACES_POLICY: dict[str, tuple[tuple[Limit, ...], tuple[Limit, ...]]] = {
+    "places_autocomplete": (
+        (Limit("user:10m", 120, _TEN_MIN), Limit("user:day", 600, _DAY)),
+        (Limit("ip:10m", 300, _TEN_MIN),),
+    ),
+    "places_details": (
+        (Limit("user:10m", 40, _TEN_MIN), Limit("user:day", 200, _DAY)),
+        (Limit("ip:10m", 100, _TEN_MIN),),
+    ),
+    "places_reverse_geocode": (
+        (Limit("user:10m", 60, _TEN_MIN), Limit("user:day", 300, _DAY)),
+        (Limit("ip:10m", 150, _TEN_MIN),),
+    ),
+}
+
+
+def places_limit(db: Session, endpoint: str, user_id: int, request: Request) -> None:
+    """Per-user AND per-IP limits for one /owner/places/* endpoint.
+
+    Same contract as comm_limit (first statement of the route; commits the
+    session; 429 with the longest Retry-After; keys never hold request data).
+    """
+    _apply_limits(db, "places", endpoint, PLACES_POLICY, user_id, request)
+
+
 def comm_limit(db: Session, endpoint: str, user_id: int, request: Request) -> None:
     """Apply the M8 per-user AND per-IP limits for one communication endpoint.
 
@@ -229,13 +259,17 @@ def comm_limit(db: Session, endpoint: str, user_id: int, request: Request) -> No
     buckets are always counted; a 429 carries the longest Retry-After.
     Keys never contain a phone number, token or request-body value.
     """
+    _apply_limits(db, "comm", endpoint, COMM_POLICY, user_id, request)
+
+
+def _apply_limits(db: Session, prefix: str, endpoint: str, policy: dict, user_id: int, request: Request) -> None:
     if settings.COMM_RATE_LIMITS_DISABLED and not is_production():
         return  # local test suite only; production always enforces the limits
-    user_limits, ip_limits = COMM_POLICY[endpoint]
+    user_limits, ip_limits = policy[endpoint]
     blocked: list[HTTPException] = []
     for key, limits in (
-        (f"comm:{endpoint}:user:{int(user_id)}", user_limits),
-        (f"comm:{endpoint}:ip:{ip_bucket_id(request)}", ip_limits),
+        (f"{prefix}:{endpoint}:user:{int(user_id)}", user_limits),
+        (f"{prefix}:{endpoint}:ip:{ip_bucket_id(request)}", ip_limits),
     ):
         try:
             check_and_hit(db, key, limits)

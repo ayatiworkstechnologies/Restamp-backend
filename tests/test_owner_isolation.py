@@ -57,7 +57,7 @@ def _create(c, token: str, title: str | None = None, extra: dict | None = None) 
     }
     if extra:
         body.update(extra)
-    r = c.post("/owner/listings", json=body, headers=auth_header(token))
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body}, headers=auth_header(token))
     assert r.status_code == 201, r.text
     return r.json()
 

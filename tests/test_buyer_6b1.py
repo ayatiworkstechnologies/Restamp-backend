@@ -207,9 +207,10 @@ def test_no_private_info_media_and_schema(client):
     seed_listing(session, title="Nomed")
     r = c.get("/buyer/listings", params={"page_size": 100})
     allowed = {"listing_id", "title", "price_paise", "price_period", "price_display",
-               "transaction_type", "property_type", "construction_status", "description",
+               "transaction_type", "property_type", "property_subtype", "construction_status", "description",
                "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
-               "locality", "city", "pincode", "location_label", "cover_image_url"}
+               "locality", "sub_locality", "city", "district", "state", "state_code",
+               "pincode", "location_label", "cover_image_url", "photo_count"}
     for item in r.json()["items"]:
         assert set(item.keys()) <= allowed, set(item.keys()) - allowed
         blob = str(item).lower()

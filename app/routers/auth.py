@@ -7,14 +7,15 @@ Google: unknown identities NEVER auto-create (404 GOOGLE_UNKNOWN); the client
 must onboard through an approved flow before the Google identity can be linked.
 """
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from .. import schemas
-from ..config import fixed_otp_in_production, otp_display_permitted
+from ..config import demo_otp_enabled, fixed_otp_in_production, otp_display_permitted, settings
 from ..db import get_db
-from ..models import AuthIdentity, AuditLog, RefreshToken
+from ..models import AuthIdentity, AuditLog
 from ..security import (
+    DEMO_OTP_AMR,
     FIXED_OTP_AMR,
     create_access_token,
     ensure_active_user,
@@ -24,37 +25,72 @@ from ..security import (
 )
 from ..services import google as google_svc
 from ..services import capabilities, users_roles
+from ..services import demo_otp as demo_otp_service
 from ..services import otp as otp_service
-from ..services.refresh_tokens import create_refresh_token, validate_refresh_token, rotate_refresh_token, revoke_refresh_token, get_valid_refresh_token
+from ..services.refresh_tokens import (
+    create_refresh_token,
+    revoke_user_refresh_tokens,
+    rotate_refresh_token,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def _token_for(db: Session, user_id: int, amr: str | None = None) -> schemas.TokenOut:
-    # Every login path (OTP, Google) issues its token here: a suspended or
-    # closed account gets 403 "Account disabled" instead of a session.
+def _client_meta(request: Request | None) -> tuple[str | None, str | None]:
+    if request is None:
+        return None, None
+    ip = request.client.host if request.client else None
+    ua = request.headers.get("user-agent")
+    return ip, ua
+
+
+def _token_for(
+    db: Session,
+    user_id: int,
+    amr: str | None = None,
+    *,
+    request: Request | None = None,
+    refresh_token: str | None = None,
+) -> schemas.TokenOut:
+    # Every login path (OTP, Google, refresh) issues its token here: a suspended
+    # or closed account gets 403 "Account disabled" instead of a session.
     ensure_active_user(db, user_id)
+    user = users_roles.get_user(db, user_id)
     role = users_roles.get_current_role(db, user_id)
+    avail = users_roles.get_available_roles(db, user_id)
+    completed = users_roles.is_profile_completed(user)
     token, ttl = create_access_token(user_id, role, amr=amr)
+    if refresh_token is None:
+        ip, ua = _client_meta(request)
+        refresh_token, _ = create_refresh_token(
+            db, user_id, ip_address=ip, user_agent=ua
+        )
+        db.commit()
     return schemas.TokenOut(
-        access_token=token, expires_in=ttl, user_id=user_id, role=role
+        access_token=token,
+        refresh_token=refresh_token,
+        expires_in=ttl,
+        user_id=user_id,
+        role=role,
+        profile_completed=completed,
+        available_roles=avail,
     )
 
 
 @router.post("/otp/request")
-def otp_request(body: schemas.OTPRequest):
+def otp_request(body: schemas.OTPRequest, request: Request, db: Session = Depends(get_db)):
     """Request the login OTP. Indian mobiles only (schemas gate); never logged.
 
-    The simplified flow has one fixed testing code (app/services/otp.py
-    TEST_OTP): local/staging processes return it in the response as
-    `debug_code` so the login screen can show it; production with
-    RESTAMP_PRODUCTION_FIXED_OTP=1 answers the generic 200 message with NO
-    code; production/prod without the opt-in (and unset/unknown
-    RESTAMP_ENV) fail closed with a generic 503 before anything else, so no
-    OTP is ever returned there. The display guard is
-    re-checked here independently of the service: a production process
-    never puts a code in a response, whatever the service returned.
+    When RESTAMP_DEMO_OTP_ENABLED=1 is explicitly enabled, issues a time-limited,
+    attempt-capped Demo OTP strictly for approved tester phones/IPs (refusing
+    admin accounts) and labels the response explicitly as DEMO.
+
+    Otherwise, the fixed testing code (app/services/otp.py TEST_OTP) is
+    accepted in local/staging and returned as `debug_code`, or fails closed
+    with 503 in production unless RESTAMP_PRODUCTION_FIXED_OTP=1 is set.
     """
+    if demo_otp_enabled():
+        return demo_otp_service.request_demo_otp(db, body.phone, request)
     code = otp_service.request_code(body.phone)
     resp = {"message": "If the number is valid, an OTP was sent."}
     # Second, independent guard: only a local/staging process puts a code
@@ -65,7 +101,7 @@ def otp_request(body: schemas.OTPRequest):
 
 
 @router.post("/otp/verify", response_model=schemas.TokenOut)
-def otp_verify(body: schemas.OTPVerify, db: Session = Depends(get_db)):
+def otp_verify(body: schemas.OTPVerify, request: Request, db: Session = Depends(get_db)):
     """Verify the code and authenticate the requested phone account.
 
     The fixed OTP is accepted in local/staging, and in production only with
@@ -79,16 +115,21 @@ def otp_verify(body: schemas.OTPVerify, db: Session = Depends(get_db)):
     = phone), and the normal JWT/session pipeline issues the token
     (ensure_active_user + role lookup included).
     """
-    if not otp_service.verify_code(body.phone, body.code):
+    demo_mode = demo_otp_enabled()
+    if demo_mode:
+        if not demo_otp_service.verify_demo_otp(db, body.phone, body.code, request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid code"
+            )
+    elif not otp_service.verify_code(body.phone, body.code):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid code"
         )
     user = users_roles.find_user_by_identity(db, "phone", body.phone)
-    production_fixed_otp = fixed_otp_in_production()
-    if production_fixed_otp and user is not None and users_roles.is_admin(db, user.id):
-        # The published production code must never open an admin account.
-        # Same static 401 as a wrong code: the response does not reveal
-        # that the number belongs to an admin.
+    production_fixed_otp = (not demo_mode) and fixed_otp_in_production()
+    if (demo_mode or production_fixed_otp) and user is not None and users_roles.is_admin(db, user.id):
+        # Customer Demo OTP and the published production code must never open an
+        # admin account. Same static 401 as a wrong code.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid code"
         )
@@ -106,11 +147,34 @@ def otp_verify(body: schemas.OTPVerify, db: Session = Depends(get_db)):
         db.commit()
     # Production fixed-OTP sessions are marked so they can never reach
     # admin endpoints or link a Google identity (app/deps.py, google_link).
-    return _token_for(db, user.id, amr=FIXED_OTP_AMR if production_fixed_otp else None)
+    amr = DEMO_OTP_AMR if demo_mode else (FIXED_OTP_AMR if production_fixed_otp else None)
+    return _token_for(
+        db,
+        user.id,
+        amr=amr,
+        request=request,
+    )
 
 
-@router.post("/google", response_model=schemas.TokenOut)
-def google_auth(body: schemas.GoogleAuthIn, db: Session = Depends(get_db)):
+# OTP is the ONLY sign-in method (owner decision, 2026-11-25). Both Google
+# routes are refused unless RESTAMP_GOOGLE_ENABLED=1 — an explicit opt-in that
+# startup already validates (it requires a real RESTAMP_GOOGLE_CLIENT_ID and
+# refuses Google dev mode in production). Default: disabled everywhere,
+# including production (render.yaml does not set it). The check runs as a
+# route-level dependency, i.e. BEFORE authentication, Google token
+# verification or any database access, so the refusal is identical for every
+# caller and reveals nothing. Existing google rows in auth_identities are
+# left untouched (no deletion); they simply cannot be used to sign in.
+GOOGLE_SIGNIN_DISABLED = "Google sign-in is not available. Sign in with your phone number and OTP."
+
+
+def require_google_signin_enabled() -> None:
+    if not settings.GOOGLE_ENABLED:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=GOOGLE_SIGNIN_DISABLED)
+
+
+@router.post("/google", response_model=schemas.TokenOut, dependencies=[Depends(require_google_signin_enabled)])
+def google_auth(body: schemas.GoogleAuthIn, request: Request, db: Session = Depends(get_db)):
     subject = google_svc.get_verifier().verify(body.id_token)
     user = users_roles.find_user_by_identity(db, "google", subject)
     if user is None:
@@ -118,10 +182,14 @@ def google_auth(body: schemas.GoogleAuthIn, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="GOOGLE_UNKNOWN"
         )
-    return _token_for(db, user.id)
+    return _token_for(db, user.id, request=request)
 
 
-@router.post("/google/link", response_model=schemas.MeOut)
+def _me_out(db: Session, user) -> schemas.MeOut:
+    return users_roles.build_me_out(db, user)
+
+
+@router.post("/google/link", response_model=schemas.MeOut, dependencies=[Depends(require_google_signin_enabled)])
 def google_link(
     body: schemas.GoogleAuthIn,
     db: Session = Depends(get_db),
@@ -146,80 +214,68 @@ def google_link(
     subject = google_svc.get_verifier().verify(body.id_token)
     users_roles.link_identity(db, user.id, "google", subject, verified_by="google")
     db.commit()
-    providers = [
-        r.provider
-        for r in db.query(AuthIdentity).filter(AuthIdentity.user_id == user.id).all()
-    ]
-    return schemas.MeOut(
-        id=user.id,
-        display_name=user.display_name,
-        email=user.email,
-        role=users_roles.get_current_role(db, user.id),
-        providers=providers,
-        is_admin=users_roles.is_admin(db, user.id),
-        capabilities=capabilities.capabilities(db, user.id),
-    )
+    return _me_out(db, user)
 
 
 @router.get("/me", response_model=schemas.MeOut)
 def me(db: Session = Depends(get_db), user=Depends(get_current_user)):
-    providers = [
-        r.provider
-        for r in db.query(AuthIdentity).filter(AuthIdentity.user_id == user.id).all()
-    ]
-    return schemas.MeOut(
-        id=user.id,
-        display_name=user.display_name,
-        email=user.email,
-        role=users_roles.get_current_role(db, user.id),
-        providers=providers,
-        is_admin=users_roles.is_admin(db, user.id),
-        capabilities=capabilities.capabilities(db, user.id),
+    return _me_out(db, user)
+
+
+@router.post("/complete-registration", response_model=schemas.MeOut)
+def complete_registration(
+    body: schemas.CompleteRegistrationIn,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Complete first-time onboarding with required name, optional email, and
+    the single selected initial role (BUYER, OWNER, or DEALER/BROKER)."""
+    updated = users_roles.complete_registration(
+        db,
+        user.id,
+        display_name=body.display_name,
+        role=body.role,
+        email=body.email,
     )
+    db.commit()
+    db.refresh(updated)
+    return _me_out(db, updated)
 
 
 @router.post("/refresh", response_model=schemas.TokenOut)
 def refresh_access_token(
     body: schemas.RefreshTokenIn,
+    request: Request,
     db: Session = Depends(get_db),
 ):
-    """Refresh an access token using a valid refresh token.
+    """Exchange a valid refresh token for a fresh access token and rotated refresh token.
 
-    - Validates the refresh token by JTI and stored hash.
-    - Rotates the token: invalidates the old one and issues a new one.
-    - Prevents reuse of revoked/expired tokens.
-    - Returns a new access token and a new refresh token.
+    - Hashes the opaque refresh token and matches `refresh_tokens.token_hash`.
+    - Validates expiry, revocation state, and active user status.
+    - Atomically revokes the presented token and issues a new token + new JTI.
+    - Rejects expired, revoked, unknown, or replayed tokens with 401.
     """
-    from ..security import decode_token
-
-    # Decode the JWT to extract the JTI
-    try:
-        payload = decode_token(body.refresh_token)
-    except HTTPException:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
-        )
-    jti = payload.get("jti")
-    if not jti:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
-        )
-
-    # Validate the refresh token against the database
-    rt = validate_refresh_token(jti, body.token_hash, db)
-    user_id = rt.user_id
-
-    # Rotate: invalidate the old token and issue a new one
-    old_rt, new_rt = rotate_refresh_token(jti, body.token_hash, db)
-
-    # Create a new access token for the user
-    from ..security import create_access_token as _create_access_token
-    role = users_roles.get_current_role(db, user_id)
-    new_access_token, ttl = _create_access_token(user_id, role)
-
-    return schemas.TokenOut(
-        access_token=new_access_token, expires_in=ttl, user_id=user_id, role=role
+    ip, ua = _client_meta(request)
+    user_id, new_refresh_token, _ = rotate_refresh_token(
+        db,
+        body.refresh_token,
+        ip_address=ip,
+        user_agent=ua,
     )
+    if demo_otp_enabled() and not users_roles.is_admin(db, user_id):
+        amr = DEMO_OTP_AMR
+    elif fixed_otp_in_production() and not users_roles.is_admin(db, user_id):
+        amr = FIXED_OTP_AMR
+    else:
+        amr = None
+    out = _token_for(
+        db,
+        user_id,
+        amr=amr,
+        refresh_token=new_refresh_token,
+    )
+    db.commit()
+    return out
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -227,25 +283,14 @@ def logout(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    """Server-side invalidate the refresh token for the current session.
+    """Server-side invalidate the refresh token session for the current user.
 
     - Revokes ALL valid refresh tokens associated with the authenticated user.
     - Idempotent: if tokens are already revoked, no error is raised.
-    - After this call, the client's Bearer token must be discarded;
-      any subsequent refresh attempt will be rejected (access token
-      remains valid until its natural expiry).
+    - After this call, the client must discard its credentials; any subsequent
+      refresh attempt is rejected with 401.
     """
-    from ..services.refresh_tokens import revoke_refresh_token
-    from ..models import RefreshToken
-
-    # Revoke all valid (non-revoked, non-expired) refresh tokens for this user
-    db.query(RefreshToken).filter(
-        RefreshToken.user_id == user.id,
-        RefreshToken.revoked_at.is_(None),
-    ).update({"revoked_at": datetime.now(timezone.utc)}, synchronize_session=False)
-
-    # Also revoke any token that has an explicit revoked_at but was previously
-    # active, ensuring complete invalidation.
+    revoke_user_refresh_tokens(db, user.id)
     db.commit()
 
 

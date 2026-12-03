@@ -74,7 +74,7 @@ def test_client_supplied_owner_ids_are_ignored(client):
     a_id = c.get("/auth/me", headers=auth_header(token_a)).json()["id"]
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": "Spoofed owner", "transaction_type": "BUY", "property_type": "APARTMENT",
             "price_rupees": 100000, "locality": "Spoof Nagar", "city": "Chennai", "pincode": fresh_pincode(c),
             "user_id": b_id, "owner_id": b_id, "owner_user_id": b_id,

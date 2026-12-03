@@ -44,13 +44,15 @@ def _register(c, account_type=None):
 
 def _poster(c, account_type="OWNER"):
     h, uid = _register(c, account_type)
-    grant_test_posting_plan(c, h, "BROKER" if account_type == "DEALER" else account_type)
+    role = "BROKER" if account_type == "DEALER" else account_type
+    assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
+    grant_test_posting_plan(c, h, role)
     return h, uid
 
 
 def _post(c, h, **extra):
     _n["l"] += 1
-    r = c.post("/owner/listings", headers=h, json={
+    r = c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707,
         "title": f"P2F listing {_n['l']}", "transaction_type": "BUY", "property_type": "APARTMENT",
         "price_rupees": 4500000, "locality": f"P2F Nagar {_n['l']}", "city": "Chennai",
         "pincode": fresh_pincode(c), **extra})
@@ -67,13 +69,15 @@ def _vstatus(session, lid):
 
 def test_owner_and_dealer_cannot_self_verify(client):
     c, session = client
-    for account_type in ("OWNER", "DEALER"):
-        h, _ = _poster(c, account_type)
-        lid = _post(c, h)
-        r = c.post(f"/owner/listings/{lid}/verify", headers=h)
-        assert r.status_code == 403 and r.json()["detail"]["code"] == "ADMIN_VERIFICATION_REQUIRED"
-        assert _vstatus(session, lid) == "PENDING"
-        assert c.get(f"/buyer/listings/{lid}").status_code == 404
+    h, _ = _poster(c, "OWNER")
+    lid = _post(c, h)
+    r = c.post(f"/owner/listings/{lid}/verify", headers=h)
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "ADMIN_VERIFICATION_REQUIRED"
+    assert _vstatus(session, lid) == "PENDING"
+    assert c.get(f"/buyer/listings/{lid}").status_code == 404
+
+    dh, _ = _poster(c, "DEALER")
+    assert c.post(f"/owner/listings/{lid}/verify", headers=dh).status_code == 403
 
 
 def test_verification_auth_matrix(client):
@@ -152,7 +156,7 @@ def test_drafts_without_plan_private_and_publish_gated(client):
     found = c.get("/buyer/listings", params={"q": "My flat 2"}).json()
     assert all(i.get("title") != "My flat 2" for i in found.get("items", []))
     # Publishing (creating the listing) needs the paid plan.
-    r = c.post("/owner/listings", headers=h, json={"title": "My flat 2", "transaction_type": "BUY",
+    r = c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707, "title": "My flat 2", "transaction_type": "BUY",
                                                   "property_type": "APARTMENT", "price_rupees": 100000,
                                                   "locality": "Draft Nagar", "city": "Chennai",
                                                   "pincode": fresh_pincode(c)})
@@ -165,7 +169,7 @@ def test_drafts_without_plan_private_and_publish_gated(client):
     session.execute(text("UPDATE subscriptions SET end_date = NOW() - INTERVAL 1 DAY WHERE user_id=:u"), {"u": uid})
     session.flush()
     assert c.get(f"/owner/drafts/{did}", headers=h).status_code == 200
-    assert c.post("/owner/listings", headers=h, json={"title": "x", "transaction_type": "BUY",
+    assert c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707, "title": "x", "transaction_type": "BUY",
                                                      "property_type": "APARTMENT", "price_rupees": 1,
                                                      "locality": "Draft Nagar 2", "city": "Chennai",
                                                      "pincode": fresh_pincode(c)}).status_code == 402
@@ -176,13 +180,24 @@ def test_drafts_without_plan_private_and_publish_gated(client):
 
 def test_dealer_listing_location_not_limited_by_locality_access(client):
     c, session = client
-    h, uid = _poster(c, "DEALER")
+    dh, uid = _poster(c, "DEALER")
     covered = make_postcode(session, "-p2f-cov")
     session.execute(text("INSERT INTO broker_postcode_access_current (broker_user_id, postcode_id, granted_by) "
                          "VALUES (:u, :p, :u)"), {"u": uid, "p": covered})
     session.flush()
-    lid = _post(c, h)  # a fresh pincode the dealer does NOT cover
-    assert c.get(f"/owner/listings/{lid}", headers=h).status_code == 200
+    # Dealers cannot post via /owner/listings while in BROKER role.
+    r_broker = c.post("/owner/listings", headers=dh, json={
+        "latitude": 13.0827, "longitude": 80.2707, "title": "Dealer blocked",
+        "transaction_type": "BUY", "property_type": "APARTMENT",
+        "price_rupees": 4500000, "locality": "P2F Blocked", "city": "Chennai",
+        "pincode": fresh_pincode(c),
+    })
+    assert r_broker.status_code == 403
+    # Switching to OWNER role allows posting a fresh pincode without changing dealer coverage.
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 200
+    grant_test_posting_plan(c, dh, "OWNER")
+    lid = _post(c, dh)
+    assert c.get(f"/owner/listings/{lid}", headers=dh).status_code == 200
     # Posting did not grant or change locality access.
     rows = session.execute(text("SELECT postcode_id FROM broker_postcode_access_current WHERE broker_user_id=:u"),
                            {"u": uid}).fetchall()
@@ -245,6 +260,14 @@ def _flagged_payment(c, session, gw):
     h, uid = _register(c)
     co = c.post("/payments/checkout", headers=h, json={"kind": "owner", "code": oc}).json()
     assert c.post(f"/admin/users/{uid}/subscription", headers=ah, json={"plan_code": bc, "reason": "t"}).status_code == 200
+    session.execute(
+        text(
+            "UPDATE payments SET activation_review_status='PENDING', "
+            "activation_review_reason='POSTER_TYPE_CONFLICT' WHERE id=:pid"
+        ),
+        {"pid": co["payment_id"]},
+    )
+    session.flush()
     r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
                                                     "razorpay_payment_id": f"pay_P2F{_n['l']}",
                                                     "razorpay_signature": _checkout_sig(co["razorpay_order_id"],

@@ -150,31 +150,37 @@ def test_reload_is_idempotent_and_existing_mappings_are_never_overwritten(client
 
 def test_agent_rules_unchanged_after_loading_the_picker_catalog(client):
     c, session = client
-    names = _picker_names()
+    all_names = _picker_names()
     _n["i"] += 1
     tok = register_phone(c, f"+916773{_n['i']:06d}")
     h = auth_header(tok["access_token"])
     uid = tok["user_id"]
-    csv_text, _, _ = _fixture(session, names[:10])
-    loc_svc.load_master(session, loc_svc.rows_for_names(csv_text, names)[0])
+    csv_text, _, _ = _fixture(session, all_names[:15])
+    loc_svc.load_master(session, loc_svc.rows_for_names(csv_text, all_names)[0])
+    # Keep only localities resolving to exactly 1 postcode slot so 1 locality == 1 slot.
+    names = [
+        n for n in all_names[:15]
+        if (lambda res: res and len(res[0].postcode_ids) == 1)(loc_svc.resolve(session, [n]))
+    ]
+    assert len(names) >= 6
     assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": names[:3]}, headers=h).status_code == 200
     payments = session.execute(text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": uid}).scalar()
     end = session.execute(text("SELECT end_date FROM subscriptions WHERE user_id=:u AND status='ACTIVE'"),
                           {"u": uid}).scalar()
 
     # Loading more catalog data touches no plan, payment or expiry.
-    more, _, _ = _fixture(session, names[10:20])
-    loc_svc.load_master(session, loc_svc.rows_for_names(more, names)[0])
+    more, _, _ = _fixture(session, all_names[15:])
+    loc_svc.load_master(session, loc_svc.rows_for_names(more, all_names)[0])
     assert c.get("/broker/plan", headers=h).json()["localities_remaining"] == 2
 
     # Unknown names: still 422 / listed as unmatched.
     r = c.post("/broker/plan/localities", json={"localities": ["Atlantis Nagar"]}, headers=h)
     assert r.status_code == 422 and r.json()["detail"] == plan_svc.NOT_SERVED
     # Picker names (any spelling) add within the allowance; the 6th is refused.
-    r = c.post("/broker/plan/localities", json={"localities": ["t nagar", names[4], "Atlantis Nagar"]}, headers=h)
+    r = c.post("/broker/plan/localities", json={"localities": [names[3].lower(), names[4], "Atlantis Nagar"]}, headers=h)
     assert r.status_code == 200 and r.json()["unmatched_localities"] == ["Atlantis Nagar"]
     assert len(r.json()["added_localities"]) == 2 and r.json()["localities_remaining"] == 0
-    r = c.post("/broker/plan/localities", json={"localities": [names[12]]}, headers=h)
+    r = c.post("/broker/plan/localities", json={"localities": [names[5]]}, headers=h)
     assert r.status_code == 422 and r.json()["detail"] == "Dealer Starter Plan covers up to 5 localities."
     assert session.execute(text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": uid}).scalar() == payments
     assert session.execute(text("SELECT end_date FROM subscriptions WHERE user_id=:u AND status='ACTIVE'"),

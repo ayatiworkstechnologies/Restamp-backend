@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from .. import schemas
 from ..db import get_db
 from ..deps import require_buyer, require_buyer_or_agent
+from ..security import get_optional_user_id
 from ..services import listings as listing_svc
 from ..services import call_events as call_svc
 from ..services import buyer_plans as plan_svc
@@ -41,7 +42,16 @@ def _agent_area_gate(db: Session, user_id: int, listing_id: int) -> str | None:
     return "BUYER"
 
 Deal = Literal["BUY", "RESALE", "RENT", "LEASE"]
-PropType = Literal["APARTMENT", "VILLA", "HOUSE", "COMMERCIAL", "PLOT", "AGRICULTURAL_LAND"]
+PropType = Literal[
+    "APARTMENT",
+    "VILLA",
+    "HOUSE",
+    "HOME",
+    "HOME_VILLA",
+    "COMMERCIAL",
+    "PLOT",
+    "AGRICULTURAL_LAND",
+]
 ConstructionStatus = Literal["READY_TO_MOVE", "UNDER_CONSTRUCTION", "NEW_LAUNCH"]
 Sort = Literal["relevance", "price_asc", "price_desc", "area_asc", "area_desc"]
 
@@ -51,8 +61,11 @@ def list_listings(
     db: Session = Depends(get_db),
     deal: Deal | None = Query(default=None),
     property_type: PropType | None = Query(default=None),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=255),
     locality: str | None = Query(default=None, max_length=255),
     city: str | None = Query(default=None, max_length=255),
+    pincode: str | None = Query(default=None, max_length=10),
     bedrooms: int | None = Query(default=None, ge=0, le=20),
     bedrooms_min: int | None = Query(default=None, ge=0, le=20),
     min_price_paise: int | None = Query(default=None, ge=0),
@@ -65,15 +78,18 @@ def list_listings(
     count_only: bool = Query(default=False),
 ):
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     cards, total = listing_svc.search_listings(
         db,
         page=page,
         page_size=0 if count_only else page_size,
         deal=deal,
         property_type=property_type,
+        state=state,
+        district=district,
         locality=locality,
         city=city,
+        pincode=pincode,
         bedrooms=bedrooms,
         bedrooms_min=bedrooms_min,
         min_price_paise=min_price_paise,
@@ -84,9 +100,8 @@ def list_listings(
     )
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
-    covers = listing_svc.fetch_cover_map(db, [c["listing_id"] for c in cards])
     return schemas.ListingsResponse(
-        items=listing_svc.attach_covers(cards, covers),
+        items=listing_svc.attach_media_metadata(db, cards),
         page=page,
         page_size=page_size,
         total=total,
@@ -94,13 +109,39 @@ def list_listings(
 
 
 @router.get("/listings/{listing_id}", response_model=schemas.ListingDetail)
-def get_listing(listing_id: int, db: Session = Depends(get_db)):
+def get_listing(
+    listing_id: int,
+    db: Session = Depends(get_db),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """Public listing detail. Guests (no Authorization header) never receive
+    the exact location (latitude/longitude/place id/formatted address are
+    null). A signed-in account (buyer capability) receives it; an agent in
+    BROKER mode receives it only for listings inside their plan area — the
+    detail itself stays readable (no new 402) so this endpoint's existing
+    behaviour is unchanged. A presented-but-invalid token is 401 (fail
+    closed, see get_optional_user_id), never downgraded to guest."""
     detail = listing_svc.get_listing_detail(db, listing_id)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     covers = listing_svc.fetch_cover_map(db, [listing_id])
     detail["cover_image_url"] = covers.get(listing_id)
+    listing_svc.strip_exact_location(detail)
+    if user_id is not None and _may_see_exact_location(db, user_id, listing_id):
+        listing_svc.attach_exact_location(db, detail, listing_id)
     return detail
+
+
+def _may_see_exact_location(db: Session, user_id: int, listing_id: int) -> bool:
+    """Signed-in buyers: yes. BROKER mode: only inside the plan area (the
+    same gate as /broker/listings/{id}, evaluated without raising)."""
+    if users_roles.get_current_role(db, user_id) != "BROKER":
+        return True
+    try:
+        agent_plan_svc.ensure_listing_in_plan(db, user_id, listing_id)
+    except HTTPException:
+        return False
+    return True
 
 
 @router.get("/listings/{listing_id}/similar", response_model=list[schemas.ListingCard])
@@ -249,7 +290,7 @@ def create_buyer_enquiry(
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "enquiry_create", buyer_id, request)
     if body.property_listing_id <= 0:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     # The sender's role (BUYER or BROKER) is recorded on a new lead so the
     # owner can see whether a buyer or an agent sent it.
     role = _agent_area_gate(db, buyer_id, body.property_listing_id)
@@ -348,7 +389,7 @@ def schedule_buyer_visit(
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "buyer_visit_create", buyer_id, request)
     if body.property_listing_id <= 0:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     role = _agent_area_gate(db, buyer_id, body.property_listing_id)
     try:
         # The requester's role lets owners tell agent visits apart.
@@ -357,7 +398,7 @@ def schedule_buyer_visit(
             source_role=role or "BUYER",
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     db.commit()
     return visit
 
@@ -410,7 +451,7 @@ def update_buyer_visit(
         raise e
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     sp.commit()
     db.commit()
     return visit

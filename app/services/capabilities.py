@@ -96,36 +96,19 @@ def _conflict(current: str, requested: str) -> HTTPException:
     )
 
 
-def allows(current: str | None, role: str) -> bool:
-    """May an account of poster type `current` use `role` (OWNER/BROKER)?
-
-    Unset or same type: yes. A Dealer (BROKER) account may ALSO hold an
-    Owner plan (Dealer first -> Sales Hub; Owner add-on -> My Properties).
-    An Owner account still cannot become a Dealer (409)."""
-    return current is None or current == role or (current == "BROKER" and role == "OWNER")
-
-
 def get_poster_type(db: Session, user_id: int) -> str | None:
     user = db.get(User, user_id)
     return user.poster_type if user is not None else None
 
 
 def ensure_compatible(db: Session, user_id: int, role: str) -> None:
-    """Read-only check (e.g. before a checkout): 409 when `role` is the other
-    poster type. BUYER (and non-poster roles) always pass."""
-    if role not in POSTER_TYPES:
-        return
-    current = get_poster_type(db, user_id)
-    if not allows(current, role):
-        raise _conflict(current, role)
+    """Owner and Dealer capabilities may coexist on the same account."""
+    return None
 
 
 def claim_poster_type(db: Session, user_id: int, role: str) -> None:
-    """Record the poster type on the first Owner/Dealer activation.
-
-    Locks the user row so two concurrent activations of different poster
-    types cannot both claim it. Same type: no-op. Other type: 409.
-    """
+    """Record poster_type when unset (OWNER or BROKER). Does not block acquiring
+    the other poster role via its own subscription."""
     if role not in POSTER_TYPES:
         return
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
@@ -134,19 +117,11 @@ def claim_poster_type(db: Session, user_id: int, role: str) -> None:
     if user.poster_type is None:
         user.poster_type = role
         db.flush()
-    elif not allows(user.poster_type, role):
-        raise _conflict(user.poster_type, role)
 
 
 def try_claim(db: Session, user_id: int, role: str) -> bool:
-    """claim_poster_type without raising: False on an Owner/Dealer conflict.
-    Used where raising would lose committed-worthy state (a verified payment)."""
-    try:
-        claim_poster_type(db, user_id, role)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_409_CONFLICT:
-            return False
-        raise
+    """Ensure poster_type is recorded if unset; Owner and Dealer coexist cleanly."""
+    claim_poster_type(db, user_id, role)
     return True
 
 
@@ -162,27 +137,27 @@ def _posting_plan(db: Session, user_id: int, poster_type: str):
 
 
 def ensure_can_post(db: Session, user_id: int) -> None:
-    """402 POSTER_PLAN_REQUIRED unless the caller may perform a restricted
-    (paid) listing operation right now: their current mode is their poster
-    type and a current, non-trial plan of that type exists. Read from the DB
-    on every call (never from the token or the client)."""
+    """402 POSTER_PLAN_REQUIRED unless the caller is in OWNER mode with an
+    active, non-trial OWNER plan. Only Owners can create/manage posted
+    properties; Dealers and Buyers must hold active Owner access."""
     mode = users_roles.get_current_role(db, user_id)
     poster_type = get_poster_type(db, user_id)
-    status_ = "NONE"
-    if poster_type is not None and mode in POSTER_TYPES and allows(poster_type, mode):
-        # Posting uses the plan of the current mode (a Dealer in Owner mode
-        # needs its Owner add-on plan).
-        found = _posting_plan(db, user_id, mode)
-        if found is not None and not found[2]:
-            return
-        status_ = "TRIAL" if found is not None else "INACTIVE"
-    label = _LABEL.get(mode if mode in POSTER_TYPES else (poster_type or ""), "Owner")
+    found = _posting_plan(db, user_id, "OWNER")
+    if mode == "OWNER" and found is not None and not found[2]:
+        return
+    has_owner = "OWNER" in users_roles.get_available_roles(db, user_id)
+    if found is None:
+        status_ = "INACTIVE" if (poster_type == "OWNER" or has_owner) else "NONE"
+    elif found[2]:
+        status_ = "TRIAL"
+    else:
+        status_ = "INACTIVE"
     raise HTTPException(
         status_code=status.HTTP_402_PAYMENT_REQUIRED,
         detail={
             "code": POSTER_PLAN_REQUIRED,
             "message": (
-                f"An active paid {label} plan is required to post or change properties. "
+                "An active paid Owner plan is required to post or change properties. "
                 "Your existing properties, leads and visits stay available."
             ),
             "poster_type": poster_type,
@@ -224,9 +199,9 @@ def convert_poster_type(db: Session, admin_id: int, user_id: int, new_type: str,
     """
     reason = (reason or "").strip()
     if not reason:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A reason is required")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="A reason is required")
     if new_type not in POSTER_TYPES:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unknown poster type")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Unknown poster type")
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -278,60 +253,67 @@ def convert_poster_type(db: Session, admin_id: int, user_id: int, new_type: str,
 
 
 def switch_mode(db: Session, user_id: int, mode: str) -> str:
-    """Change the app mode (user_current_role) without granting anything.
-
-    BUYER: always. OWNER/BROKER: refused (409) when the account holds the
-    other poster type. Records role_history as before.
-    """
-    if mode in POSTER_TYPES:
-        current = get_poster_type(db, user_id)
-        if not allows(current, mode):
-            raise _conflict(current, mode)
+    """Change the app mode (user_current_role) without granting anything."""
     return users_roles.set_current_role(db, user_id, mode)
 
 
 def capabilities(db: Session, user_id: int) -> dict:
     """The account's capabilities as the backend enforces them."""
     poster_type = get_poster_type(db, user_id)
+    avail = users_roles.get_available_roles(db, user_id)
+    active_mode = users_roles.get_current_role(db, user_id)
+    owner_plan = _posting_plan(db, user_id, "OWNER")
+    dealer_plan = _posting_plan(db, user_id, "BROKER")
+    has_owner = "OWNER" in avail or owner_plan is not None
+    has_dealer = "BROKER" in avail or dealer_plan is not None
+
+    if active_mode == "OWNER":
+        chosen = owner_plan
+    elif active_mode == "BROKER":
+        chosen = dealer_plan
+    elif poster_type == "BROKER":
+        chosen = dealer_plan or owner_plan
+    else:
+        chosen = owner_plan or dealer_plan
+
     plan = None
     trial = False
-    if poster_type is not None:
-        found = _posting_plan(db, user_id, poster_type)
-        if found is not None:
-            sub, p, trial = found
-            plan = {
-                "subscription_id": sub.id,
-                "plan_code": p.code,
-                "plan_name": p.name,
-                "source": sub.source,
-                "end_date": sub.end_date,
-                "is_trial": trial,
-            }
-    if poster_type is None:
-        poster_status = "NONE"
-    elif plan is None:
-        poster_status = "INACTIVE"  # never had a plan, or expired/cancelled/suspended
-    else:
+    if chosen is not None:
+        sub, p, trial = chosen
+        plan = {
+            "subscription_id": sub.id,
+            "plan_code": p.code,
+            "plan_name": p.name,
+            "source": sub.source,
+            "end_date": sub.end_date,
+            "is_trial": trial,
+        }
+
+    relevant_has_poster = (
+        has_owner if active_mode == "OWNER"
+        else has_dealer if active_mode == "BROKER"
+        else (has_owner or has_dealer or poster_type is not None)
+    )
+    if plan is not None:
         poster_status = "TRIAL" if trial else "ACTIVE"
-    allowed = ["BUYER"] + [r for r in POSTER_TYPES if allows(poster_type, r)]
-    # Dealer accounts may add an Owner plan (My Properties).
-    owner_found = _posting_plan(db, user_id, "OWNER") if poster_type == "BROKER" else None
-    owner_addon = None
-    if owner_found is not None:
-        o_sub, o_plan, _t = owner_found
-        owner_addon = {"subscription_id": o_sub.id, "plan_code": o_plan.code,
-                       "plan_name": o_plan.name, "end_date": o_sub.end_date}
+    elif relevant_has_poster:
+        poster_status = "INACTIVE"
+    else:
+        poster_status = "NONE"
+
+    eff_poster_type = poster_type or (
+        "OWNER" if has_owner else ("BROKER" if has_dealer else None)
+    )
     return {
         "buyer": True,
-        "poster_type": poster_type,
-        "owner": poster_type == "OWNER",
-        "dealer": poster_type == "BROKER",
+        "poster_type": eff_poster_type,
+        "owner": has_owner,
+        "dealer": has_dealer,
         "poster_plan_status": poster_status,
         "poster_plan": plan,
-        # Restricted listing operations also need the mode to be the poster type.
-        "can_post": poster_status == "ACTIVE",
-        "active_mode": users_roles.get_current_role(db, user_id),
-        "allowed_modes": allowed,
-        "owner_addon_plan": owner_addon,
-        "can_post_owner": (poster_type == "OWNER" and poster_status == "ACTIVE") or owner_addon is not None,
+        # Only Owners with an active paid OWNER subscription may post properties.
+        "can_post": owner_plan is not None and not owner_plan[2],
+        "active_mode": active_mode,
+        "allowed_modes": ["BUYER", "OWNER", "BROKER"],
+        "available_roles": avail,
     }

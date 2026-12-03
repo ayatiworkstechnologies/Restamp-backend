@@ -48,9 +48,10 @@ from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..config import settings
+from ..config import demo_payment_enabled, payment_bypass_enabled, settings
 from ..models import Payment, PaymentWebhookEvent, Plan, Subscription, User, UserEmail
 from . import agent_plans as agent_plan_svc
+from . import agent_pricing as agent_pricing_svc
 from . import capabilities
 from . import subscriptions as sub_svc
 from . import payment_refunds as refund_svc
@@ -68,7 +69,9 @@ def _now() -> datetime:
 
 
 def configured() -> bool:
-    """True only when Razorpay is fully configured (fail closed otherwise)."""
+    """True only when Razorpay is fully configured and Demo Payment mode is off."""
+    if demo_payment_enabled():
+        return False
     return (
         settings.PAYMENT_PROVIDER == "razorpay"
         and bool(settings.RAZORPAY_KEY_ID)
@@ -92,23 +95,56 @@ def _client() -> httpx.AsyncClient:
     )
 
 
-def config_public() -> dict:
+def config_public(db: Session | None = None, user_id: int | None = None) -> dict:
     """What the frontend needs to render checkout: provider name and the
     PUBLIC key id. The key secret and webhook secret never leave the server."""
+    demo_active = demo_payment_enabled()
+    if demo_active:
+        allowed = (
+            db is not None
+            and user_id is not None
+            and sub_svc.is_demo_payment_user_allowed(db, user_id)
+        )
+        return {
+            "provider": "none",
+            "razorpay_key_id": None,
+            "bypass_enabled": allowed,
+            "demo_mode": True,
+        }
     if configured():
-        return {"provider": "razorpay", "razorpay_key_id": settings.RAZORPAY_KEY_ID}
-    return {"provider": "none", "razorpay_key_id": None}
+        return {
+            "provider": "razorpay",
+            "razorpay_key_id": settings.RAZORPAY_KEY_ID,
+            "bypass_enabled": payment_bypass_enabled(),
+            "demo_mode": False,
+        }
+    return {
+        "provider": "none",
+        "razorpay_key_id": None,
+        "bypass_enabled": payment_bypass_enabled(),
+        "demo_mode": False,
+    }
 
 
-def _plan_and_kind(db: Session, kind: str, code: str):
+def _plan_and_kind(db: Session, kind: str, code: str, duration_days: int | None = None):
     """Resolve the client's plan choice: (plan_obj, plan_row, kind)."""
     if kind == "buyer":
-        plan = buyer_plan_svc.BY_CODE.get(code)
-        if plan is None or plan is buyer_plan_svc.FREE:
+        if code == buyer_plan_svc.FREE.code:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-        return plan, buyer_plan_svc._plan_row(db, plan), "buyer"
+        row = db.query(Plan).filter(Plan.code == code, Plan.role == "BUYER").first()
+        if row is None and code in buyer_plan_svc.BY_CODE:
+            row = buyer_plan_svc._plan_row(db, buyer_plan_svc.BY_CODE[code])
+        if (
+            row is None
+            or row.status != "ACTIVE"
+            or not row.visible
+            or row.archived_at is not None
+            or (row.price_paise or 0) <= 0
+        ):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        return buyer_plan_svc._from_row(row), row, "buyer"
     if kind == "agent":
-        plan = agent_plan_svc.BY_KEY.get(code)
+        plan = agent_plan_svc.resolve_pin_plan(code, duration_days)
         if plan is None or plan.code in capabilities.TRIAL_PLAN_CODES:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         return plan, agent_plan_svc._plan_row(db, plan), "agent"
@@ -126,7 +162,7 @@ def _plan_and_kind(db: Session, kind: str, code: str):
         if row is None or row.status != "ACTIVE" or not row.visible or row.archived_at is not None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         return row, row, "owner"
-    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
 
 
 log = logging.getLogger("restamp.payments")
@@ -149,20 +185,21 @@ def _plan_by_code(db: Session, code: str):
 
 async def create_checkout(
     db: Session, user_id: int, kind: str, code: str, localities: list[str] | None = None,
-    group_ids: list[int] | None = None,
+    group_ids: list[int] | None = None, duration_days: int | None = None,
 ) -> dict:
     """Create a Razorpay order for a plan and record the INITIATED payment.
 
-    The amount always comes from the server's plan constants — the client
-    never sends an amount. For agent plans the locality choice is validated
-    server-side at checkout and recorded in the ORDER notes (the webhook
-    path later re-validates the same names). If the gateway call fails,
-    nothing is written: the insert rolls back with the raised error.
+    The amount always comes from the server's plan constants or admin-configured
+    per-PIN pricing — the client never sends an amount. For agent plans the
+    locality choice is validated server-side at checkout and recorded in the
+    ORDER notes (the webhook path later re-validates the same selection). If
+    the gateway call fails, nothing is written: the insert rolls back with
+    the raised error.
     """
     _require_configured()
-    plan, plan_row, kind = _plan_and_kind(db, kind, code)
-    # Owner XOR Dealer: refuse before any order or money exists (409), so a
-    # captured payment can never land on an incompatible account type.
+    plan, plan_row, kind = _plan_and_kind(db, kind, code, duration_days=duration_days)
+    if kind == "owner":
+        sub_svc.ensure_owner_plan_purchase_allowed(db, user_id)
     if kind in _POSTER_ROLE:
         capabilities.ensure_compatible(db, user_id, _POSTER_ROLE[kind])
 
@@ -171,12 +208,35 @@ async def create_checkout(
         "plan_code": plan.code,
         "user_id": str(user_id),
     }
+    charge_amount_paise = int(plan.price_paise)
     result_extra: dict = {}
-    if kind == "agent":
+    plan_extra: dict = {"locality_limit": plan.locality_limit} if kind == "agent" else {}
+    if kind == "agent" and plan.code in agent_plan_svc.PIN_PLAN_CODES:
+        groups = agent_plan_svc._resolve_pin_groups_strict(db, group_ids)
+        agent_plan_svc.ensure_pin_groups_purchasable(db, user_id, groups)
+        pin_count = len(groups)
+        unit_price_paise, charge_amount_paise = agent_pricing_svc.calculate_total(
+            db, plan.duration_days, pin_count
+        )
+        notes["group_ids"] = ",".join(str(int(g.id)) for g in groups)
+        notes["duration_days"] = str(plan.duration_days)
+        notes["pin_count"] = str(pin_count)
+        notes["unit_price_paise"] = str(unit_price_paise)
+        notes["total_price_paise"] = str(charge_amount_paise)
+        result_extra = {"unmatched_localities": [], "unavailable_localities": []}
+        plan_extra = {
+            "locality_limit": pin_count,
+            "pin_count": pin_count,
+            "unit_price_paise": unit_price_paise,
+        }
+    elif kind == "agent":
         # Validate now; refuse before any order exists. The canonical names
         # (not the raw input) are what the webhook will re-validate.
+        # Validation only (materialize=False): no postcodes row is created
+        # before payment; activation re-validates and links/creates them.
         _postcode_ids, canonical, unmatched, unavailable = agent_plan_svc._resolve_choice(
-            db, plan, list(localities or []), list(group_ids or [])
+            db, plan, list(localities or []), list(group_ids or []),
+            user_id=user_id, materialize=False,
         )
         if group_ids:
             # Stable Agent Location Master group ids (re-validated by the webhook).
@@ -189,7 +249,7 @@ async def create_checkout(
     payment = Payment(
         user_id=user_id,
         provider=PROVIDER,
-        amount_paise=plan.price_paise,
+        amount_paise=charge_amount_paise,
         currency="INR",
         status="INITIATED",
         plan_id=plan_row.id,
@@ -203,7 +263,7 @@ async def create_checkout(
             resp = await client.post(
                 ORDERS_URL,
                 json={
-                    "amount": plan.price_paise,  # the server's price, in paise
+                    "amount": charge_amount_paise,  # the server's price, in paise
                     "currency": "INR",
                     "receipt": idempotency_key[:40],
                     "notes": notes,
@@ -236,15 +296,15 @@ async def create_checkout(
         "provider": "razorpay",
         "razorpay_key_id": settings.RAZORPAY_KEY_ID,  # PUBLIC checkout key
         "razorpay_order_id": order_id,
-        "amount_paise": plan.price_paise,
+        "amount_paise": charge_amount_paise,
         "currency": "INR",
         "plan": {
             "kind": kind,
             "code": plan.code,
             "name": plan.name,
-            "price_paise": plan.price_paise,
+            "price_paise": charge_amount_paise,
             "duration_days": plan.duration_days or 0,
-            **({"locality_limit": plan.locality_limit} if kind == "agent" else {}),
+            **plan_extra,
         },
         **result_extra,
     }
@@ -349,6 +409,8 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
         )
     if plan_row.role == "OWNER":
         plan_obj, kind = plan_row, "owner"
+    elif plan_row.role == "BUYER":
+        plan_obj, kind = buyer_plan_svc._from_row(plan_row), "buyer"
     elif plan_row.code == credit_svc.PACK_CODE and plan_row.role is None:
         plan_obj, kind = plan_row, "credits"
     else:
@@ -370,14 +432,7 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
     # a subscription is never re-flagged (idempotent replays).
     target = _POSTER_ROLE.get(kind)
     if target is not None:
-        has_sub = db.query(Subscription.id).filter(Subscription.payment_id == locked.id).first() is not None
-        if not has_sub and not capabilities.try_claim(db, locked.user_id, target):
-            locked.activation_review_status = "PENDING"
-            locked.activation_review_reason = MANUAL_REVIEW_POSTER_CONFLICT
-            locked.activation_review_at = _now()
-            db.flush()
-            log.warning("payment %s flagged for manual review: poster type conflict", locked.id)
-            return _review_result()
+        capabilities.try_claim(db, locked.user_id, target)
 
     if kind == "buyer":
         result = buyer_plan_svc.activate_for_payment(db, locked, plan_obj)
@@ -388,7 +443,9 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
     else:
         localities = [n for n in str(notes.get("localities", "")).split("|") if n]
         group_ids = [int(i) for i in str(notes.get("group_ids", "")).split(",") if i.strip().isdigit()]
-        result = agent_plan_svc.activate_for_payment(db, locked, plan_obj, localities, group_ids)
+        result = agent_plan_svc.activate_for_payment(
+            db, locked, plan_obj, localities, group_ids, order_notes=notes
+        )
     result["payment_id"] = locked.id
     result["status"] = locked.status
     return result
@@ -465,6 +522,11 @@ async def handle_webhook(db: Session, signature: str | None, body: bytes, event_
     provider_payment_id = entity.get("id")
     event_id = event_id_header or f"{event_type}:{provider_payment_id or order_id}"
 
+    if (
+        str(order_id or "").startswith("DEMO-")
+        or str(provider_payment_id or "").startswith("DEMO-")
+    ):
+        return {"status": "ok", "ignored": True}
     row = (
         db.query(Payment)
         .filter(Payment.provider == PROVIDER, Payment.provider_order_id == order_id)
@@ -472,7 +534,7 @@ async def handle_webhook(db: Session, signature: str | None, body: bytes, event_
         if order_id
         else None
     )
-    if row is None:
+    if row is None or row.provider != PROVIDER:
         # Not our order (or not a payment event we track): acknowledge so
         # Razorpay stops retrying; nothing is recorded or changed.
         return {"status": "ok", "ignored": True}
@@ -615,7 +677,7 @@ def invoice(db: Session, user_id: int, payment_id: int) -> dict:
     row = db.get(Payment, int(payment_id))
     if row is None or row.user_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    if row.status != "SUCCESS":
+    if row.provider in sub_svc.UNPAID_PROVIDERS or row.status != "SUCCESS":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An invoice is available once the payment has succeeded.",

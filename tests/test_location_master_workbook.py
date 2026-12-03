@@ -43,8 +43,8 @@ def test_600053_includes_every_associated_locality(source):
     assert names == ["Ambattur Bazaar", "Ambattur H O", "Ambattur West", "Mednambedu", "Orgadam",
                      "Prithivipakkam", "Vijayalakshmipuram"]
     assert lm.display_name("Ambattur", names, "600053") == (
-        "Ambattur (Ambattur Bazaar, Ambattur H O, Ambattur West, Mednambedu, Orgadam, "
-        "Prithivipakkam, Vijayalakshmipuram) - 600053"
+        "Ambattur Bazaar, Ambattur H O, Ambattur West, Mednambedu, Orgadam, "
+        "Prithivipakkam, Vijayalakshmipuram - 600053"
     )
 
 
@@ -148,7 +148,7 @@ def test_adding_to_existing_pin_updates_that_group_only(source):
     rows = {r["pincode"]: r for r in lm._group_rows(recs, groups)}
     assert len(rows) == 112
     assert rows["600053"]["localities"][-1] == "Ambattur North"
-    assert rows["600053"]["display_name"].startswith("Ambattur (Ambattur Bazaar")
+    assert rows["600053"]["display_name"].startswith("Ambattur Bazaar, Ambattur H O")
 
 
 def test_unreadable_or_missing_workbook(tmp_path):

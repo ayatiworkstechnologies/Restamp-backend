@@ -57,7 +57,7 @@ def register_my_device(
         )
     except ValueError:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid push token or platform"
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid push token or platform"
         )
     db.commit()
     return device

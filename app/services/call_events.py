@@ -65,7 +65,7 @@ def record_call_tap(
         # Ownership is decided by the stored listing owner (both ownership
         # columns already agree above), never by the caller's current role.
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Cannot record a call on your own listing",
         )
     now = _utcnow_naive_seconds()
@@ -112,8 +112,8 @@ def list_call_events(db: Session, buyer_id: int, page: int, page_size: int) -> t
             .filter(PropertyListing.id.in_(ids))
             .all()
         )
-        found = listing_svc.attach_covers(
-            [listing_svc._card_row(r) for r in rows], listing_svc.fetch_cover_map(db, ids)
+        found = listing_svc.attach_media_metadata(
+            db, [listing_svc._card_row(r) for r in rows]
         )
         cards = {c["listing_id"]: c for c in found}
     return [{**_out(e), "listing": cards.get(int(e.entity_id))} for e in events], total

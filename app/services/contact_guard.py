@@ -152,6 +152,6 @@ def ensure_allowed(db: Session, buyer_id: int, listing_id: int, text: str | None
     if buyer_entitled(db, buyer_id, listing_id):
         return
     raise HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail={"code": CONTACT_DETAILS_CODE, "message": CONTACT_DETAILS_MESSAGE},
     )

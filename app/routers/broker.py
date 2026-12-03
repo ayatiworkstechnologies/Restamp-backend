@@ -33,6 +33,8 @@ write. GET /broker/scope (users.py) is unchanged.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -42,6 +44,7 @@ from ..db import get_db
 from ..deps import require_broker
 from ..security import ensure_active_user, get_current_user_id
 from ..services import agent_plans as agent_plan_svc
+from ..services import agent_pricing as agent_pricing_svc
 from ..services import brokers as broker_svc
 from ..services import listings as listing_svc
 from ..services import localities as locality_svc
@@ -54,6 +57,7 @@ router = APIRouter(prefix="/broker", tags=["broker"])
 class AgentPlanSubscribeIn(BaseModel):
     localities: list[str] = Field(default_factory=list, max_length=50)
     group_ids: list[int] = Field(default_factory=list, max_length=50)
+    duration_days: Literal[30, 60] | None = Field(default=None)
 
 
 def _active_user(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)) -> int:
@@ -68,6 +72,15 @@ def get_agent_plan(db: Session = Depends(get_db), user_id: int = Depends(_active
     return agent_plan_svc.status_for(db, user_id)
 
 
+@router.get("/purchased-locations", response_model=schemas.DealerPurchasedLocationsResponse)
+def get_dealer_purchased_locations(
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    """The authenticated dealer's active and expired per-PIN location subscriptions."""
+    return agent_plan_svc.list_purchased_locations(db, user_id)
+
+
 @router.post("/plans/{code}/subscribe")
 def subscribe_agent_plan(
     code: str,
@@ -78,7 +91,9 @@ def subscribe_agent_plan(
     """Buy an agent plan for the chosen localities. PAYMENT IS SIMULATED —
     no money is charged. Grants coverage and switches the role to BROKER.
     Development environments only: 403 in production (pay via /payments)."""
-    result = agent_plan_svc.subscribe_simulated(db, user_id, code, body.localities, body.group_ids)
+    result = agent_plan_svc.subscribe_simulated(
+        db, user_id, code, body.localities, body.group_ids, duration_days=body.duration_days
+    )
     db.commit()
     return result
 
@@ -102,6 +117,12 @@ def list_agent_plans():
     """Public catalogue of purchasable agent plans (locality coverage,
     price, validity). The free trial is not sold online."""
     return {"items": agent_plan_svc.catalogue()}
+
+
+@router.get("/pricing")
+def get_agent_pin_pricing(db: Session = Depends(get_db)):
+    """Public per-PIN pricing configured by admins for 30-day and 60-day durations."""
+    return {"currency": "INR", "items": agent_pricing_svc.list_pricing(db)}
 
 
 @router.get("/locality-catalog")
@@ -166,6 +187,7 @@ def list_broker_listings(
     deal: Deal | None = Query(default=None),
     property_type: PropType | None = Query(default=None),
     locality: str | None = Query(default=None, max_length=255),
+    pincodes: list[str] | None = Query(default=None),
     city: str | None = Query(default=None, max_length=255),
     bedrooms: int | None = Query(default=None, ge=0, le=20),
     bedrooms_min: int | None = Query(default=None, ge=0, le=20),
@@ -180,14 +202,22 @@ def list_broker_listings(
 ):
     """Same filters, sorting, paging and visibility as GET /buyer/listings,
     restricted to the caller's covered areas: every postcode of each granted
-    locality (brokers.area_postcode_ids; none covered -> empty)."""
+    locality (brokers.area_postcode_ids; none covered -> empty), optionally
+    narrowed by one or more requested covered PIN codes."""
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
+    requested_pins: list[str] = []
+    for raw in pincodes or []:
+        for part in str(raw).split(","):
+            pin = part.strip()
+            if pin:
+                requested_pins.append(pin)
+    target_postcodes = broker_svc.filtered_area_postcode_ids(db, broker_id, requested_pins or None)
     cards, total = listing_svc.search_listings(
         db,
         page=page,
         page_size=0 if count_only else page_size,
-        postcode_ids=broker_svc.area_postcode_ids(db, broker_id),
+        postcode_ids=target_postcodes,
         deal=deal,
         property_type=property_type,
         locality=locality,
@@ -202,9 +232,8 @@ def list_broker_listings(
     )
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
-    covers = listing_svc.fetch_cover_map(db, [c["listing_id"] for c in cards])
     return schemas.ListingsResponse(
-        items=listing_svc.attach_covers(cards, covers),
+        items=listing_svc.attach_media_metadata(db, cards),
         page=page,
         page_size=page_size,
         total=total,
@@ -223,6 +252,9 @@ def get_broker_listing(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     agent_plan_svc.ensure_listing_in_plan(db, broker_id, listing_id)
     detail["cover_image_url"] = listing_svc.fetch_cover_map(db, [listing_id]).get(listing_id)
+    # Exact location only after the 404 visibility and 402 plan-area checks
+    # above have passed.
+    listing_svc.attach_exact_location(db, detail, listing_id)
     return detail
 
 

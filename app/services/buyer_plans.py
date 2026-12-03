@@ -28,7 +28,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..config import is_development
-from ..models import ContactRevealAudit, Payment, Plan, Subscription
+from ..models import ContactCreditLedger, ContactRevealAudit, Payment, Plan, Subscription
 
 
 @dataclass(frozen=True)
@@ -114,6 +114,44 @@ def _active_paid(db: Session, buyer_id: int):
     return sub, _from_row(plan_row)
 
 
+def _active_legacy_paid(db: Session, buyer_id: int):
+    """Latest ACTIVE paid buyer subscription that uses rolling-window quota
+    rather than the contact_credits ledger (e.g. RESTAMP_BUYER_UNLIMITED or
+    admin-assigned / simulated subscriptions without a PURCHASE ledger entry)."""
+    now = _now()
+    credit_backed_payment_ids = (
+        db.query(ContactCreditLedger.payment_id)
+        .filter(
+            ContactCreditLedger.user_id == buyer_id,
+            ContactCreditLedger.entry_type == "PURCHASE",
+            ContactCreditLedger.payment_id.isnot(None),
+        )
+        .scalar_subquery()
+    )
+    row = (
+        db.query(Subscription, Plan)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(
+            Subscription.user_id == buyer_id,
+            Subscription.status == "ACTIVE",
+            or_(Plan.role == "BUYER", Plan.code.in_(PAID_CODES)),
+            Plan.code != FREE.code,
+            Subscription.suspended_at.is_(None),
+            or_(Subscription.end_date.is_(None), Subscription.end_date > now),
+            or_(
+                Subscription.payment_id.is_(None),
+                ~Subscription.payment_id.in_(credit_backed_payment_ids),
+            ),
+        )
+        .order_by(Subscription.start_date.desc(), Subscription.id.desc())
+        .first()
+    )
+    if row is None:
+        return None
+    sub, plan_row = row
+    return sub, _from_row(plan_row)
+
+
 def _window(db: Session, buyer_id: int):
     """(plan, window_start, window_end, subscription|None) for the buyer's current plan."""
     active = _active_paid(db, buyer_id)
@@ -184,18 +222,37 @@ def ensure_can_reveal(
 
 
 def catalogue(db: Session) -> list[dict]:
-    return [
-        {
-            "code": p.code,
-            "name": p.name,
-            "price_paise": p.price_paise,
-            "duration_days": p.duration_days,
-            "lead_limit": p.lead_limit,
-            "leads_label": p.leads_label,
-            "is_free": p is FREE,
-        }
-        for p in ALL
-    ]
+    """Return active visible Buyer plans from DB (seeding default RESTAMP
+    plans once if missing), using DB-configured price & credit limits."""
+    for p in ALL:
+        _plan_row(db, p)
+    rows = (
+        db.query(Plan)
+        .filter(
+            Plan.role == "BUYER",
+            Plan.status == "ACTIVE",
+            Plan.visible.is_(True),
+            Plan.archived_at.is_(None),
+        )
+        .order_by(Plan.price_paise.asc(), Plan.id.asc())
+        .all()
+    )
+    items = []
+    for row in rows:
+        bp = _from_row(row)
+        items.append(
+            {
+                "code": bp.code,
+                "name": bp.name,
+                "price_paise": bp.price_paise,
+                "duration_days": bp.duration_days,
+                "lead_limit": bp.lead_limit,
+                "credits": bp.lead_limit,
+                "leads_label": bp.leads_label,
+                "is_free": row.code == FREE.code,
+            }
+        )
+    return items
 
 
 SIMULATED_REFUSED_DETAIL = (
@@ -276,16 +333,101 @@ def _expire_previous(db: Session, buyer_id: int) -> None:
     )
 
 
+def activate_for_bypass(
+    db: Session,
+    buyer_id: int,
+    plan_row: Plan,
+    *,
+    idempotency_key: str | None = None,
+    provider: str = "BYPASS",
+    source: str = "BYPASS",
+    provider_payment_id: str | None = None,
+    provider_order_id: str | None = None,
+) -> tuple[Subscription, Payment, dict]:
+    """Activate a paid Buyer plan without a payment gateway (provider BYPASS/DEMO,
+    never marked SUCCESS). Finite-credit plans add `lead_limit` credits into
+    contact_credit_accounts via contact_credits.grant_for_payment and do not
+    expire previous credit purchases. Idempotent per payment / idempotency_key.
+    """
+    from . import contact_credits as credit_svc
+
+    bp = _from_row(plan_row)
+    t = _now()
+    payment = Payment(
+        user_id=buyer_id,
+        provider=provider,
+        provider_payment_id=provider_payment_id,
+        provider_order_id=provider_order_id,
+        amount_paise=plan_row.price_paise,
+        currency="INR",
+        status="INITIATED",
+        plan_id=plan_row.id,
+        idempotency_key=idempotency_key or uuid.uuid4().hex,
+        paid_at=None,
+    )
+    db.add(payment)
+    db.flush()
+
+    if bp.lead_limit is not None and bp.lead_limit > 0:
+        grant = credit_svc.grant_for_payment(
+            db, payment, credits=bp.lead_limit, plan_code=bp.code
+        )
+        sub = Subscription(
+            user_id=buyer_id,
+            plan_id=plan_row.id,
+            payment_id=payment.id,
+            start_date=t,
+            end_date=None,
+            status="ACTIVE",
+            source=source,
+            updated_at=t,
+        )
+        db.add(sub)
+        db.flush()
+        return sub, payment, {
+            "already_active": False,
+            "credits_added": int(grant["credits_added"]),
+            "credit_balance": int(grant["credit_balance"]),
+            "free_unlocks_remaining": int(grant["free_unlocks_remaining"]),
+            "total_credits_remaining": int(grant["total_credits_remaining"]),
+        }
+
+    _expire_previous(db, buyer_id)
+    end_dt = t + timedelta(days=bp.duration_days) if bp.duration_days else None
+    sub = Subscription(
+        user_id=buyer_id,
+        plan_id=plan_row.id,
+        payment_id=payment.id,
+        start_date=t,
+        end_date=end_dt,
+        status="ACTIVE",
+        source=source,
+        updated_at=t,
+    )
+    db.add(sub)
+    db.flush()
+    ent = credit_svc.summary(db, buyer_id)
+    return sub, payment, {
+        "already_active": False,
+        "credits_added": 0,
+        "credit_balance": int(ent["credit_balance"]),
+        "free_unlocks_remaining": int(ent["free_unlocks_remaining"]),
+        "total_credits_remaining": int(ent["total_credits_remaining"]),
+    }
+
+
 def activate_for_payment(db: Session, payment: Payment, plan: BuyerPlan) -> dict:
     """Activate a paid buyer plan from a verified payment row.
 
     Used by the real payment flow (services/payments.py) after the provider
-    signature is verified; subscribe_simulated keeps its own inline path.
-    Idempotent: an ACTIVE subscription already tied to this payment returns
-    the current status (activated=False) without creating a duplicate. The
-    caller must hold the payment row locked (FOR UPDATE) so a concurrent
-    verify and webhook cannot both activate.
+    signature is verified. Finite-credit plans allocate `plan.lead_limit`
+    non-expiring contact credits into the user's credit ledger without
+    replacing existing free or purchased credits. Unlimited plans activate
+    an unlimited buyer subscription. Idempotent: an existing subscription or
+    PURCHASE ledger row tied to this payment never grants duplicate credits.
     """
+    from . import contact_credits as credit_svc
+
     existing = (
         db.query(Subscription)
         # ANY subscription for this payment (even one later replaced/expired):
@@ -294,26 +436,79 @@ def activate_for_payment(db: Session, payment: Payment, plan: BuyerPlan) -> dict
         .first()
     )
     if existing is not None:
-        result = status_for(db, payment.user_id)
-        result["transaction_id"] = payment.provider_payment_id
-        result["amount_paise"] = payment.amount_paise
-        result["activated"] = False
-        return result
+        ent = credit_svc.summary(db, payment.user_id)
+        return {
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "is_free": False,
+            "lead_limit": plan.lead_limit,
+            "leads_used": ent["purchased_credits_used"],
+            "leads_remaining": None if plan.lead_limit is None else ent["credit_balance"],
+            "valid_until": existing.end_date,
+            "transaction_id": payment.provider_payment_id,
+            "amount_paise": payment.amount_paise,
+            "activated": False,
+            "credits_added": 0,
+            "credit_balance": ent["credit_balance"],
+            "free_unlocks_remaining": ent["free_unlocks_remaining"],
+            "total_credits_remaining": ent["total_credits_remaining"],
+        }
+
     now = _now()
+    if plan.lead_limit is not None and plan.lead_limit > 0:
+        grant = credit_svc.grant_for_payment(
+            db, payment, credits=plan.lead_limit, plan_code=plan.code
+        )
+        # Non-expiring finite credit purchase: does NOT expire previous purchases
+        # or assign a time-based expiry date.
+        db.add(
+            Subscription(
+                user_id=payment.user_id,
+                plan_id=payment.plan_id,
+                payment_id=payment.id,
+                start_date=now,
+                end_date=None,
+                status="ACTIVE",
+            )
+        )
+        db.flush()
+        return {
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "is_free": False,
+            "lead_limit": plan.lead_limit,
+            "leads_used": 0,
+            "leads_remaining": grant["credit_balance"],
+            "valid_until": None,
+            "transaction_id": payment.provider_payment_id,
+            "amount_paise": payment.amount_paise,
+            "activated": bool(grant["activated"]),
+            "credits_added": int(grant["credits_added"]),
+            "credit_balance": int(grant["credit_balance"]),
+            "free_unlocks_remaining": int(grant["free_unlocks_remaining"]),
+            "total_credits_remaining": int(grant["total_credits_remaining"]),
+        }
+
     _expire_previous(db, payment.user_id)
+    end_dt = now + timedelta(days=plan.duration_days) if plan.duration_days else None
     db.add(
         Subscription(
             user_id=payment.user_id,
             plan_id=payment.plan_id,
             payment_id=payment.id,
             start_date=now,
-            end_date=now + timedelta(days=plan.duration_days),
+            end_date=end_dt,
             status="ACTIVE",
         )
     )
     db.flush()
+    ent = credit_svc.summary(db, payment.user_id)
     result = status_for(db, payment.user_id)
     result["transaction_id"] = payment.provider_payment_id
     result["amount_paise"] = payment.amount_paise
     result["activated"] = True
+    result["credits_added"] = 0
+    result["credit_balance"] = ent["credit_balance"]
+    result["free_unlocks_remaining"] = ent["free_unlocks_remaining"]
+    result["total_credits_remaining"] = ent["total_credits_remaining"]
     return result

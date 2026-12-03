@@ -97,7 +97,7 @@ _LISTING_PAYLOAD = {
 
 def _create_listing(c, token: str, **extra) -> int:
     payload = {**_LISTING_PAYLOAD, **extra}
-    r = c.post("/owner/listings", json=payload, headers=auth_header(token))
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
     assert r.status_code == 201, r.text
     return r.json()["listing_id"]
 
@@ -287,7 +287,7 @@ def test_create_listing_unknown_amenity_detail_is_static(client):
     r = c.post(
         "/owner/listings",
         headers=auth_header(token),
-        json={**_LISTING_PAYLOAD, "amenities": [f"Nope {marker}"]},
+        json={"latitude": 13.0827, "longitude": 80.2707, **_LISTING_PAYLOAD, "amenities": [f"Nope {marker}"]},
     )
     assert r.status_code == 422, r.text
     assert marker not in r.text  # client input is never reflected

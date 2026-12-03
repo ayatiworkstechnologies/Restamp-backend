@@ -47,7 +47,7 @@ def set_my_email(body: schemas.EmailSetIn, db: Session = Depends(get_db), user=D
     try:
         state, code = email_svc.set_email(db, int(user.id), body.email)
     except ValueError:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid email address")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid email address")
     except IntegrityError:
         # Two first-time saves for the same account at the same moment: one
         # wins, the other is told to retry (never a 500, nothing half-written).
@@ -72,7 +72,7 @@ def verify_my_email(body: schemas.EmailVerifyIn, db: Session = Depends(get_db), 
     verified = email_svc.verify_code(db, int(user.id), body.code)
     db.commit()  # also persists the attempt counter of a wrong guess
     if not verified:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=email_svc.INVALID_CODE)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=email_svc.INVALID_CODE)
     return _out(email_svc.get_status(db, int(user.id)))
 
 

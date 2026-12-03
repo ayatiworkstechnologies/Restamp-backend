@@ -75,7 +75,7 @@ def world():
                      {"l": chain["localities"], "p": f"9{tag}"})
         chain["postcodes"] = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
         created["chain"] = chain
-        conn.execute(text("INSERT INTO physical_properties (postcode_id, user_id) VALUES (:p, :u)"),
+        conn.execute(text("INSERT INTO physical_properties (postcode_id, user_id, latitude, longitude) VALUES (:p, :u, 13.0827, 80.2707)"),
                      {"p": chain["postcodes"], "u": ids["owner"]})
         pp = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
         conn.execute(text(
@@ -84,6 +84,10 @@ def world():
             "VALUES (:pp, :u, :t, 500000000, 'BUY', 'APARTMENT', 'VERIFIED', 'AVAILABLE', :s)"),
             {"pp": pp, "u": ids["owner"], "t": f"Concurrency Flat {tag}", "s": _now()})
         ids["listing"] = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+        conn.execute(text(
+            "INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
+            "VALUES (:l, 'https://res.cloudinary.com/test-cloud/image/upload/restamp/listings/1/photos/w.jpg', 'IMAGE', 0)"),
+            {"l": ids["listing"]})
     try:
         yield ids
     finally:

@@ -303,6 +303,23 @@ def test_permanent_receipt_errors_fail_without_deactivating(client, pushprov):
     assert {session.get(PushDevice, d).status for d in (a, b)} == {"ACTIVE"}
 
 
+def test_developer_error_receipt_marks_receipt_config_without_deactivating(client, pushprov):
+    c, session = client
+    uid, h, (a, b), oid = _two_devices(c, session, pushprov)
+    _run(session)
+    rows = _deliveries(session, oid)
+    pushprov.receipts[rows[a].ticket_id] = "DeveloperError"
+    _receipt_due_now(session, oid)
+    counts = _poll(session)
+    assert counts["delivered"] == 1 and counts["failed"] == 1
+    rows = _deliveries(session, oid)
+    assert rows[a].status == "FAILED" and rows[a].last_error == "receipt_config"
+    assert rows[a].receipt_due_at is None and rows[a].delivered_at is None
+    assert rows[b].status == "DELIVERED"
+    session.expire_all()
+    assert session.get(PushDevice, a).status == "ACTIVE"
+
+
 def test_receipt_call_failure_changes_nothing_but_the_next_poll_time(client, pushprov):
     c, session = client
     uid, h, (a, b), oid = _two_devices(c, session, pushprov)
@@ -364,7 +381,8 @@ def test_expo_adapter_tickets_and_receipts_are_mapped(monkeypatch):
     answers.append(_Resp(200, {"data": [{"status": "ok", "id": "ticket-1"}]}))
     assert provider.send(msg, "k") == "ticket-1" and calls[-1][0].endswith("/push/send")
     for name, kind in (("DeviceNotRegistered", "recipient"), ("MessageTooBig", "invalid_message"),
-                       ("MessageRateExceeded", "rate_limit"), ("InvalidCredentials", "config"), ("Weird", "retry")):
+                       ("MessageRateExceeded", "rate_limit"), ("InvalidCredentials", "config"),
+                       ("DeveloperError", "config"), ("Weird", "retry")):
         answers.append(_Resp(200, {"data": [{"status": "error", "details": {"error": name}}]}))
         with pytest.raises(PushSendError) as err:
             provider.send(msg, "k")

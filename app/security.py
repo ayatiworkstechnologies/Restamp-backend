@@ -19,12 +19,14 @@ from .db import get_db
 bearer_scheme = HTTPBearer(auto_error=False)
 
 TOKEN_TYPE = "access"
+ADMIN_TOKEN_TYPE = "admin_access"
 # Authentication-method marker for sessions issued by the production fixed
-# OTP (RESTAMP_PRODUCTION_FIXED_OTP=1). Such a session is an ordinary-user
-# session only: app.deps refuses it on every admin path and the auth router
-# refuses it for Google linking. Tokens from every other login path carry
-# no `amr` claim, so their behaviour is unchanged.
+# OTP (RESTAMP_PRODUCTION_FIXED_OTP=1) or controlled server Demo OTP. Such a
+# session is an ordinary-user session only: app.deps refuses it on every
+# admin path and the auth router refuses it for Google linking.
 FIXED_OTP_AMR = "fixed_otp"
+DEMO_OTP_AMR = "demo_otp"
+ADMIN_PASSWORD_AMR = "admin_password"
 
 
 def create_access_token(
@@ -49,6 +51,30 @@ def create_access_token(
     )
 
 
+def create_admin_access_token(
+    user_id: int, admin_role: str, pwd_version: int
+) -> tuple[str, int]:
+    """Mint an admin-scoped JWT (`type=admin_access`, `amr=admin_password`).
+
+    Customer tokens (`type=access`) are structurally rejected by admin decoders,
+    and admin tokens are rejected by customer `decode_token()`.
+    """
+    ttl_minutes = max(1, int(settings.ADMIN_JWT_EXPIRE_MINUTES or 30))
+    expires = datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)
+    payload = {
+        "sub": str(user_id),
+        "type": ADMIN_TOKEN_TYPE,
+        "amr": ADMIN_PASSWORD_AMR,
+        "scope": "admin",
+        "admin_role": admin_role,
+        "pwd_v": int(pwd_version),
+        "exp": expires,
+    }
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM), int(
+        timedelta(minutes=ttl_minutes).total_seconds()
+    )
+
+
 def decode_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
@@ -58,6 +84,23 @@ def decode_token(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     if payload.get("type") != TOKEN_TYPE or "sub" not in payload:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    return payload
+
+
+def decode_admin_token(token: str) -> dict:
+    """Validate an admin-scoped JWT; reject all customer tokens with 403 Forbidden."""
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    if payload.get("type") == TOKEN_TYPE:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    if payload.get("type") != ADMIN_TOKEN_TYPE or "sub" not in payload:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    if payload.get("amr") != ADMIN_PASSWORD_AMR or payload.get("scope") != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     return payload
 
 
@@ -155,3 +198,14 @@ def ensure_active_user(db: Session, user_id: int):
 def get_current_user(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
     """Load the authenticated, active User row (see ensure_active_user)."""
     return ensure_active_user(db, user_id)
+
+
+def get_admin_token_claims(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> dict:
+    """Require an admin-scoped JWT (`type='admin_access'`, `amr='admin_password'`)."""
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated"
+        )
+    return decode_admin_token(credentials.credentials)

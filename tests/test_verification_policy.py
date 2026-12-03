@@ -21,7 +21,7 @@ import time
 
 from sqlalchemy import text
 
-from tests.conftest import grant_test_posting_plan, admin_verify, auth_header, register_phone
+from tests.conftest import admin_verify, auth_header, fresh_pincode, grant_test_posting_plan, register_phone
 
 _SEQ = {"n": 0}
 
@@ -40,7 +40,7 @@ def _create(c, token):
     _SEQ["n"] += 1
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": f"Policy Flat {_SEQ['n']}",
             "transaction_type": "RENT",
             "property_type": "APARTMENT",
@@ -48,7 +48,7 @@ def _create(c, token):
             "price_period": "MONTHLY",
             "locality": f"Policy Nagar {_SEQ['n']}",
             "city": "Chennai",
-            "pincode": "600091",
+            "pincode": fresh_pincode(c),
         },
         headers=auth_header(token),
     )
@@ -122,7 +122,7 @@ def test_only_the_explicit_verify_transition_advances_the_listing(client):
         {"i": lid},
     ).fetchone()
     assert row[0] == "PASS"
-    assert "owner" in row[1]
+    assert "admin" in row[1]
     assert row[2] is not None
 
     # A verified + available listing IS publicly visible (buyer marketplace).
@@ -134,13 +134,19 @@ def test_rejected_listing_returns_to_pending_through_explicit_resubmit(client):
     token = _owner(c)
     lid = _create(c, token)["listing_id"]
 
-    r = c.post(
+    from tests.conftest import fixture_admin_headers
+    ah = fixture_admin_headers(c)
+    assert c.post(
         f"/owner/listings/{lid}/reject",
         json={"reason": "Ownership document unclear"},
         headers=auth_header(token),
+    ).status_code == 403
+    r = c.post(
+        f"/admin/listings/{lid}/reject",
+        json={"reason": "Ownership document unclear"},
+        headers=ah,
     )
     assert r.status_code == 200, r.text
-    assert r.json()["verification_status"] == "REJECTED"
     assert _state(session, lid)[0] == "REJECTED"
     # Rejected listings are not public.
     assert c.get(f"/buyer/listings/{lid}").status_code == 404

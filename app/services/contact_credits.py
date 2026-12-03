@@ -95,7 +95,7 @@ def set_pack_price(db: Session, admin_id: int, price_paise: int, active: bool, n
     other plan edits; the credit count (25) is a business constant, not
     editable here."""
     if not isinstance(price_paise, int) or price_paise < 100:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="price_paise must be at least 100")
     row = db.query(Plan).filter(Plan.code == PACK_CODE, Plan.role.is_(None)).with_for_update().first()
     if row is None:
@@ -134,11 +134,11 @@ def _lock_account(db: Session, user_id: int) -> ContactCreditAccount:
 
 
 def _legacy_plan_room(db: Session, user_id: int):
-    """(subscription, plan) when the user has an ACTIVE paid legacy buyer plan
-    (PLUS/PRO/UNLIMITED or admin-created) with quota left in its window."""
+    """(subscription, plan) when the user has an ACTIVE paid legacy/admin
+    buyer plan without credit-ledger backing and with quota left."""
     from . import buyer_plans  # existing quota logic, unchanged
 
-    active = buyer_plans._active_paid(db, user_id)
+    active = buyer_plans._active_legacy_paid(db, user_id)
     if active is None:
         return None
     sub, plan = active
@@ -155,9 +155,18 @@ def summary(db: Session, user_id: int) -> dict:
 
     acct = db.get(ContactCreditAccount, user_id)
     used = acct.free_unlocks_used if acct else 0
+    credit_balance = acct.credit_balance if acct else 0
+    free_remaining = max(FREE_LIFETIME - used, 0)
     unlocked = db.query(PropertyContactUnlock).filter(PropertyContactUnlock.user_id == user_id).count()
+    delta_rows = (
+        db.query(ContactCreditLedger.credits_delta)
+        .filter(ContactCreditLedger.user_id == user_id)
+        .all()
+    )
+    purchased_total = sum(int(d) for (d,) in delta_rows if d and int(d) > 0)
+    purchased_used = sum(-int(d) for (d,) in delta_rows if d and int(d) < 0)
     legacy = None
-    active = buyer_plans._active_paid(db, user_id)
+    active = buyer_plans._active_legacy_paid(db, user_id)
     if active is not None:
         sub, plan = active
         legacy_used = len(buyer_plans._revealed_ids(db, user_id, sub.start_date))
@@ -168,8 +177,15 @@ def summary(db: Session, user_id: int) -> dict:
     return {
         "free_unlocks_total": FREE_LIFETIME,
         "free_unlocks_used": used,
-        "free_unlocks_remaining": max(FREE_LIFETIME - used, 0),
-        "credit_balance": acct.credit_balance if acct else 0,
+        "free_unlocks_remaining": free_remaining,
+        "credit_balance": credit_balance,
+        "purchased_credits_total": purchased_total,
+        "purchased_credits_used": purchased_used,
+        "purchased_credits_remaining": credit_balance,
+        "total_credits_granted": FREE_LIFETIME + purchased_total,
+        "total_credits_used": used + purchased_used,
+        "total_credits_remaining": free_remaining + credit_balance,
+        "expires_at": None,
         "unlocked_properties": unlocked,
         "legacy_plan": legacy,
         "pack": pack_info(db),
@@ -245,25 +261,64 @@ def _outcome(label: str, row: PropertyContactUnlock, acct: ContactCreditAccount)
 # --- purchase -------------------------------------------------------------------------------
 
 
-def grant_for_payment(db: Session, payment: Payment) -> dict:
-    """Credit PACK_CREDITS for a VERIFIED payment (caller holds the payment row
-    FOR UPDATE after signature + amount verification). Idempotent: a payment
-    that already has its PURCHASE ledger row adds nothing (UNIQUE payment_id
-    is the database backstop)."""
+def grant_for_payment(
+    db: Session,
+    payment: Payment,
+    *,
+    credits: int | None = None,
+    plan_code: str | None = None,
+) -> dict:
+    """Credit `credits` (default PACK_CREDITS) for a VERIFIED payment (caller
+    holds the payment row FOR UPDATE after signature + amount verification).
+    Idempotent: a payment that already has its PURCHASE ledger row adds nothing
+    (UNIQUE payment_id is the database backstop). Preserves existing free
+    credits and never overwrites existing credit_balance."""
+    grant_amount = PACK_CREDITS if credits is None else int(credits)
+    if grant_amount <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Credit grant amount must be positive",
+        )
+    effective_code = plan_code or PACK_CODE
     acct = _lock_account(db, payment.user_id)
-    out = {"transaction_id": payment.provider_payment_id, "amount_paise": payment.amount_paise,
-           "plan_code": PACK_CODE, "credits_added": 0}
+    free_rem = max(FREE_LIFETIME - acct.free_unlocks_used, 0)
+    out = {
+        "transaction_id": payment.provider_payment_id,
+        "amount_paise": payment.amount_paise,
+        "plan_code": effective_code,
+        "credits_added": 0,
+    }
     done = db.query(ContactCreditLedger.id).filter(ContactCreditLedger.payment_id == payment.id).first()
     if done is not None:
-        return {**out, "activated": False, "credit_balance": acct.credit_balance}
+        return {
+            **out,
+            "activated": False,
+            "credit_balance": acct.credit_balance,
+            "free_unlocks_remaining": free_rem,
+            "total_credits_remaining": free_rem + acct.credit_balance,
+        }
     t = _now()
-    acct.credit_balance += PACK_CREDITS
+    acct.credit_balance += grant_amount
     acct.updated_at = t
-    db.add(ContactCreditLedger(user_id=payment.user_id, entry_type="PURCHASE", credits_delta=PACK_CREDITS,
-                               free_delta=0, balance_after=acct.credit_balance, payment_id=payment.id,
-                               reference=f"payment:{payment.id}", created_at=t))
+    db.add(ContactCreditLedger(
+        user_id=payment.user_id,
+        entry_type="PURCHASE",
+        credits_delta=grant_amount,
+        free_delta=0,
+        balance_after=acct.credit_balance,
+        payment_id=payment.id,
+        reference=f"payment:{payment.id}",
+        created_at=t,
+    ))
     db.flush()
-    return {**out, "activated": True, "credits_added": PACK_CREDITS, "credit_balance": acct.credit_balance}
+    return {
+        **out,
+        "activated": True,
+        "credits_added": grant_amount,
+        "credit_balance": acct.credit_balance,
+        "free_unlocks_remaining": free_rem,
+        "total_credits_remaining": free_rem + acct.credit_balance,
+    }
 
 
 # --- history ---------------------------------------------------------------------------------

@@ -101,10 +101,11 @@ def name_key(value) -> str:
 
 
 def display_name(primary: str, localities: list[str], pincode: str) -> str:
-    """'Primary (A, B, C) - 600053', or 'Locality - 600001' for one locality."""
-    if len(localities) <= 1:
-        return f"{(localities[0] if localities else primary)} - {pincode}"
-    return f"{primary} ({', '.join(localities)}) - {pincode}"
+    """'A, B, C - 600053', or 'Fort St George - 600009' for one locality."""
+    names = [n for n in localities if n]
+    if not names:
+        return f"{primary} - {pincode}"
+    return f"{', '.join(names)} - {pincode}"
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ class SourceRecord:
         return normalize_name(self.raw_name)
 
 
-def _bad(detail, code: int = status.HTTP_422_UNPROCESSABLE_ENTITY) -> HTTPException:
+def _bad(detail, code: int = status.HTTP_422_UNPROCESSABLE_CONTENT) -> HTTPException:
     return HTTPException(status_code=code, detail=detail)
 
 
@@ -274,7 +275,7 @@ def published_version(db: Session) -> int:
 def _snapshot(db: Session, version: int) -> tuple[list[LocationMasterRecord], list[AgentLocationGroup]]:
     recs = (
         db.query(LocationMasterRecord)
-        .filter(LocationMasterRecord.version <= version)
+        .filter(LocationMasterRecord.version <= version, LocationMasterRecord.is_active.is_(True))
         .order_by(LocationMasterRecord.record_no)
         .all()
     )
@@ -294,6 +295,7 @@ def _group_rows(recs, groups) -> list[dict]:
     rows = []
     for g in groups:
         names = [r.display_name for r in by_pin.get(g.pincode, [])]
+        raw_active = getattr(g, "is_active", True)
         rows.append({
             "id": int(g.id),
             "pincode": g.pincode,
@@ -303,16 +305,25 @@ def _group_rows(recs, groups) -> list[dict]:
             "locality_count": len(names),
             "display_name": display_name(g.primary_name, names, g.pincode),
             "needs_review": bool(g.needs_review),
+            "is_active": bool(raw_active) if raw_active is not None else True,
         })
     return rows
 
 
 def content_digest(recs, groups) -> str:
-    """Digest of exactly what the workbook shows (records + groups)."""
+    """Digest of exactly what the workbook shows (records + groups).
+
+    Inactive groups are listed separately and ONLY when there are any, so a
+    dataset with every group active digests exactly as before d0f6b2c4e8a3
+    (an already-published workbook is not mistaken for a hand-edited one)."""
+    rows = _group_rows(recs, groups)
     payload = {
         "records": [[r.record_no, r.raw_name, r.pincode, r.zone] for r in recs],
-        "groups": [[g["id"], g["pincode"], g["primary_name"], g["zone"], g["localities"]] for g in _group_rows(recs, groups)],
+        "groups": [[g["id"], g["pincode"], g["primary_name"], g["zone"], g["localities"]] for g in rows if g["is_active"]],
     }
+    inactive = sorted(g["pincode"] for g in rows if not g["is_active"])
+    if inactive:
+        payload["inactive"] = inactive
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -335,6 +346,8 @@ def build_workbook(recs, groups, version: int):
     g = wb.create_sheet(SHEET_GROUPS)
     g.append(["Location ID", "Primary Location Name", "Associated Localities", "PIN Code", "Zone", "Display Name"])
     for row in _group_rows(recs, groups):
+        if not row["is_active"]:
+            continue  # Sheet 2 = the agent options; inactive groups are not offered
         g.append([row["id"], row["primary_name"], ", ".join(row["localities"]), row["pincode"], row["zone"], row["display_name"]])
 
     for zone in ZONES:
@@ -500,6 +513,15 @@ def reconcile(db: Session) -> dict:
         return {"status": "republished", "from": meta["version"], "version": committed}
     if meta["digest"] != expected:
         return block("The workbook was changed outside RESTAMP.")
+    pub_log = (
+        db.query(LocationPublishLog)
+        .filter(LocationPublishLog.version == committed, LocationPublishLog.status == "PUBLISHED")
+        .first()
+    )
+    if pub_log and pub_log.file_sha256:
+        actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual_sha != pub_log.file_sha256:
+            return block("The workbook was changed outside RESTAMP.")
     if published_version(db) < committed:
         _publish_committed(db, path, committed)  # file is right; record it
     return {"status": "ok", "version": committed}
@@ -575,19 +597,79 @@ def _commit_and_publish(db: Session, path: Path, version: int) -> str:
 
 # ------------------------------------------------------------- postcodes ---
 
-def _postcode_for(db: Session, pincode: str, locality_name: str) -> int:
-    """The existing postcodes row for this PIN code, or a new one under a new
-    locality (existing rows are never changed)."""
+def _existing_postcode_id(db: Session, pincode: str) -> int | None:
+    """The EXISTING postcodes row for this PIN code, or None (read only).
+    Seeding and admin additions only LINK to existing rows; they never create
+    or change postcodes/localities rows."""
+    pc = db.query(Postcode.id).filter(Postcode.pincode == pincode).scalar()
+    return int(pc) if pc is not None else None
+
+
+def ensure_group_postcode(db: Session, group_id: int) -> int:
+    """The postcodes row an agent's coverage of this group is granted on,
+    creating it ONLY when the PIN has none yet. Called solely from paid /
+    trial GRANT paths (after the plan limit has passed), never from browsing,
+    checkout creation, seeding or admin edits.
+
+    Why a postcodes row: every coverage consumer (listing filters, leads,
+    admin views) reads broker_postcode_access_current, keyed by postcode_id.
+    Granting on the group instead would change all of them.
+
+    Safety:
+      - an existing row for the PIN is reused, never changed (postcodes.pincode
+        is UNIQUE, so a duplicate cannot be stored; a concurrent insert is
+        caught in a savepoint and the winner's row re-read);
+      - a new row is attached to a locality named after the group's primary
+        name (an existing locality of that name is reused);
+      - owner validation for that PIN accepts the primary name and every
+        published master locality name OF THAT PIN
+        (location_master.master_name_keys), and still refuses names of other
+        PINs with PINCODE_LOCALITY_MISMATCH.
+    The group row is locked so concurrent grants link it once."""
     from .localities import _create_locality
 
-    row = db.query(Postcode).filter(Postcode.pincode == pincode).first()
-    if row is not None:
-        return int(row.id)
-    loc = _create_locality(db, locality_name, "Chennai")
-    pc = Postcode(locality_id=loc.id, pincode=pincode)
-    db.add(pc)
+    group = db.query(AgentLocationGroup).filter(AgentLocationGroup.id == group_id).with_for_update().one()
+    if group.postcode_id is not None:
+        return int(group.postcode_id)
+    pc = _existing_postcode_id(db, group.pincode)
+    if pc is None:
+        try:
+            with db.begin_nested():
+                loc = _create_locality(db, group.primary_name, "Chennai")
+                row = Postcode(locality_id=loc.id, pincode=group.pincode)
+                db.add(row)
+                db.flush()
+                pc = int(row.id)
+            log.info("Postcode created for agent coverage of location group %s", int(group.id))
+        except IntegrityError:
+            pc = _existing_postcode_id(db, group.pincode)  # a concurrent writer won
+            if pc is None:
+                raise
+    group.postcode_id = pc  # not part of the workbook digest: nothing republishes
     db.flush()
-    return int(pc.id)
+    return pc
+
+
+def master_name_keys(db: Session, pincode: str) -> set[str]:
+    """Spelling keys of every PUBLISHED active master locality name for this PIN plus
+    its group's primary name — the secondary names owner validation may accept
+    for exactly this PIN (empty when the PIN is not in the master)."""
+    version = published_version(db)
+    keys = {
+        name_key(n)
+        for (n,) in db.query(LocationMasterRecord.display_name).filter(
+            LocationMasterRecord.pincode == pincode,
+            LocationMasterRecord.version <= version,
+            LocationMasterRecord.is_active.is_(True),
+        )
+    }
+    primary = db.query(AgentLocationGroup.primary_name).filter(
+        AgentLocationGroup.pincode == pincode, AgentLocationGroup.created_version <= version
+    ).scalar()
+    if primary:
+        keys.add(name_key(primary))
+    keys.discard("")
+    return keys
 
 
 # ------------------------------------------------------------------- seed ---
@@ -602,7 +684,7 @@ def seed(db: Session, source: Path | str = SEED_WORKBOOK, names: Path | str = PR
     if conflicts:
         raise ValueError(f"Zone conflicts within PIN codes must be resolved first: {conflicts}")
     primary = read_primary_names(names)
-    report: dict = {"source_records": len(src), "source_pincodes": len(groups_src), "postcodes_created": [],
+    report: dict = {"source_records": len(src), "source_pincodes": len(groups_src), "unlinked_pincodes": [],
                     "existing_name_differences": [], "names_updated": []}
     with master_lock(db):
         rec = reconcile(db)
@@ -647,7 +729,7 @@ def seed(db: Session, source: Path | str = SEED_WORKBOOK, names: Path | str = PR
                 raise ValueError(f"PIN {pin} has {len(recs)} localities but no reviewed primary name")
             existing_pc = db.query(Postcode).filter(Postcode.pincode == pin).first()
             if existing_pc is None:
-                report["postcodes_created"].append(pin)
+                report["unlinked_pincodes"].append(pin)
             else:
                 from ..models import Locality
 
@@ -655,7 +737,7 @@ def seed(db: Session, source: Path | str = SEED_WORKBOOK, names: Path | str = PR
                 if name_key(loc_name) not in {name_key(n) for n in names_here} | {name_key(name)}:
                     report["existing_name_differences"].append([pin, loc_name, name])
             db.add(AgentLocationGroup(
-                pincode=pin, postcode_id=_postcode_for(db, pin, name), primary_name=name, zone=recs[0].zone,
+                pincode=pin, postcode_id=_existing_postcode_id(db, pin), primary_name=name, zone=recs[0].zone,
                 needs_review=review, created_version=version, updated_version=version,
             ))
         st.committed_version = version
@@ -710,12 +792,16 @@ def add_locality(db: Session, admin_id: int, locality_name, pincode, zone, idemp
                     raise _bad({"code": LOCATION_DUPLICATE, "message": "This request key was already used for a different location."},
                                status.HTTP_409_CONFLICT)
                 return {**_result(db, prior), "replayed": True}
-        same_pin = db.query(LocationMasterRecord).filter(LocationMasterRecord.pincode == pin).all()
+        same_pin = (
+            db.query(LocationMasterRecord)
+            .filter(LocationMasterRecord.pincode == pin, LocationMasterRecord.is_active.is_(True))
+            .all()
+        )
         if any(name_key(r.display_name) == name_key(name) for r in same_pin):
             raise _bad({"code": LOCATION_DUPLICATE,
                         "message": f"{name} is already listed under PIN code {pin}."}, status.HTTP_409_CONFLICT)
         group = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == pin).with_for_update().first()
-        if group is not None and group.zone != zone:
+        if group is not None and same_pin and group.zone != zone:
             raise _bad({"code": LOCATION_ZONE_CONFLICT,
                         "message": f"PIN code {pin} is in {group.zone}. A PIN code belongs to one zone; "
                                    "check the zone or raise it for review."}, status.HTTP_409_CONFLICT)
@@ -725,17 +811,19 @@ def add_locality(db: Session, admin_id: int, locality_name, pincode, zone, idemp
         record = LocationMasterRecord(
             record_no=next_no, raw_name=name, display_name=name, pincode=pin, zone=zone, source="ADMIN",
             dedupe_key=f"{name_key(name)}|{pin}|{zone}"[:300], idempotency_key=idem, version=version,
-            created_by=admin_id,
+            is_active=True, created_by=admin_id,
         )
         db.add(record)
         created = group is None
         if created:
             group = AgentLocationGroup(
-                pincode=pin, postcode_id=_postcode_for(db, pin, name), primary_name=name, zone=zone,
+                pincode=pin, postcode_id=_existing_postcode_id(db, pin), primary_name=name, zone=zone,
                 needs_review=False, created_version=version, updated_version=version,
             )
             db.add(group)
         else:
+            if not same_pin:
+                group.primary_name, group.zone = name, zone
             group.updated_version, group.updated_at = version, _now()
         st.committed_version, st.updated_at = version, _now()
         try:
@@ -761,7 +849,7 @@ def _result(db: Session, record: LocationMasterRecord) -> dict:
     group = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == record.pincode).first()
     recs = (
         db.query(LocationMasterRecord)
-        .filter(LocationMasterRecord.pincode == record.pincode)
+        .filter(LocationMasterRecord.pincode == record.pincode, LocationMasterRecord.is_active.is_(True))
         .order_by(LocationMasterRecord.record_no)
         .all()
     )
@@ -773,23 +861,411 @@ def _result(db: Session, record: LocationMasterRecord) -> dict:
 
 def _record_dict(r: LocationMasterRecord) -> dict:
     return {
+        "id": int(r.id),
         "record_id": r.record_no,
         "locality_name": r.display_name,
         "raw_name": r.raw_name,
         "pincode": r.pincode,
         "zone": r.zone,
         "source": r.source,
+        "is_active": bool(getattr(r, "is_active", True)),
         "version": r.version,
         "created_at": r.created_at,
+        "updated_at": getattr(r, "updated_at", None),
+        "archived_at": getattr(r, "archived_at", None),
     }
+
+
+# ------------------------------------------------- admin edit / activate ---
+# Same write path as add_locality: cluster lock -> reconcile (refuse while
+# blocked) -> change -> bump committed_version -> audit -> commit + publish.
+# Group fields are part of the workbook digest, so every REAL change must be
+# a new published version; a repeat with nothing to change returns the group
+# unchanged with NO version bump and NO audit row. Records (the original
+# locality names) are never edited or deleted; the PIN code never changes.
+
+def _check_writable(db: Session) -> None:
+    rec = reconcile(db)
+    if rec["status"] == "blocked":
+        raise _bad({"code": LOCATION_UNAVAILABLE,
+                    "message": "Location management is paused: the workbook needs operator review."},
+                   status.HTTP_503_SERVICE_UNAVAILABLE)
+    if rec["status"] == "empty":
+        raise _bad({"code": LOCATION_UNAVAILABLE, "message": "The location master has not been initialised."},
+                   status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+def _locked_group(db: Session, group_id: int) -> AgentLocationGroup:
+    g = (
+        db.query(AgentLocationGroup)
+        .filter(AgentLocationGroup.id == group_id, AgentLocationGroup.created_version <= published_version(db))
+        .with_for_update()
+        .first()
+    )
+    if g is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    return g
+
+
+def _group_snapshot(g: AgentLocationGroup) -> dict:
+    return {"group_id": int(g.id), "pincode": g.pincode, "primary_name": g.primary_name, "zone": g.zone,
+            "is_active": bool(g.is_active), "needs_review": bool(g.needs_review)}
+
+
+def _group_out(db: Session, g: AgentLocationGroup) -> dict:
+    recs = (
+        db.query(LocationMasterRecord)
+        .filter(LocationMasterRecord.pincode == g.pincode, LocationMasterRecord.is_active.is_(True))
+        .order_by(LocationMasterRecord.record_no)
+        .all()
+    )
+    return _group_rows(recs, [g])[0]
+
+
+def _apply_group_change(db: Session, admin_id: int, g: AgentLocationGroup, action: str, before: dict,
+                        path: Path) -> dict:
+    from ..models import AuditLog
+
+    st = _state(db, lock=True)
+    version = int(st.committed_version) + 1
+    g.updated_version, g.updated_at = version, _now()
+    st.committed_version, st.updated_at = version, _now()
+    db.add(AuditLog(
+        user_id=admin_id, action=action, entity="agent_location_groups",
+        before_json=before, after_json={**_group_snapshot(g), "version": version}, created_at=_now(),
+    ))
+    db.flush()
+    _commit_and_publish(db, path, version)
+    return {"group": _group_out(db, g), "changed": True, "version": version}
+
+
+def update_group(db: Session, admin_id: int, group_id: int, *, primary_name=None, zone=None) -> dict:
+    """Edit a group's primary (display) name and/or zone. Setting the zone is
+    how an admin resolves a zone question; the zone each original record was
+    given is preserved on the record. Renaming marks the name as reviewed."""
+    if primary_name is None and zone is None:
+        raise _bad({"code": "LOCATION_INVALID", "message": "Nothing to update."})
+    errors = {}
+    name = None
+    if primary_name is not None:
+        name = normalize_name(primary_name)
+        if not name:
+            errors["primary_name"] = "Primary name is required."
+        elif len(name) > NAME_MAX:
+            errors["primary_name"] = f"Primary name must be at most {NAME_MAX} characters."
+        elif not re.search(r"[A-Za-z]", name):
+            errors["primary_name"] = "Primary name must contain letters."
+    new_zone = None
+    if zone is not None:
+        new_zone = normalize_name(zone)
+        if new_zone not in ZONES:
+            errors["zone"] = "Zone must be North Chennai, Central Chennai or South Chennai."
+    if errors:
+        raise _bad({"code": "LOCATION_INVALID", "message": "Please correct the highlighted fields.", "errors": errors})
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        g = _locked_group(db, group_id)
+        before = _group_snapshot(g)
+        changed = False
+        if name is not None and (name != g.primary_name or g.needs_review):
+            g.primary_name, g.needs_review = name, False
+            changed = True
+        if new_zone is not None and new_zone != g.zone:
+            g.zone = new_zone
+            changed = True
+        if not changed:
+            out = _group_out(db, g)
+            db.rollback()  # releases the row lock; nothing was written
+            return {"group": out, "changed": False, "version": int(_state(db).committed_version)}
+        return _apply_group_change(db, admin_id, g, "LOCATION_GROUP_UPDATE", before, path)
+
+
+def _sync_group_primary(db: Session, group: AgentLocationGroup, version: int, now: datetime) -> None:
+    """Keep primary_name aligned with remaining active localities when a
+    locality moves out or is archived; never changes postcode_id or grants."""
+    rem = (
+        db.query(LocationMasterRecord)
+        .filter(LocationMasterRecord.pincode == group.pincode, LocationMasterRecord.is_active.is_(True))
+        .order_by(LocationMasterRecord.record_no)
+        .all()
+    )
+    if rem and name_key(group.primary_name) not in {name_key(r.display_name) for r in rem}:
+        group.primary_name = rem[0].display_name
+    group.updated_version = version
+    group.updated_at = now
+
+
+def _record_audit_snapshot(r: LocationMasterRecord) -> dict:
+    return {
+        "id": int(r.id),
+        "record_no": r.record_no,
+        "locality_name": r.display_name,
+        "raw_name": r.raw_name,
+        "pincode": r.pincode,
+        "zone": r.zone,
+        "source": r.source,
+        "is_active": bool(getattr(r, "is_active", True)),
+    }
+
+
+def update_locality(
+    db: Session,
+    admin_id: int,
+    record_id: int,
+    *,
+    locality_name: str | None = None,
+    pincode: str | None = None,
+    zone: str | None = None,
+) -> dict:
+    """Edit an active locality's name, PIN code (moving it between PIN groups)
+    and/or region. Preserves existing agent postcode grants and subscriptions."""
+    if locality_name is None and pincode is None and zone is None:
+        raise _bad({"code": "LOCATION_INVALID", "message": "Nothing to update."})
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        pub = published_version(db)
+        record = (
+            db.query(LocationMasterRecord)
+            .filter(
+                LocationMasterRecord.id == record_id,
+                LocationMasterRecord.version <= pub,
+                LocationMasterRecord.is_active.is_(True),
+            )
+            .with_for_update()
+            .first()
+        )
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        new_name, new_pin, new_zone = validate_input(
+            record.display_name if locality_name is None else locality_name,
+            record.pincode if pincode is None else pincode,
+            record.zone if zone is None else zone,
+        )
+        old_pin = record.pincode
+        old_group = (
+            db.query(AgentLocationGroup)
+            .filter(AgentLocationGroup.pincode == old_pin)
+            .with_for_update()
+            .first()
+        )
+        if (new_name, new_pin, new_zone) == (record.display_name, record.pincode, record.zone):
+            out_g = _group_out(db, old_group) if old_group is not None else None
+            db.rollback()
+            return {
+                "record": _record_dict(record),
+                "group": out_g,
+                "old_group": None,
+                "moved": False,
+                "changed": False,
+                "version": int(_state(db).committed_version),
+            }
+
+        active_in_new = (
+            db.query(LocationMasterRecord)
+            .filter(
+                LocationMasterRecord.pincode == new_pin,
+                LocationMasterRecord.is_active.is_(True),
+                LocationMasterRecord.id != record.id,
+            )
+            .all()
+        )
+        if any(name_key(r.display_name) == name_key(new_name) for r in active_in_new):
+            raise _bad(
+                {"code": LOCATION_DUPLICATE, "message": f"{new_name} is already listed under PIN code {new_pin}."},
+                status.HTTP_409_CONFLICT,
+            )
+
+        moved = new_pin != old_pin
+        new_group = None
+        if not moved:
+            if old_group is not None and active_in_new and new_zone != old_group.zone:
+                raise _bad(
+                    {
+                        "code": LOCATION_ZONE_CONFLICT,
+                        "message": f"PIN code {old_pin} has other localities in {old_group.zone}. "
+                                   "Change the group's zone or move this locality to another PIN.",
+                    },
+                    status.HTTP_409_CONFLICT,
+                )
+        else:
+            new_group = (
+                db.query(AgentLocationGroup)
+                .filter(AgentLocationGroup.pincode == new_pin)
+                .with_for_update()
+                .first()
+            )
+            if new_group is not None and active_in_new and new_group.zone != new_zone:
+                raise _bad(
+                    {
+                        "code": LOCATION_ZONE_CONFLICT,
+                        "message": f"PIN code {new_pin} is in {new_group.zone}. A PIN code belongs to one zone; "
+                                   "check the zone or raise it for review.",
+                    },
+                    status.HTTP_409_CONFLICT,
+                )
+
+        from ..models import AuditLog
+
+        now = _now()
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        before = _record_audit_snapshot(record)
+        old_name = record.display_name
+        record.raw_name = new_name
+        record.display_name = new_name
+        record.pincode = new_pin
+        record.zone = new_zone
+        record.updated_at = now
+        record.dedupe_key = f"{name_key(new_name)}|{new_pin}|{new_zone}"[:300] if record.source == "ADMIN" else None
+        db.flush()
+
+        if not moved:
+            if old_group is None:
+                old_group = AgentLocationGroup(
+                    pincode=new_pin, postcode_id=_existing_postcode_id(db, new_pin),
+                    primary_name=new_name, zone=new_zone, needs_review=False, is_active=True,
+                    created_version=version, updated_version=version,
+                )
+                db.add(old_group)
+            else:
+                if name_key(old_group.primary_name) == name_key(old_name):
+                    old_group.primary_name = new_name
+                old_group.zone = new_zone
+                old_group.updated_version = version
+                old_group.updated_at = now
+            target_group = old_group
+        else:
+            if old_group is not None:
+                _sync_group_primary(db, old_group, version, now)
+            if new_group is None:
+                new_group = AgentLocationGroup(
+                    pincode=new_pin, postcode_id=_existing_postcode_id(db, new_pin),
+                    primary_name=new_name, zone=new_zone, needs_review=False, is_active=True,
+                    created_version=version, updated_version=version,
+                )
+                db.add(new_group)
+            else:
+                if not active_in_new:
+                    new_group.primary_name = new_name
+                    new_group.zone = new_zone
+                new_group.updated_version = version
+                new_group.updated_at = now
+            target_group = new_group
+
+        st.committed_version = version
+        st.updated_at = now
+        db.flush()
+        db.add(AuditLog(
+            user_id=admin_id,
+            action="LOCATION_MASTER_UPDATE",
+            entity="location_master_records",
+            before_json=before,
+            after_json={**_record_audit_snapshot(record), "moved": moved, "version": version},
+            created_at=now,
+        ))
+        _commit_and_publish(db, path, version)
+        return {
+            "record": _record_dict(record),
+            "group": _group_out(db, target_group),
+            "old_group": _group_out(db, old_group) if (moved and old_group is not None) else None,
+            "moved": moved,
+            "changed": True,
+            "version": version,
+        }
+
+
+def archive_locality(db: Session, admin_id: int, record_id: int) -> dict:
+    """Soft-archive a locality record and recalculate its PIN group's display
+    name and count. Existing agent postcode grants and subscriptions are untouched."""
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        pub = published_version(db)
+        record = (
+            db.query(LocationMasterRecord)
+            .filter(LocationMasterRecord.id == record_id, LocationMasterRecord.version <= pub)
+            .with_for_update()
+            .first()
+        )
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        group = (
+            db.query(AgentLocationGroup)
+            .filter(AgentLocationGroup.pincode == record.pincode)
+            .with_for_update()
+            .first()
+        )
+        if not record.is_active:
+            out_g = _group_out(db, group) if group is not None else None
+            db.rollback()
+            return {
+                "record": _record_dict(record),
+                "group": out_g,
+                "changed": False,
+                "version": int(_state(db).committed_version),
+            }
+
+        from ..models import AuditLog
+
+        now = _now()
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        before = _record_audit_snapshot(record)
+        record.is_active = False
+        record.archived_at = now
+        record.updated_at = now
+        record.dedupe_key = None
+        db.flush()
+        if group is not None:
+            _sync_group_primary(db, group, version, now)
+        st.committed_version = version
+        st.updated_at = now
+        db.flush()
+        db.add(AuditLog(
+            user_id=admin_id,
+            action="LOCATION_MASTER_ARCHIVE",
+            entity="location_master_records",
+            before_json=before,
+            after_json={**_record_audit_snapshot(record), "version": version},
+            created_at=now,
+        ))
+        _commit_and_publish(db, path, version)
+        return {
+            "record": _record_dict(record),
+            "group": _group_out(db, group) if group is not None else None,
+            "changed": True,
+            "version": version,
+        }
+
+
+def set_group_active(db: Session, admin_id: int, group_id: int, active: bool) -> dict:
+    """Activate / deactivate a group. Deactivation hides it from the agent
+    options and from NEW grants only: no coverage grant, subscription or
+    record is changed or deleted. Same-state repeats are no-ops (no audit)."""
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        g = _locked_group(db, group_id)
+        if bool(g.is_active) == bool(active):
+            out = _group_out(db, g)
+            db.rollback()
+            return {"group": out, "changed": False, "version": int(_state(db).committed_version)}
+        before = _group_snapshot(g)
+        g.is_active = bool(active)
+        action = "LOCATION_GROUP_ACTIVATE" if active else "LOCATION_GROUP_DEACTIVATE"
+        return _apply_group_change(db, admin_id, g, action, before, path)
 
 
 # --------------------------------------------------------------- queries ---
 
 def list_records(db: Session, *, q: str | None, zone: str | None, pincode: str | None,
-                 page: int, page_size: int) -> dict:
+                 page: int, page_size: int, include_archived: bool = False) -> dict:
     """Admin view of individual records (all committed versions)."""
     base = db.query(LocationMasterRecord)
+    if not include_archived:
+        base = base.filter(LocationMasterRecord.is_active.is_(True))
     if zone:
         base = base.filter(LocationMasterRecord.zone == zone)
     if pincode:
@@ -806,12 +1282,17 @@ def list_records(db: Session, *, q: str | None, zone: str | None, pincode: str |
     }
 
 
-def list_groups(db: Session, *, q: str | None = None, zone: str | None = None) -> dict:
+def list_groups(db: Session, *, q: str | None = None, zone: str | None = None,
+                admin: bool = False) -> dict:
     """Agent location options: exactly one per PIN code, only the published
-    dataset. Search matches PIN code, primary name and any locality."""
+    dataset, ACTIVE non-empty groups only. Search matches PIN code, primary name
+    and any locality. ``admin=True`` also returns inactive/empty groups with their
+    is_active / needs_review flags (the public item shape is unchanged)."""
     version = published_version(db)
     recs, groups = _snapshot(db, version)
     rows = _group_rows(recs, groups)
+    if not admin:
+        rows = [r for r in rows if r["is_active"] and r["locality_count"] > 0]
     if zone:
         rows = [r for r in rows if r["zone"] == zone]
     if q and q.strip():
@@ -821,11 +1302,14 @@ def list_groups(db: Session, *, q: str | None = None, zone: str | None = None) -
             r for r in rows
             if term in r["pincode"]
             or term in r["primary_name"].lower()
+            or term in r["display_name"].lower()
             or any(term in n.lower() for n in r["localities"])
             or (key and (key in name_key(r["primary_name"]) or any(key in name_key(n) for n in r["localities"])))
         ]
-    for r in rows:
-        r.pop("needs_review", None)
+    if not admin:
+        for r in rows:
+            r.pop("needs_review", None)
+            r.pop("is_active", None)
     return {"items": rows, "total": len(rows), "version": version, "zones": list(ZONES)}
 
 
@@ -837,7 +1321,12 @@ def status_summary(db: Session) -> dict:
         "published_version": int(st.published_version),
         "blocked_reason": st.blocked_reason,
         "pending_publications": int(pending or 0),
-        "records": int(db.query(func.count(LocationMasterRecord.id)).scalar() or 0),
+        "records": int(
+            db.query(func.count(LocationMasterRecord.id))
+            .filter(LocationMasterRecord.is_active.is_(True))
+            .scalar()
+            or 0
+        ),
         "groups": int(db.query(func.count(AgentLocationGroup.id)).scalar() or 0),
         "storage_problem": storage_problem(),
     }
@@ -855,15 +1344,30 @@ def groups_for_postcodes(db: Session, postcode_ids) -> dict[int, AgentLocationGr
 
 
 def resolve_group_ids(db: Session, group_ids) -> tuple[list[AgentLocationGroup], list[int]]:
-    """(published groups for the ids, unknown ids). Unpublished groups are
-    treated as unknown (agents never see them)."""
+    """(published ACTIVE non-empty groups for the ids, unknown ids). Unpublished,
+    inactive, and empty groups are treated as unknown, so they can never be NEWLY
+    granted; coverage an agent already holds is not affected (grants are
+    never revoked here). READ ONLY: a group without a postcodes row is still
+    valid here; its row is linked or created by ensure_group_postcode only
+    when coverage is actually granted."""
     ids = sorted({int(i) for i in group_ids or [] if str(i).strip().isdigit()})
     if not ids:
         return [], []
     version = published_version(db)
+    active_pins = (
+        db.query(LocationMasterRecord.pincode)
+        .filter(LocationMasterRecord.version <= version, LocationMasterRecord.is_active.is_(True))
+        .distinct()
+        .scalar_subquery()
+    )
     found = (
         db.query(AgentLocationGroup)
-        .filter(AgentLocationGroup.id.in_(ids), AgentLocationGroup.created_version <= version)
+        .filter(
+            AgentLocationGroup.id.in_(ids),
+            AgentLocationGroup.created_version <= version,
+            AgentLocationGroup.is_active.is_(True),
+            AgentLocationGroup.pincode.in_(active_pins),
+        )
         .all()
     )
     have = {int(g.id) for g in found}

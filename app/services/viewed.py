@@ -72,8 +72,7 @@ def _items(db: Session, rows, buyer_user_id: int) -> list[dict]:
             "viewed_at": _viewed_at_out(viewed_at),
             "listing": card,
         })
-    covers = listing_svc.fetch_cover_map(db, [i["property_listing_id"] for i in items])
-    listing_svc.attach_covers([i["listing"] for i in items], covers)
+    listing_svc.attach_media_metadata(db, [i["listing"] for i in items])
     return items
 
 

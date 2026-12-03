@@ -101,9 +101,14 @@ def test_refuses_production_classified_process(monkeypatch):
 
 
 def test_default_url_comes_from_settings_and_is_checked(monkeypatch):
-    # With no injected URL the script checks settings.DATABASE_URL — here the
-    # test DB (restamp_test), which must be refused.
+    # With no injected URL the script checks settings.DATABASE_URL — here a
+    # non-dev DB (restamp_test), which must be refused.
     monkeypatch.setattr(config_module, "is_production", lambda: False)
+    monkeypatch.setattr(
+        config_module.settings,
+        "DATABASE_URL",
+        "mysql+pymysql://u:p@localhost/restamp_test",
+    )
     out = []
     assert bootstrap.main(["--user-id", "1"], session_factory=_never_called, out=out.append) == 2
     assert "restamp_dev" in out[0]

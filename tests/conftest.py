@@ -407,8 +407,32 @@ def grant_posting_plan_for_user(session, user_id: int, role: str = "OWNER") -> N
     session.flush()
 
 
+def mint_admin_headers(session, user_id: int, admin_role: str = "SUPER_ADMIN", username: str | None = None) -> dict:
+    """Provision AdminCredential if absent and return Bearer headers with an admin-scoped JWT."""
+    from datetime import datetime, timezone
+    from app.models import AdminCredential
+    from app.security import create_admin_access_token
+    from app.services import admin_auth
+
+    cred = session.get(AdminCredential, user_id)
+    if cred is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+        cred = AdminCredential(
+            user_id=user_id,
+            username=(username or f"test_admin_{user_id}_{os.getpid()}").lower(),
+            password_hash=admin_auth.hash_password("TestAdminPass!123"),
+            password_updated_at=now,
+            failed_attempts=0,
+        )
+        session.add(cred)
+        session.flush()
+    pwd_v = admin_auth.password_version_epoch(cred.password_updated_at)
+    token, _ = create_admin_access_token(user_id, admin_role, pwd_version=pwd_v)
+    return auth_header(token)
+
+
 def fixture_admin_headers(c) -> dict:
-    """Headers of a SUPER_ADMIN created once per test (real admin_accounts row)."""
+    """Headers of a SUPER_ADMIN created once per test (real admin_accounts + admin_credentials row)."""
     cached = getattr(c, "_fixture_admin_headers", None)
     if cached is not None:
         return cached
@@ -419,7 +443,7 @@ def fixture_admin_headers(c) -> dict:
         {"u": tok["user_id"]},
     )
     c.test_session.flush()
-    c._fixture_admin_headers = auth_header(tok["access_token"])
+    c._fixture_admin_headers = mint_admin_headers(c.test_session, tok["user_id"], "SUPER_ADMIN")
     return c._fixture_admin_headers
 
 
@@ -457,4 +481,18 @@ def seed_verified(c, listing_id) -> None:
     owner_id = session.get(PropertyListing, listing_id).user_id
     owner_svc.transition_verification(session, owner_id, listing_id, "VERIFIED")
     session.flush()
+
+
+@pytest.fixture()
+def google_signin_enabled(monkeypatch):
+    """Explicit opt-in for tests of the (default-disabled) Google routes.
+
+    OTP is the only sign-in method: /auth/google and /auth/google/link are
+    refused (501) unless RESTAMP_GOOGLE_ENABLED=1. Tests that cover how those
+    routes behave WHEN an operator opts in use this fixture; everything else
+    runs with the production default (disabled).
+    """
+    from app.config import settings as _settings
+
+    monkeypatch.setattr(_settings, "GOOGLE_ENABLED", True)
 

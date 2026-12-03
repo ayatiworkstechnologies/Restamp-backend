@@ -25,11 +25,11 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import exists, func, or_
 from sqlalchemy.orm import Session
 
 from .db import SessionLocal, engine
-from .models.properties import PropertyListing
+from .models.properties import PhysicalProperty, PropertyListing, PropertyMedia
 from .services import owner_listings as owner_svc
 
 log = logging.getLogger("restamp.worker")
@@ -57,13 +57,28 @@ async def _process_due_listings() -> int:
 
         due_listings = (
             db.query(PropertyListing.id)
+            .join(PhysicalProperty, PropertyListing.physical_property_id == PhysicalProperty.id)
             .filter(
                 PropertyListing.verification_status == "PENDING",
                 PropertyListing.listing_status == "AVAILABLE",
                 PropertyListing.deleted_at.is_(None),
                 PropertyListing.submitted_at.is_not(None),
                 PropertyListing.submitted_at <= cutoff,
+                PropertyListing.price_paise > 0,
+                PhysicalProperty.latitude.is_not(None),
+                PhysicalProperty.longitude.is_not(None),
+                exists().where(PropertyMedia.property_listing_id == PropertyListing.id),
+                # Photo readiness: a listing whose declared uploads are not
+                # confirmed is never picked (and cannot starve the batch);
+                # once confirmed, the same 2-minute wait runs from the
+                # confirmation. transition_verification_automatic re-checks
+                # all of this under the row lock.
+                or_(
+                    PropertyListing.photos_expected.is_(None),
+                    PropertyListing.photos_confirmed_at <= cutoff,
+                ),
             )
+            .order_by(PropertyListing.submitted_at.asc(), PropertyListing.id.asc())
             .limit(BATCH_SIZE)
             .all()
         )

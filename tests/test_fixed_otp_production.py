@@ -273,13 +273,18 @@ def test_fixed_otp_session_cannot_read_other_users(client, monkeypatch):
 
 def test_fixed_otp_session_cannot_link_google(client, monkeypatch):
     c, _ = client
-    _prod(monkeypatch)
+    _prod(monkeypatch)  # production default: Google sign-in disabled (OTP only)
 
     def _must_not_verify():
         raise AssertionError("Google verification must not run for fixed-OTP sessions")
 
     monkeypatch.setattr(google_svc, "get_verifier", _must_not_verify)
     h = auth_header(_fixed_otp_login(c, _phone()).json()["access_token"])
+    # Default: the route itself is refused (501) before anything runs.
+    r = c.post("/auth/google/link", json={"id_token": "anything"}, headers=h)
+    assert r.status_code == 501, r.text
+    # Even if an operator opts in to Google, a fixed-OTP session stays refused.
+    _prod(monkeypatch, GOOGLE_ENABLED=True, GOOGLE_CLIENT_ID="test-client.apps.googleusercontent.com")
     r = c.post("/auth/google/link", json={"id_token": "anything"}, headers=h)
     assert r.status_code == 403 and r.json() == {"detail": "Forbidden"}
 
@@ -287,23 +292,30 @@ def test_fixed_otp_session_cannot_link_google(client, monkeypatch):
 # --- ordinary (non-fixed-OTP) sessions keep their behaviour ---------------------
 
 def test_normal_admin_session_still_works_with_flag_on(client, monkeypatch):
+    from tests.conftest import mint_admin_headers
     c, session = client
     uid, _ = _local_user(c)
     other_uid, _ = _local_user(c)
     _grant_admin(session, uid)
     _prod(monkeypatch)
-    token, _ = create_access_token(uid, "BUYER")  # no amr: e.g. a Google login
-    h = auth_header(token)
-    assert c.get("/admin/me", headers=h).status_code == 200
-    assert c.get("/admin/users", headers=h).status_code == 200
-    assert c.get(f"/users/{other_uid}", headers=h).status_code == 200
+    # Customer tokens (even without fixed_otp amr) are rejected on admin endpoints.
+    cust_token, _ = create_access_token(uid, "BUYER")
+    cust_h = auth_header(cust_token)
+    assert c.get("/admin/me", headers=cust_h).status_code == 403
+    assert c.get(f"/users/{other_uid}", headers=cust_h).status_code == 403
+    # Dedicated admin-scoped token accesses admin endpoints normally.
+    adm_h = mint_admin_headers(session, uid, "SUPER_ADMIN")
+    assert c.get("/admin/me", headers=adm_h).status_code == 200
+    assert c.get("/admin/users", headers=adm_h).status_code == 200
 
 
 def test_google_link_and_login_unchanged_for_normal_sessions(client, monkeypatch):
+    """Opt-in path only (RESTAMP_GOOGLE_ENABLED=1): ordinary sessions keep the
+    previous Google link/login behaviour, while Google customer JWTs cannot access admin routes."""
     c, session = client
     uid, _ = _local_user(c)
     _grant_admin(session, uid)
-    _prod(monkeypatch)
+    _prod(monkeypatch, GOOGLE_ENABLED=True, GOOGLE_CLIENT_ID="test-client.apps.googleusercontent.com")
     subject = "google-sub-" + _secrets.token_hex(6)
     monkeypatch.setattr(google_svc, "get_verifier", lambda: _FakeVerifier(subject))
     token, _ = create_access_token(uid, "BUYER")
@@ -313,7 +325,7 @@ def test_google_link_and_login_unchanged_for_normal_sessions(client, monkeypatch
     g = c.post("/auth/google", json={"id_token": "t"})
     assert g.status_code == 200, g.text
     assert "amr" not in _claims(g.json()["access_token"])
-    assert c.get("/admin/me", headers=auth_header(g.json()["access_token"])).status_code == 200
+    assert c.get("/admin/me", headers=auth_header(g.json()["access_token"])).status_code == 403
 
 
 # --- token and account checks are unchanged ----------------------------------

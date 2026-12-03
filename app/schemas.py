@@ -95,15 +95,46 @@ class GoogleAuthIn(BaseModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"
     expires_in: int
     user_id: int
     role: str | None
+    profile_completed: bool = False
+    available_roles: list[str] = Field(default_factory=list)
+
+
+class CompleteRegistrationIn(BaseModel):
+    display_name: str = Field(min_length=1, max_length=255)
+    email: str | None = Field(default=None, max_length=255)
+    role: Literal["BUYER", "OWNER", "DEALER", "BROKER"]
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        trimmed = v.strip()
+        if not trimmed:
+            return ""
+        import re as _re
+        if not _re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", trimmed):
+            raise ValueError("email is not a valid address")
+        return trimmed.lower()
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("display_name cannot be empty or whitespace-only")
+        if len(trimmed) > 255:
+            raise ValueError("display_name cannot exceed 255 characters")
+        return trimmed
 
 
 class RefreshTokenIn(BaseModel):
-    refresh_token: str
-    token_hash: str
+    refresh_token: str = Field(min_length=1, max_length=512)
 
 
 class PosterPlanOut(BaseModel):
@@ -116,7 +147,7 @@ class PosterPlanOut(BaseModel):
 
 
 class CapabilitiesOut(BaseModel):
-    """Backend-authoritative capabilities (Buyer always; Owner XOR Dealer)."""
+    """Backend-authoritative capabilities (Owner and Dealer can coexist)."""
     buyer: bool
     poster_type: str | None
     owner: bool
@@ -126,9 +157,7 @@ class CapabilitiesOut(BaseModel):
     can_post: bool = False
     active_mode: str | None
     allowed_modes: list[str]
-    # Dealer accounts may also hold an Owner plan (unlocks My Properties).
-    owner_addon_plan: dict | None = None
-    can_post_owner: bool = False
+    available_roles: list[str] = Field(default_factory=list)
 
 
 class PosterTypeConvertIn(BaseModel):
@@ -149,10 +178,14 @@ class PosterTypeConvertOut(BaseModel):
 class MeOut(BaseModel):
     id: int
     display_name: str
+    phone: str | None = None
     email: str | None = None
+    email_verified: bool = False
     role: str | None
     providers: list[str]
     is_admin: bool
+    profile_completed: bool = False
+    available_roles: list[str] = Field(default_factory=list)
     capabilities: CapabilitiesOut | None = None
 
 
@@ -175,6 +208,7 @@ class ListingCard(BaseModel):
     price_display: str
     transaction_type: str
     property_type: str
+    property_subtype: str | None = None
     construction_status: str | None
     description: str | None
     area_value: int | None
@@ -183,10 +217,15 @@ class ListingCard(BaseModel):
     bathrooms: int | None
     address_line: str | None
     locality: str
+    sub_locality: str | None = None
     city: str
+    district: str | None = None
+    state: str | None = None
+    state_code: str | None = None
     pincode: str
     location_label: str
     cover_image_url: str | None
+    photo_count: int = 0
 
 
 class ListingsResponse(BaseModel):
@@ -235,8 +274,24 @@ class BrokerLocationsResponse(BaseModel):
     total: int
 
 
+class ListingPhotoOut(BaseModel):
+    """One gallery photo with its stable media id, order, and category.
+
+    ``id`` is the ``property_media`` primary key — the frontend must use it
+    (not the URL) to track removals, cover selection, and ordering in Edit
+    mode. Cover = ``order_index`` 0 (``is_cover`` mirrors that rule).
+    """
+
+    id: int
+    url: str
+    category: str | None = None
+    order_index: int = 0
+    is_cover: bool = False
+
+
 class ListingDetail(ListingCard):
     gallery: list[str]
+    photos: list[ListingPhotoOut] = Field(default_factory=list)
     verification_status: str
     listing_status: str
     # Phone-sanitized owner display name (null when the owner has no safe
@@ -247,6 +302,18 @@ class ListingDetail(ListingCard):
     facing: str | None = None
     floor_on: str | None = None
     total_floors: int | None = None
+    # Exact map location. Populated ONLY for authorised viewers (signed-in
+    # buyers; dealers whose plan covers the listing) by the router; guests
+    # always get null here (see listings.attach_exact_location). Null too for
+    # legacy listings that have no saved pin.
+    latitude: float | None = None
+    longitude: float | None = None
+    google_place_id: str | None = None
+    formatted_address: str | None = None
+    # Owner-declared RERA registration (format-checked only; null = not
+    # answered). Public listing information, shown on the detail page.
+    has_rera: bool | None = None
+    rera_number: str | None = None
 
 
 class ContactRevealOut(BaseModel):
@@ -291,6 +358,13 @@ class ContactEntitlementOut(BaseModel):
     free_unlocks_used: int
     free_unlocks_remaining: int
     credit_balance: int
+    purchased_credits_total: int = 0
+    purchased_credits_used: int = 0
+    purchased_credits_remaining: int = 0
+    total_credits_granted: int = 0
+    total_credits_used: int = 0
+    total_credits_remaining: int = 0
+    expires_at: datetime | None = None
     unlocked_properties: int
     legacy_plan: LegacyBuyerPlanOut | None = None
     pack: ContactCreditPackOut
@@ -741,6 +815,63 @@ CHENNAI_PINCODE_ERROR = (
     "Please enter a valid pincode between 600001 and 600118."
 )
 
+# Pan-India listing pincode policy: exactly 6 numeric digits, first digit 1-9.
+INDIAN_PINCODE_PATTERN = r"^[1-9]\d{5}$"
+INDIAN_PINCODE_ERROR = "Please enter a valid 6-digit Indian pincode."
+
+
+def is_valid_indian_pincode(value: str | None) -> bool:
+    """True when ``value`` is a 6-digit Indian PIN code starting with 1-9."""
+    s = str(value or "").strip()
+    return bool(re.fullmatch(INDIAN_PINCODE_PATTERN, s))
+
+
+# --- RERA registration number (optional, owner-declared) -----------------------
+# Each State/UT RERA authority uses its own format, and several states have
+# changed format over time, e.g. "P51700000001" (MahaRERA), "PRM/KA/RERA/1251/
+# 309/PR/171014/000287" (Karnataka), "TN/29/Building/0007/2017" (Tamil Nadu),
+# "RC/REP/HARERA/GGM/123/2019" (Haryana). There is no single official pattern
+# and no public verification API, so a per-state regex would wrongly reject
+# real numbers. The rule is therefore deliberately STRUCTURAL ONLY:
+#   - 6..50 characters after trimming, upper-cased, inner whitespace collapsed
+#   - only A-Z, 0-9 and the separators / - . _ ( ) and space
+#   - starts and ends with a letter or digit, and contains at least one digit
+#   - no two separators in a row (catches "//" and "--" typos)
+# Passing this check means "plausibly formatted", NEVER "registered": the API
+# and the app must not describe a number as verified with RERA.
+RERA_NUMBER_MAX_LENGTH = 50
+RERA_NUMBER_ERROR = (
+    "Enter a valid RERA registration number (6-50 letters, digits and / - . _ ( ) only)."
+)
+RERA_REQUIRED_ERROR = "RERA registration number is required when the property has RERA registration."
+RERA_NOT_ALLOWED_ERROR = "Remove the RERA registration number or answer Yes to RERA registration."
+_RERA_RE = re.compile(r"^[A-Z0-9](?:[A-Z0-9]|[/\-._() ](?![/\-._ ])){4,48}[A-Z0-9)]$")
+
+
+def normalize_rera_number(value: str | None) -> str | None:
+    """Trim/upper-case a RERA number and check its structure; '' -> None.
+    Raises ValueError(RERA_NUMBER_ERROR) for a malformed non-empty value."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(RERA_NUMBER_ERROR)
+    s = " ".join(value.split()).upper()
+    if not s:
+        return None
+    if len(s) > RERA_NUMBER_MAX_LENGTH or not _RERA_RE.fullmatch(s) or not re.search(r"\d", s):
+        raise ValueError(RERA_NUMBER_ERROR)
+    return s
+
+
+def normalize_indian_pincode(value: str | None) -> str | None:
+    """Validate and trim an Indian 6-digit PIN code; None passes through."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s or not is_valid_indian_pincode(s):
+        raise ValueError(INDIAN_PINCODE_ERROR)
+    return s
+
 
 def is_chennai_service_pincode(value: str) -> bool:
     """The single Chennai service-area pincode policy: six digits, inside the
@@ -855,22 +986,25 @@ def _normalize_months(value: int | str | None, mapping: dict[str, int | None], f
     if isinstance(value, bool):
         raise ValueError(f"{field} must be months or a duration label")
     if isinstance(value, int):
-        if value < 0:
-            raise ValueError(f"{field} must be >= 0")
+        if value < 0 or value > 65535:
+            raise ValueError(f"{field} out of range")
         return value
     key = " ".join(str(value).strip().split()).lower()
     if key in mapping:
         return mapping[key]
     if re.fullmatch(r"\d+", key):
-        return int(key)
+        n = int(key)
+        if n > 65535:
+            raise ValueError(f"{field} out of range")
+        return n
     raise ValueError(f"{field} must be months or one of {sorted(mapping)}")
 
 
 class RentTermsIn(BaseModel):
     """RENT terms as rupees/labels; service converts to paise/months."""
 
-    security_deposit_rupees: int | None = Field(default=None, ge=0)
-    maintenance_rupees: int | None = Field(default=None, ge=0)
+    security_deposit_rupees: int | None = Field(default=None, ge=0, le=999_999_999_999)
+    maintenance_rupees: int | None = Field(default=None, ge=0, le=999_999_999_999)
     maintenance_period: str | None = None
     is_negotiable: bool | None = None
     available_from: str | date | None = None
@@ -947,31 +1081,46 @@ class OwnerListingCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     transaction_type: str = Field(default="BUY")
     property_type: str = Field(default="APARTMENT")
-    price_rupees: int = Field(ge=1)  # frontend sends rupees; we convert to paise
+    property_subtype: str | None = Field(default=None, max_length=64)
+    price_rupees: int = Field(ge=1, le=999_999_999_999)  # frontend sends rupees; we convert to paise
     price_period: str = Field(default="TOTAL")  # TOTAL | MONTHLY
     description: str | None = Field(default=None, max_length=5000)
     construction_status: str | None = None
-    # Location (free-text; service does best-effort lookup/create)
+    # Location (free-text; service does best-effort state-aware lookup/create)
     locality: str = Field(min_length=1, max_length=255)
-    city: str = Field(min_length=1, max_length=255)
+    # City is kept in the location chain (search, cards, dealer areas) but the
+    # app no longer asks for it: when omitted, the router derives it from the
+    # district (an explicit whitespace-only value is still a 422).
+    city: str | None = Field(default=None, min_length=1, max_length=255)
     district: str | None = Field(default=None, max_length=255)
-    pincode: str = Field(pattern=CHENNAI_PINCODE_PATTERN, max_length=10)
+    state: str | None = Field(default=None, max_length=100)
+    state_code: str | None = Field(default=None, max_length=10)
+    pincode: str = Field(pattern=INDIAN_PINCODE_PATTERN, max_length=10)
     address_line: str | None = Field(default=None, max_length=500)
     sub_locality: str | None = Field(default=None, max_length=255)
     society_name: str | None = Field(default=None, max_length=255)
     house_no: str | None = Field(default=None, max_length=100)
     landmark: str | None = Field(default=None, max_length=255)
+    # Exact map pin (Google Maps). Required for a new listing submission and
+    # validated as a pair by the service (owner_listings.validate_coordinates);
+    # optional here so drafts/partial PATCHes keep working and the service
+    # owns the single source of the rule. Ranges are checked here too.
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
+    # Google Maps reference metadata. google_place_id is informational only
+    # (never proof of location); formatted_address is Google's string and
+    # never replaces the owner-entered address_line. Blank strings -> None.
+    google_place_id: str | None = Field(default=None, max_length=255)
+    formatted_address: str | None = Field(default=None, max_length=500)
     # Physical attributes
-    area_value: int | None = Field(default=None, ge=1)
+    area_value: int | None = Field(default=None, ge=1, le=4_294_967_295)
     area_unit: str | None = Field(default=None, max_length=20)
     bedrooms: int | None = Field(default=None, ge=0, le=99)
     bathrooms: int | None = Field(default=None, ge=0, le=99)
     balconies: int | None = Field(default=None, ge=0, le=99)
-    built_up_area: int | None = Field(default=None, ge=1)
-    super_built_up_area: int | None = Field(default=None, ge=1)
-    total_floors: int | None = Field(default=None, ge=0)
+    built_up_area: int | None = Field(default=None, ge=1, le=4_294_967_295)
+    super_built_up_area: int | None = Field(default=None, ge=1, le=4_294_967_295)
+    total_floors: int | None = Field(default=None, ge=0, le=65535)
     floor_on: str | None = Field(default=None, max_length=10)
     is_duplex: bool | None = None
     property_age_band: str | None = None
@@ -996,6 +1145,30 @@ class OwnerListingCreate(BaseModel):
     # Media URLs (legacy) + per-photo metadata (category persisted)
     images: list[str] = Field(default_factory=list)
     photos: list[ListingPhotoIn] | None = None
+    # Photo-upload readiness: how many photos the listing will have once the
+    # client has uploaded every picked file (remote URLs in the payload count
+    # too). When set, the listing cannot be auto-verified until
+    # POST /owner/listings/{id}/photos/complete confirms them all. Omitted by
+    # old clients: their listings keep the legacy rules.
+    photos_expected: int | None = Field(default=None, ge=1, le=20)
+    # Optional RERA registration (explicit Yes/No; null = not answered).
+    has_rera: bool | None = None
+    rera_number: str | None = Field(default=None, max_length=80)
+
+    @field_validator("rera_number", mode="before")
+    @classmethod
+    def _rera_number(cls, v):
+        return normalize_rera_number(v)
+
+    @model_validator(mode="after")
+    def _rera_pair(self):
+        # Yes needs a number; No / unanswered must not carry one (an explicit
+        # error, never a silent drop). PATCH sends both keys together.
+        if self.has_rera is True and not self.rera_number:
+            raise ValueError(RERA_REQUIRED_ERROR)
+        if self.has_rera is not True and self.rera_number:
+            raise ValueError(RERA_NOT_ALLOWED_ERROR)
+        return self
 
     @field_validator("transaction_type")
     @classmethod
@@ -1037,6 +1210,21 @@ class OwnerListingCreate(BaseModel):
             raise ValueError(f"construction_status must be one of {_CONST_STATUSES}")
         return u
 
+    @field_validator("title", "locality", "city", mode="before")
+    @classmethod
+    def _required_stripped_text(cls, v):
+        if v is None:
+            return None
+        return str(v).strip()
+
+    @field_validator("floor_on", mode="before")
+    @classmethod
+    def _floor_on_strip(cls, v):
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
     @field_validator("district", mode="before")
     @classmethod
     def _district(cls, v):
@@ -1047,10 +1235,18 @@ class OwnerListingCreate(BaseModel):
             raise ValueError("district cannot be empty; omit it to fall back to city")
         return s
 
+    @field_validator("state", "state_code", "property_subtype", mode="before")
+    @classmethod
+    def _state_field(cls, v):
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
     @field_validator("pincode", mode="before")
     @classmethod
     def _pincode(cls, v):
-        return normalize_chennai_pincode(v)
+        return normalize_indian_pincode(v)
 
     @field_validator("furnishing", mode="before")
     @classmethod
@@ -1109,6 +1305,16 @@ class OwnerListingCreate(BaseModel):
                 return canonical
         raise ValueError(f"facing must be one of {sorted(_FACING)}")
 
+    @field_validator("google_place_id", "formatted_address", mode="before")
+    @classmethod
+    def _google_text(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("must be a string")
+        v = v.strip()
+        return v or None
+
     @field_validator("contact_phone", mode="before")
     @classmethod
     def _phone(cls, v):
@@ -1149,11 +1355,14 @@ class OwnerListingUpdate(OwnerListingCreate):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     transaction_type: str | None = None
     property_type: str | None = None
-    price_rupees: int | None = Field(default=None, ge=1)
+    property_subtype: str | None = Field(default=None, max_length=64)
+    price_rupees: int | None = Field(default=None, ge=1, le=999_999_999_999)
     price_period: str | None = None
     locality: str | None = Field(default=None, min_length=1, max_length=255)
     city: str | None = Field(default=None, min_length=1, max_length=255)
-    pincode: str | None = Field(default=None, pattern=CHENNAI_PINCODE_PATTERN, max_length=10)
+    state: str | None = Field(default=None, max_length=100)
+    state_code: str | None = Field(default=None, max_length=10)
+    pincode: str | None = Field(default=None, pattern=INDIAN_PINCODE_PATTERN, max_length=10)
 
 
 class RentTermsOut(BaseModel):
@@ -1169,21 +1378,6 @@ class RentTermsOut(BaseModel):
     agreement_months: int | None = None
 
 
-class ListingPhotoOut(BaseModel):
-    """One gallery photo with its stable media id, order, and category.
-
-    ``id`` is the ``property_media`` primary key — the frontend must use it
-    (not the URL) to track removals, cover selection, and ordering in Edit
-    mode. Cover = ``order_index`` 0 (``is_cover`` mirrors that rule).
-    """
-
-    id: int
-    url: str
-    category: str | None = None
-    order_index: int = 0
-    is_cover: bool = False
-
-
 class OwnerListingOut(BaseModel):
     """A listing row visible to its owner (all statuses).
 
@@ -1197,6 +1391,7 @@ class OwnerListingOut(BaseModel):
     title: str
     transaction_type: str
     property_type: str
+    property_subtype: str | None = None
     price_paise: int
     price_period: str
     price_display: str
@@ -1208,6 +1403,8 @@ class OwnerListingOut(BaseModel):
     locality: str
     city: str
     district: str = ""
+    state: str | None = None
+    state_code: str | None = None
     pincode: str
     address_line: str | None
     sub_locality: str | None = None
@@ -1216,6 +1413,8 @@ class OwnerListingOut(BaseModel):
     landmark: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    google_place_id: str | None = None
+    formatted_address: str | None = None
     area_value: int | None
     area_unit: str | None
     bedrooms: int | None
@@ -1238,6 +1437,13 @@ class OwnerListingOut(BaseModel):
     contact_phone: str | None = None
     contact_email: str | None = None
     submitted_at: datetime | None = None
+    # RERA (owner-declared; format-checked only, never "verified with RERA").
+    has_rera: bool | None = None
+    rera_number: str | None = None
+    # Photo-upload readiness: true while declared photos are not all
+    # confirmed (the listing cannot be auto-verified in that state).
+    photo_upload_pending: bool = False
+    photos_expected: int | None = None
     rent_terms: RentTermsOut | None = None
     amenities: list[str] = Field(default_factory=list)
     property_features: list[str] = Field(default_factory=list)
@@ -1269,6 +1475,10 @@ class PhotoUploadOut(BaseModel):
     byte_size: int | None = None
     order_index: int
     is_cover: bool
+    # client_upload_id echoed back; replayed=true when this exact upload had
+    # already been stored (a retry after a lost response), nothing new saved.
+    client_upload_id: str | None = None
+    replayed: bool = False
 
 
 class DraftCreate(BaseModel):
@@ -1669,10 +1879,43 @@ class AdminStaffResponse(BaseModel):
 class AdminStaffGrantIn(BaseModel):
     user_id: int = Field(ge=1)
     admin_role: AdminRole
+    username: str | None = Field(default=None, min_length=3, max_length=191)
+    password: str | None = Field(default=None, min_length=12, max_length=128)
 
 
 class AdminStaffRoleIn(BaseModel):
     admin_role: AdminRole
+
+
+class AdminLoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=3, max_length=191)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class AdminLoginOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user_id: int
+    admin_role: str
+    role_label: str
+    permissions: list[str]
+
+
+class AdminChangePasswordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class AdminStaffCredentialsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=3, max_length=191)
+    password: str = Field(min_length=12, max_length=128)
 
 
 # --- Agent plans + admin-managed agent localities ----------------------------------
@@ -1685,6 +1928,10 @@ class AgentPlanStatusOut(BaseModel):
     plan_id: str | None = None
     plan_name: str | None = None
     price_paise: int | None = None
+    duration_days: int | None = None
+    pin_count: int | None = None
+    unit_price_paise: int | None = None
+    total_price_paise: int | None = None
     locality_limit: int | None = None
     start_date: datetime | None = None
     valid_until: datetime | None = None
@@ -1768,6 +2015,35 @@ class AdminAgentAssignOut(AdminAgentCoverageOut):
     added_localities: list[str]
     unmatched_localities: list[str]
     unavailable_localities: list[str]
+
+
+class DealerPurchasedLocationOut(BaseModel):
+    subscription_record_id: int
+    subscription_id: int
+    payment_id: int
+    group_id: int
+    pincode: str
+    primary_name: str
+    display_name: str
+    zone: str
+    localities: list[str] = Field(default_factory=list)
+    locality_count: int
+    duration_days: int
+    unit_price_paise: int
+    purchased_at: datetime
+    expires_at: datetime
+    remaining_days: int
+    remaining_hours: int
+    expiring_soon: bool
+    status: Literal["ACTIVE", "EXPIRED"]
+    selectable: bool
+
+
+class DealerPurchasedLocationsResponse(BaseModel):
+    active_count: int
+    expired_count: int
+    active: list[DealerPurchasedLocationOut]
+    expired: list[DealerPurchasedLocationOut]
 
 
 # --- In-app notifications (notification system Phase 1) ---------------------------
@@ -1961,6 +2237,11 @@ class AdminPushDeliveriesResponse(BaseModel):
 class PaymentConfigOut(BaseModel):
     provider: Literal["razorpay", "none"]
     razorpay_key_id: str | None = None  # PUBLIC checkout key only
+    # TEMPORARY payment bypass (config.payment_bypass_enabled; never true in
+    # production). When true, apps activate Buyer / Owner / Dealer plans via
+    # /subscriptions/bypass(/dealer-pins) instead of the gateway.
+    bypass_enabled: bool = False
+    demo_mode: bool = False
 
 
 class PaymentCheckoutPlanOut(BaseModel):
@@ -1970,6 +2251,8 @@ class PaymentCheckoutPlanOut(BaseModel):
     price_paise: int
     duration_days: int
     locality_limit: int | None = None  # agent plans only
+    pin_count: int | None = None
+    unit_price_paise: int | None = None
 
 
 class PaymentCheckoutOut(BaseModel):
@@ -2211,10 +2494,20 @@ class UserSubscriptionOut(BaseModel):
     source: str | None = None
     assigned_by_user_id: int | None = None
     ended_reason: str | None = None
+    pin_count: int | None = None
+    duration_days: int | None = None
+    unit_price_paise: int | None = None
+    total_price_paise: int | None = None
     payment_provider: str | None = None
     payment_status: str | None = None
     payment_verified: bool = False
+    demo_mode: bool | None = None
+    transaction_id: str | None = None
     already_active: bool | None = None
+    credits_added: int | None = None
+    credit_balance: int | None = None
+    free_unlocks_remaining: int | None = None
+    total_credits_remaining: int | None = None
 
 
 class AdminAssignSubscriptionIn(BaseModel):
@@ -2234,6 +2527,7 @@ class AdminSubscriptionReasonIn(BaseModel):
 
 class PaymentBypassIn(BaseModel):
     plan_code: str = Field(min_length=1, max_length=50)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class MyRoleSubscription(BaseModel):
@@ -2364,3 +2658,144 @@ class MyPaymentsResponse(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+# --- Property location proxy (/owner/places/*) --------------------------------
+# Responses carry only place data; the server Google key is never included.
+
+
+class PlaceSuggestionOut(BaseModel):
+    place_id: str
+    primary_text: str
+    secondary_text: str = ""
+    full_text: str = ""
+    types: list[str] = Field(default_factory=list)
+
+
+class PlaceSuggestionsResponse(BaseModel):
+    items: list[PlaceSuggestionOut]
+
+
+class PlaceStateOptionOut(BaseModel):
+    place_id: str | None = None
+    id: int | None = None
+    name: str
+    state_code: str | None = None
+    secondary_text: str = ""
+    full_text: str = ""
+
+
+class PlaceStateSuggestionsResponse(BaseModel):
+    items: list[PlaceStateOptionOut]
+
+
+class PlaceDistrictOptionOut(BaseModel):
+    place_id: str
+    name: str
+    state: str = ""
+    secondary_text: str = ""
+    full_text: str = ""
+    types: list[str] = Field(default_factory=list)
+
+
+class PlaceDistrictSuggestionsResponse(BaseModel):
+    items: list[PlaceDistrictOptionOut]
+
+
+class PlaceLocationOut(BaseModel):
+    """A resolved location. google_place_id / formatted_address / address
+    components are null when Google returned none for these coordinates."""
+
+    latitude: float
+    longitude: float
+    google_place_id: str | None = None
+    formatted_address: str | None = None
+    establishment_name: str | None = None
+    street_address: str | None = None
+    locality: str | None = None
+    sub_locality: str | None = None
+    city: str | None = None
+    district: str | None = None
+    state: str | None = None
+    state_code: str | None = None
+    postal_code: str | None = None
+
+
+# --- Hierarchical location autocomplete (GET /locations/*) ---------------------
+class StateOption(BaseModel):
+    id: int
+    name: str
+    code: str | None = None
+
+
+class StateOptionsOut(BaseModel):
+    items: list[StateOption]
+
+
+class DistrictOption(BaseModel):
+    """A district row of the location chain (state -> city -> district)."""
+
+    id: int
+    name: str
+    city_id: int
+    city: str
+    state_id: int
+
+
+class DistrictOptionsOut(BaseModel):
+    items: list[DistrictOption]
+
+
+class LocalityOption(BaseModel):
+    id: int
+    name: str
+    district_id: int
+    pincodes: list[str] = Field(default_factory=list)
+
+
+class LocalityOptionsOut(BaseModel):
+    items: list[LocalityOption]
+
+
+class PincodeOption(BaseModel):
+    id: int
+    pincode: str
+    locality_id: int
+    locality: str
+    district_id: int
+    district: str
+
+
+class PincodeOptionsOut(BaseModel):
+    items: list[PincodeOption]
+
+
+class DealerPinBypassIn(BaseModel):
+    """POST /subscriptions/bypass/dealer-pins. Never carries a price: the
+    amount is computed from the admin PIN pricing on the server."""
+
+    group_ids: list[int] = Field(min_length=1, max_length=50)
+    duration_days: Literal[30, 60]
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class DealerPinPurchaseOut(BaseModel):
+    subscription_id: int
+    duration_days: int
+    pin_count: int
+    unit_price_paise: int | None = None
+    total_price_paise: int
+    start_date: datetime | None = None
+    expires_at: datetime | None = None
+    group_ids: list[int] = Field(default_factory=list)
+    pincodes: list[str] = Field(default_factory=list)
+
+
+class DealerPinBypassOut(AgentPlanStatusOut):
+    already_active: bool = False
+    bypass: bool = True
+    demo_mode: bool = False
+    payment_provider: str | None = None
+    transaction_id: str
+    amount_paise: int
+    purchase: DealerPinPurchaseOut

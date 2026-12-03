@@ -50,11 +50,13 @@ def _user(c, role="BUYER"):
 
 
 def _admin(c, session, admin_role="SUPER_ADMIN"):
-    h, uid = _user(c)
+    from tests.conftest import mint_admin_headers
+
+    _, uid = _user(c)
     session.execute(text("INSERT INTO admin_accounts (user_id, admin_role) VALUES (:u, :r)"),
                     {"u": uid, "r": admin_role})
     session.flush()
-    return h, uid
+    return mint_admin_headers(session, uid, admin_role), uid
 
 
 def _audits(session, action, **after):
@@ -255,7 +257,13 @@ def test_reject_requires_reason_and_owner_can_resubmit(client):
         "category": "Low Quality / Inappropriate Photographs"}
     assert c.get(f"/buyer/listings/{lid}").status_code == 404
     # Existing owner lifecycle unchanged: the owner resubmits REJECTED -> PENDING.
+    # A resubmission needs the exact map pin: the seeded (legacy, no-pin)
+    # listing is refused until the owner adds coordinates.
     ho, _ = owner_header(c, owner_phone)
+    r = c.post(f"/owner/listings/{lid}/submit", headers=ho)
+    assert r.status_code == 422 and "are required" in r.json()["detail"]
+    assert c.patch(f"/owner/listings/{lid}", json={"latitude": 13.0418, "longitude": 80.2341},
+                   headers=ho).status_code == 200
     assert c.post(f"/owner/listings/{lid}/submit", headers=ho).json()["verification_status"] == "PENDING"
 
 

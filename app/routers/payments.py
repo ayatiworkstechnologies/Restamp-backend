@@ -41,6 +41,7 @@ class CheckoutIn(BaseModel):
     code: str = Field(min_length=1, max_length=50)
     localities: list[str] = Field(default_factory=list, max_length=50)
     group_ids: list[int] = Field(default_factory=list, max_length=50)
+    duration_days: Literal[30, 60] | None = Field(default=None)
 
 
 class VerifyIn(BaseModel):
@@ -50,10 +51,10 @@ class VerifyIn(BaseModel):
 
 
 @router.get("/config", response_model=schemas.PaymentConfigOut)
-def get_config(user_id: int = Depends(_active_user)):
+def get_config(db: Session = Depends(get_db), user_id: int = Depends(_active_user)):
     """Whether online payments are available and the PUBLIC Razorpay key id.
     The key secret and webhook secret never leave the server."""
-    return payments_svc.config_public()
+    return payments_svc.config_public(db, user_id)
 
 
 @router.post("/checkout", response_model=schemas.PaymentCheckoutOut, response_model_exclude_none=True)
@@ -65,7 +66,15 @@ async def create_checkout(
     """Create a Razorpay order for a plan. The amount comes from the server's
     plan constants (never the client); agent localities are validated here.
     503 when the provider is unconfigured; 502 when the gateway fails."""
-    result = await payments_svc.create_checkout(db, user_id, body.kind, body.code, body.localities, body.group_ids)
+    result = await payments_svc.create_checkout(
+        db,
+        user_id,
+        body.kind,
+        body.code,
+        body.localities,
+        body.group_ids,
+        duration_days=body.duration_days,
+    )
     db.commit()
     return result
 

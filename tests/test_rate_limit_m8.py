@@ -505,14 +505,38 @@ def test_cleanup_deletes_only_expired_rows_in_bounded_batches():
     now = datetime(2031, 3, 10, 12, 0, 0)
     old = [now - timedelta(days=1, seconds=5 + i) for i in range(5)]
     recent = [now - timedelta(hours=23), now - timedelta(minutes=1)]
+    with db_module.engine.connect() as conn:
+        pre_expired = int(
+            conn.execute(
+                text("SELECT COUNT(*) FROM rate_limit_windows WHERE window_start < :c"),
+                {"c": now - timedelta(days=1)},
+            ).scalar()
+            or 0
+        )
     _seed_windows(prefix + "old", old)
     _seed_windows(prefix + "new", recent)
     try:
+        def _total_expired() -> int:
+            with db_module.engine.connect() as conn:
+                return int(
+                    conn.execute(
+                        text("SELECT COUNT(*) FROM rate_limit_windows WHERE window_start < :c"),
+                        {"c": now - timedelta(days=1)},
+                    ).scalar()
+                    or 0
+                )
+
         with db_module.engine.connect() as conn:
             assert rl_svc.cleanup_expired_windows(conn, batch_size=2, max_batches=1, now=now) == 2  # one batch only
-        assert _remaining(prefix + "old") == 3
+        assert _total_expired() == pre_expired + 3
         with db_module.engine.connect() as conn:
-            assert rl_svc.cleanup_expired_windows(conn, batch_size=2, max_batches=10, now=now) == 3
+            deleted = rl_svc.cleanup_expired_windows(
+                conn,
+                batch_size=2,
+                max_batches=max(10, pre_expired + 10),
+                now=now,
+            )
+            assert deleted == pre_expired + 3
         assert _remaining(prefix + "old") == 0
         assert _remaining(prefix + "new") == 2  # within the one-day retention: kept
     finally:

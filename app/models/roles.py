@@ -21,3 +21,21 @@ class AdminAccount(Base):
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"), primary_key=True, nullable=False)
     admin_role = Column(String(50), nullable=False, server_default="ADMIN")
     granted_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+
+
+class AdminCredential(Base):
+    __tablename__ = "admin_credentials"
+    user_id = Column(
+        mysql.BIGINT(unsigned=True),
+        ForeignKey("admin_accounts.user_id", ondelete="CASCADE", onupdate="CASCADE"),
+        primary_key=True,
+        nullable=False,
+    )
+    username = Column(String(191), nullable=False, unique=True)
+    password_hash = Column(String(255), nullable=False)
+    password_updated_at = Column(DateTime, nullable=False)
+    failed_attempts = Column(Integer, nullable=False, server_default="0")
+    locked_until = Column(DateTime, nullable=True)
+    last_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+    updated_at = Column(mysql.TIMESTAMP(), server_default=text('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'), nullable=False)

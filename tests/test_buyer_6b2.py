@@ -17,13 +17,19 @@ def test_detail_valid_structure(client):
     assert "Anna" in d["location_label"] or "L1" in d["location_label"] or d["locality"]
     assert set(d.keys()) == {
         "listing_id", "title", "price_paise", "price_period", "price_display",
-        "transaction_type", "property_type", "construction_status", "description",
+        "transaction_type", "property_type", "property_subtype", "construction_status", "description",
         "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
-        "locality", "city", "pincode", "location_label", "cover_image_url",
-        "gallery", "verification_status", "listing_status", "owner_name",
+        "locality", "sub_locality", "city", "district", "state", "state_code",
+        "pincode", "location_label", "cover_image_url", "photo_count",
+        "gallery", "photos", "verification_status", "listing_status", "owner_name",
         # Owner-entered details added to ListingDetail in 2d65cc7.
         "furnishing", "facing", "floor_on", "total_floors",
+        # Exact location keys are always present; null for guests.
+        "latitude", "longitude", "google_place_id", "formatted_address",
+        # Owner-declared RERA registration (j6k7l8m9n0o1; null = not answered).
+        "has_rera", "rera_number",
     }
+    assert all(d[k] is None for k in ("latitude", "longitude", "google_place_id", "formatted_address"))
     # Seeded owners use display_name 'Owner' (a safe saved name).
     assert d["owner_name"] == "Owner"
 

@@ -1,5 +1,6 @@
 """Phase 4 coverage: startup, DB, users, roles, exclusivity, auth, authz, OTP abuse,
 Google rules, ownership, token expiry, schema regression. Rollback-isolated (conftest)."""
+import pytest
 from sqlalchemy import text
 
 from tests.conftest import auth_header, make_postcode, register_phone
@@ -150,6 +151,7 @@ def test_invalid_and_expired_tokens(client):
     assert c.get("/auth/me", headers=auth_header(ghost)).status_code == 401
 
 
+@pytest.mark.usefixtures("google_signin_enabled")  # opt-in path (default: refused)
 def test_google_unknown_has_no_autocreate(client):
     c, session = client
     before = session.execute(text("SELECT COUNT(*) FROM users")).fetchone()[0]
@@ -160,6 +162,7 @@ def test_google_unknown_has_no_autocreate(client):
     assert before == after
 
 
+@pytest.mark.usefixtures("google_signin_enabled")  # opt-in path (default: refused)
 def test_google_known_identity_authenticates(client):
     c, session = client
     tok = register_phone(c, "+916000000012")
@@ -237,7 +240,7 @@ def test_schema_regression_29_tables(client):
                   "WHERE TABLE_SCHEMA = DATABASE()")
         ).fetchall()
     } - {"alembic_version"}
-    assert len(tables) == 52  # + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
+    assert len(tables) == 63  # + states (h4i5j6k7l8m9); + conversations/messages/conversation_read_states + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "rent_terms" in tables

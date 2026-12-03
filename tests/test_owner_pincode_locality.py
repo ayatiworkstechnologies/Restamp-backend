@@ -30,7 +30,7 @@ def _owner(c):
 
 
 def _post(c, h, locality, pincode, title="Pin Flat"):
-    return c.post("/owner/listings", json={
+    return c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707,
         "title": title, "transaction_type": "RENT", "property_type": "APARTMENT",
         "price_rupees": 20000, "locality": locality, "city": "Chennai", "pincode": pincode,
     }, headers=h)
@@ -41,11 +41,29 @@ def _counts(session):
                  for t in ("property_listings", "physical_properties", "postcodes", "localities"))
 
 
+def _mark_master_pin(session, pin: str, name: str) -> None:
+    from app.models.location_master import AgentLocationGroup
+
+    if session.query(AgentLocationGroup.id).filter(AgentLocationGroup.pincode == pin).first() is None:
+        session.add(AgentLocationGroup(
+            pincode=pin,
+            postcode_id=None,
+            primary_name=name,
+            zone="Central Chennai",
+            needs_review=False,
+            is_active=True,
+            created_version=1,
+            updated_version=1,
+        ))
+        session.flush()
+
+
 def _place(c, session, aliases=()):
     name = f"Pinpet {uuid.uuid4().hex[:6]}"
     pin = fresh_pincode(c)
     loc_svc.load_master(session, [loc_svc.MasterRow(name, pin, tuple(aliases))])
     session.flush()
+    _mark_master_pin(session, pin, name)
     return name, pin
 
 
@@ -88,6 +106,7 @@ def test_spelling_variants_and_aliases_of_the_owning_locality_are_accepted(clien
     alias = f"Qalias{run}pet"
     loc_svc.load_master(session, [loc_svc.MasterRow(name, pin, (alias,))])
     session.flush()
+    _mark_master_pin(session, pin, name)
     # Spelling variants are always accepted (independent of the paused feature).
     for entered in (name, f"q{run} nagar", f"Q{run}-NAGAR"):
         r = _post(c, h, entered, pin, title=f"Variant {entered}")

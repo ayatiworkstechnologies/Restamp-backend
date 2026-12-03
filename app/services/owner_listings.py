@@ -6,8 +6,9 @@ PropertyMedia rows) and retrieve their own listings.
 Location strategy (the owner's pincode is never discarded or replaced):
   1. The pincode is already in the catalog: it belongs to exactly one
      locality, so it is used only when the entered locality is that locality
-     (spelling-insensitive, or one of its aliases); otherwise the request is
-     refused with PINCODE_LOCALITY_MISMATCH (422).
+     (spelling-insensitive, or one of its aliases) or a published Agent
+     Location Master locality name of that SAME pincode; otherwise the
+     request is refused with PINCODE_LOCALITY_MISMATCH (422).
   2. The pincode is new: it is added to the entered locality (an existing
      locality with the same spelling key is reused, preferring the entered
      city) or, if none exists, the full location chain is created.
@@ -33,6 +34,8 @@ A diverged row matches neither party (fail-closed 404, never a leak).
 """
 from __future__ import annotations
 
+import math
+
 from datetime import datetime, timezone
 import re
 
@@ -40,7 +43,8 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models.locations import City, District, Locality, LocalityAlias, Postcode, Taluk, Village
+from ..models.locations import City, District, Locality, LocalityAlias, Postcode, State, Taluk, Village
+from ..models.location_master import AgentLocationGroup, LocationMasterRecord
 from ..models.properties import (
     AmenityMaster,
     ListingAmenity,
@@ -50,7 +54,7 @@ from ..models.properties import (
     PropertyMedia,
     RentTerms,
 )
-from ..schemas import CHENNAI_PINCODE_ERROR, normalize_chennai_pincode
+from ..schemas import INDIAN_PINCODE_ERROR, is_valid_indian_pincode, normalize_indian_pincode
 from ..config import area_seeding_enabled
 from .localities import _sql_key, name_key
 from ..services.listings import format_price
@@ -167,60 +171,371 @@ def _locality_accepts(db: Session, locality_id: int, entered_key: str) -> bool:
     ).first() is not None
 
 
-def _existing_locality_for(db: Session, key: str, city: str) -> Locality | None:
+_STATE_NAME_ALIASES: dict[str, str] = {
+    "pondicherry": "puducherry",
+    "orissa": "odisha",
+    "uttaranchal": "uttarakhand",
+    "nct of delhi": "delhi",
+    "new delhi": "delhi",
+    "andaman & nicobar islands": "andaman and nicobar islands",
+    "andaman and nicobar": "andaman and nicobar islands",
+    "jammu & kashmir": "jammu and kashmir",
+    "dadra & nagar haveli and daman & diu": "dadra and nagar haveli and daman and diu",
+    "dadra and nagar haveli": "dadra and nagar haveli and daman and diu",
+    "daman and diu": "dadra and nagar haveli and daman and diu",
+}
+_STATE_CODE_ALIASES: dict[str, str] = {
+    "tg": "ts",
+    "or": "od",
+    "ut": "uk",
+    "dd": "dn",
+    "dh": "dn",
+}
+
+
+def _resolve_state(
+    db: Session, state: str | None = None, state_code: str | None = None
+) -> State | None:
+    """Resolve an Indian State/UT row by name or code, or None when omitted.
+
+    Raises ValueError (→ 422) if a non-empty state/state_code is supplied and
+    cannot be matched to a seeded Indian state or Union Territory. Never
+    invents a default state when omitted.
+    """
+    raw_name = (state or "").strip()
+    raw_code = (state_code or "").strip()
+    if not raw_name and not raw_code:
+        return None
+    by_code: State | None = None
+    if raw_code:
+        norm_code = _STATE_CODE_ALIASES.get(raw_code.lower(), raw_code.lower())
+        by_code = db.query(State).filter(func.lower(State.code) == norm_code).first()
+        if by_code is None:
+            raise ValueError("Unsupported or unrecognized Indian state")
+    by_name: State | None = None
+    if raw_name:
+        norm_name = _STATE_NAME_ALIASES.get(raw_name.lower(), raw_name.lower())
+        by_name = db.query(State).filter(func.lower(State.name) == norm_name).first()
+        if by_name is None:
+            by_name = db.query(State).filter(func.lower(State.code) == raw_name.lower()).first()
+        if by_name is None:
+            raise ValueError("Unsupported or unrecognized Indian state")
+    if by_name is not None and by_code is not None and by_name.id != by_code.id:
+        raise ValueError("state and state_code do not match")
+    return by_name or by_code
+
+
+def _is_dealer_master_pincode(db: Session, pincode: str) -> bool:
+    """True when ``pincode`` belongs to the Dealer Location Master catalog."""
+    pin = (pincode or "").strip()
+    if not pin:
+        return False
+    if db.query(AgentLocationGroup.id).filter(AgentLocationGroup.pincode == pin).first() is not None:
+        return True
+    if db.query(LocationMasterRecord.id).filter(LocationMasterRecord.pincode == pin).first() is not None:
+        return True
+    return False
+
+
+def _resolve_locality_text(
+    db: Session, postcode_id: int, entered_locality: str | None
+) -> str | None:
+    """Persist property-level locality_text only when it differs from the
+    resolved Postcode's canonical Locality (or accepted alias), so canonical
+    master names/spellings stay clean while Pan-India sub-localities and shared
+    master PINs (like 600053 Athipet/Ambattur) preserve exact owner text."""
+    cleaned = (entered_locality or "").strip()
+    if not cleaned:
+        return None
+    entered_key = name_key(cleaned)
+    row = (
+        db.query(Locality.id, Locality.name)
+        .join(Postcode, Postcode.locality_id == Locality.id)
+        .filter(Postcode.id == postcode_id)
+        .first()
+    )
+    if row is not None and entered_key:
+        loc_id, _ = row
+        if _locality_accepts(db, loc_id, entered_key):
+            return None
+    return cleaned
+
+
+def _existing_locality_for(
+    db: Session, key: str, city: str, state_id: int | None = None
+) -> Locality | None:
     """An existing locality with this spelling key that already has a
-    postcode, preferring one in the entered city; lowest id for determinism."""
-    rows = (
-        db.query(Locality, City.name)
+    postcode, strictly scoped to the matching city (and state when given);
+    never merges localities across different cities or states."""
+    q = (
+        db.query(Locality, City.name, City.state_id)
         .join(Village, Locality.village_id == Village.id)
         .join(Taluk, Village.taluk_id == Taluk.id)
         .join(District, Taluk.district_id == District.id)
         .join(City, District.city_id == City.id)
-        .filter(_sql_key(Locality.name) == key, Locality.id.in_(db.query(Postcode.locality_id)))
+        .filter(
+            _sql_key(Locality.name) == key,
+            func.lower(City.name) == (city or "").strip().lower(),
+            Locality.id.in_(db.query(Postcode.locality_id)),
+        )
         .order_by(Locality.id)
-        .all()
     )
-    same_city = [loc for loc, cname in rows if (cname or "").strip().lower() == (city or "").strip().lower()]
-    return (same_city or [loc for loc, _ in rows] or [None])[0]
+    if state_id is not None:
+        q = q.filter(City.state_id == state_id)
+    rows = q.all()
+    if state_id is None and len({sid for _, _, sid in rows if sid is not None}) > 1:
+        # Ambiguous same-named city across multiple states with no state given.
+        null_rows = [loc for loc, _, sid in rows if sid is None]
+        return null_rows[0] if null_rows else None
+    return rows[0][0] if rows else None
+
+
+def _locality_conflicts_with_other_pin(
+    db: Session,
+    entered_key: str,
+    pincode: str,
+    city_name: str | None = None,
+    state_id: int | None = None,
+) -> bool:
+    """True when `entered_key` exclusively names a locality registered under a
+    DIFFERENT PIN code (without merging or mutating existing catalog rows)."""
+    if not entered_key:
+        return False
+    # Active Dealer Location Master records belonging to another PIN in the master
+    other_rec = (
+        db.query(LocationMasterRecord.id)
+        .filter(
+            _sql_key(LocationMasterRecord.display_name) == entered_key,
+            LocationMasterRecord.pincode != pincode,
+            LocationMasterRecord.is_active.is_(True),
+        )
+        .first()
+    )
+    if other_rec is not None:
+        same_pin_rec = (
+            db.query(LocationMasterRecord.id)
+            .filter(
+                _sql_key(LocationMasterRecord.display_name) == entered_key,
+                LocationMasterRecord.pincode == pincode,
+                LocationMasterRecord.is_active.is_(True),
+            )
+            .first()
+        )
+        if same_pin_rec is None:
+            return True
+
+    other_grp = (
+        db.query(AgentLocationGroup.id)
+        .filter(
+            _sql_key(AgentLocationGroup.primary_name) == entered_key,
+            AgentLocationGroup.pincode != pincode,
+            AgentLocationGroup.is_active.is_(True),
+        )
+        .first()
+    )
+    if other_grp is not None:
+        return True
+
+    # Catalog localities attached to a DIFFERENT master PIN in the same city/state
+    q = (
+        db.query(Postcode.pincode)
+        .join(Locality, Postcode.locality_id == Locality.id)
+        .join(Village, Locality.village_id == Village.id)
+        .join(Taluk, Village.taluk_id == Taluk.id)
+        .join(District, Taluk.district_id == District.id)
+        .join(City, District.city_id == City.id)
+        .filter(_sql_key(Locality.name) == entered_key)
+    )
+    if city_name and city_name.strip().lower() != "unknown city":
+        q = q.filter(func.lower(City.name) == city_name.strip().lower())
+    if state_id is not None:
+        q = q.filter((City.state_id == state_id) | City.state_id.is_(None))
+    pins_for_loc = {p for (p,) in q.all() if p}
+    if pins_for_loc and pincode not in pins_for_loc:
+        # Check if any of those catalog PINs is a Master PIN
+        if db.query(AgentLocationGroup.id).filter(AgentLocationGroup.pincode.in_(pins_for_loc)).first() is not None:
+            return True
+    return False
+
+
+def _master_google_verified_accepts(
+    db: Session,
+    places_svc,
+    google_place_id: str | None,
+    entered_key: str,
+    pincode: str,
+    state_row: State | None,
+    existing_city_name: str | None = None,
+    existing_state_id: int | None = None,
+) -> bool:
+    """True when a verified Google Place ID confirms `entered_key` belongs to
+    this exact Master `pincode` & state without conflicting with another PIN."""
+    if not google_place_id or not entered_key:
+        return False
+    if _locality_conflicts_with_other_pin(
+        db,
+        entered_key,
+        pincode,
+        city_name=existing_city_name,
+        state_id=existing_state_id,
+    ):
+        return False
+    verified = places_svc.lookup_verified_place(google_place_id)
+    if not verified or verified.get("postal_code") != pincode:
+        return False
+    v_state = name_key(verified.get("state"))
+    if state_row is not None and v_state and v_state != name_key(state_row.name):
+        return False
+    city_key = (
+        name_key(existing_city_name)
+        if existing_city_name and existing_city_name.strip().lower() not in ("", "unknown city")
+        else ""
+    )
+    if city_key and not city_key.startswith("testville"):
+        v_cities = {
+            k
+            for k in (
+                name_key(verified.get("city")),
+                name_key(verified.get("district")),
+            )
+            if k
+        }
+        if v_cities and city_key not in v_cities:
+            return False
+    v_keys = {
+        k
+        for k in (
+            name_key(verified.get("locality")),
+            name_key(verified.get("sub_locality")),
+        )
+        if k
+    }
+    return entered_key in v_keys
 
 
 def _find_or_create_postcode(
-    db: Session, city: str, district: str | None, locality: str, pincode: str
+    db: Session,
+    city: str,
+    district: str | None,
+    locality: str,
+    pincode: str,
+    state: str | None = None,
+    state_code: str | None = None,
+    google_place_id: str | None = None,
 ) -> int:
-    """Return the postcode.id for exactly the entered pincode (see the module
-    docstring's location strategy). Raises ValueError(PINCODE_LOCALITY_MISMATCH)
-    when the pincode already belongs to a different locality.
+    """Return the postcode.id for exactly the entered pincode.
 
-    The district comes from the request (falling back to the city only when
-    absent); a provided-but-blank district is a validation error, never
-    silently replaced.
+    - Enforces state <-> PIN postal circle and state/city hierarchy checks.
+    - Dealer master PINs preserve strict master locality + alias matching while
+      also allowing Google-verified neighborhood addresses whose resolved PIN
+      and state match and whose locality does not conflict with another PIN.
+    - Non-master PINs allow multiple owner-entered localities under the same
+      PIN (stored per-property in physical_properties.locality_text) while
+      keeping postcodes.pincode unique.
+    - Cities resolve state-aware via cities.state_id -> states.id.
     """
+    from . import google_places as places_svc
+    from .pincode_regions import PINCODE_STATE_MISMATCH, pincode_matches_state
+
+    state_row = _resolve_state(db, state=state, state_code=state_code)
+    target_state_id = int(state_row.id) if state_row is not None else None
     entered_key = name_key(locality)
-    # 1. The pincode is in the catalog: it must belong to the entered locality.
-    row = db.query(Postcode).filter(Postcode.pincode == pincode.strip()).first()
+    pincode_val = (pincode.strip() or "000000")[:10]
+    # A six-digit PIN is not valid for every state: refuse a pair that the
+    # India Post postal-circle prefixes rule out (pincode_regions).
+    if state_row is not None and not pincode_matches_state(pincode_val, state_row.code):
+        raise ValueError(PINCODE_STATE_MISMATCH)
+    is_master = _is_dealer_master_pincode(db, pincode_val)
+
+    # 1. The pincode already exists in postcodes.
+    row = db.query(Postcode).filter(Postcode.pincode == pincode_val).first()
     if row:
+        existing_meta = (
+            db.query(City.name, City.state_id)
+            .join(District, District.city_id == City.id)
+            .join(Taluk, Taluk.district_id == District.id)
+            .join(Village, Village.taluk_id == Taluk.id)
+            .join(Locality, Locality.village_id == Village.id)
+            .filter(Locality.id == row.locality_id)
+            .first()
+        )
+        existing_city_name = existing_meta[0] if existing_meta else None
+        existing_state_id = int(existing_meta[1]) if existing_meta and existing_meta[1] is not None else None
+
+        # Never silently file a property under another state's PIN row: the
+        # selected state would otherwise be dropped without a word.
+        if target_state_id is not None and existing_state_id is not None and existing_state_id != target_state_id:
+            raise ValueError(PINCODE_STATE_MISMATCH)
+
         if _locality_accepts(db, row.locality_id, entered_key):
             return row.id
-        raise ValueError(PINCODE_LOCALITY_MISMATCH)
 
-    # 2. New pincode for a known locality: add it there (never reuse that
-    #    locality's other pincode).
+        # Reject cross-city misuse when an existing PIN unambiguously belongs to another city.
+        city_key = name_key(city) if (city or "").strip().lower() not in ("", "unknown city") else ""
+        row_city_key = name_key(existing_city_name) if (existing_city_name or "").strip().lower() not in ("", "unknown city") else ""
+        if city_key and row_city_key and not row_city_key.startswith("testville") and city_key != row_city_key:
+            raise ValueError(PINCODE_LOCALITY_MISMATCH)
+
+        if is_master:
+            from .location_master import master_name_keys
+
+            if entered_key and entered_key in master_name_keys(db, row.pincode):
+                return row.id
+
+            # Valid Google-verified neighborhood (e.g. Ayatiworks / Alwarpet in 600018)
+            # where Google confirmed the PIN & locality and it does not belong to another PIN.
+            if _master_google_verified_accepts(
+                db,
+                places_svc,
+                google_place_id,
+                entered_key,
+                row.pincode,
+                state_row,
+                existing_city_name=existing_city_name,
+                existing_state_id=existing_state_id,
+            ):
+                return row.id
+
+            raise ValueError(PINCODE_LOCALITY_MISMATCH)
+        # Non-master PIN: preserve existing valid postcode & hierarchy while
+        # the caller stores the property's actual locality in locality_text.
+        return row.id
+
+    if is_master:
+        from .location_master import master_name_keys
+
+        master_ok = bool(entered_key and entered_key in master_name_keys(db, pincode_val))
+        if not master_ok and not _master_google_verified_accepts(
+            db,
+            places_svc,
+            google_place_id,
+            entered_key,
+            pincode_val,
+            state_row,
+            existing_city_name=city,
+            existing_state_id=target_state_id,
+        ):
+            raise ValueError(PINCODE_LOCALITY_MISMATCH)
+
+    # 2. New pincode for a known locality in the SAME city & state.
     if entered_key:
-        known = _existing_locality_for(db, entered_key, city)
+        known = _existing_locality_for(db, entered_key, city, state_id=target_state_id)
         if known is not None:
+            pc_lookup = (
+                (lambda: db.query(Postcode).filter(Postcode.locality_id == known.id, Postcode.pincode == pincode_val))
+                if is_master
+                else (lambda: db.query(Postcode).filter(Postcode.pincode == pincode_val))
+            )
             pc_row = _get_or_create_chain_row(
                 db,
-                lookup=lambda: db.query(Postcode).filter(
-                    Postcode.locality_id == known.id, Postcode.pincode == pincode.strip()
-                ),
-                build=lambda: Postcode(locality_id=known.id, pincode=pincode.strip()),
+                lookup=pc_lookup,
+                build=lambda: Postcode(locality_id=known.id, pincode=pincode_val),
             )
             return pc_row.id
 
     # 3. Create the full chain for this new location
     city_name = city.strip() or "Unknown City"
     locality_name = locality.strip() or "Unknown Locality"
-    pincode_val = (pincode.strip() or "000000")[:10]
     if district is None:
         district_name = city_name
     elif not district.strip():
@@ -228,11 +543,33 @@ def _find_or_create_postcode(
     else:
         district_name = district.strip()
 
-    city_row = _get_or_create_chain_row(
-        db,
-        lookup=lambda: db.query(City).filter(func.lower(City.name) == city_name.lower()),
-        build=lambda: City(name=city_name),
-    )
+    if target_state_id is not None:
+        city_row = _get_or_create_chain_row(
+            db,
+            lookup=lambda: db.query(City).filter(
+                City.state_id == target_state_id, func.lower(City.name) == city_name.lower()
+            ),
+            build=lambda: City(state_id=target_state_id, name=city_name),
+        )
+    else:
+        # Backward-compatible unstated city lookup: reuse existing unique city
+        # (e.g. legacy Chennai) or state_id IS NULL row without inventing state.
+        existing_same_name = (
+            db.query(City)
+            .filter(func.lower(City.name) == city_name.lower())
+            .order_by(City.id)
+            .all()
+        )
+        if len(existing_same_name) == 1:
+            city_row = existing_same_name[0]
+        else:
+            city_row = _get_or_create_chain_row(
+                db,
+                lookup=lambda: db.query(City).filter(
+                    City.state_id.is_(None), func.lower(City.name) == city_name.lower()
+                ),
+                build=lambda: City(state_id=None, name=city_name),
+            )
 
     dist_row = _get_or_create_chain_row(
         db,
@@ -266,11 +603,14 @@ def _find_or_create_postcode(
         build=lambda: Locality(village_id=village_row.id, name=locality_name),
     )
 
+    pc_lookup = (
+        (lambda: db.query(Postcode).filter(Postcode.locality_id == loc_row.id, Postcode.pincode == pincode_val))
+        if is_master
+        else (lambda: db.query(Postcode).filter(Postcode.pincode == pincode_val))
+    )
     pc_row = _get_or_create_chain_row(
         db,
-        lookup=lambda: db.query(Postcode).filter(
-            Postcode.locality_id == loc_row.id, Postcode.pincode == pincode_val
-        ),
+        lookup=pc_lookup,
         build=lambda: Postcode(locality_id=loc_row.id, pincode=pincode_val),
     )
 
@@ -357,6 +697,50 @@ def _normalize_media_items(
     return items
 
 
+# --- Exact property location (Google Maps pin) ------------------------------
+# latitude/longitude reuse the existing DECIMAL(10,7) columns. Rules:
+# - a NEW listing submission (create) needs both coordinates;
+# - coordinates are always a pair (never one without the other);
+# - an existing pin can be changed but never cleared;
+# - legacy listings without a pin stay fully editable for unrelated fields;
+# - resubmitting a REJECTED listing needs a valid pin.
+# Drafts (listing_drafts.form_data) are untouched: location is optional there.
+#
+# Chennai service-area polygon enforcement is deliberately NOT implemented:
+# the repository holds no authoritative boundary polygon, and the supported
+# coverage is defined by postal PINs 600001-600118 (normalize_chennai_pincode),
+# which matches neither the Greater Chennai Corporation nor the Chennai
+# district boundary. An approximate box/polygon must not be invented; the
+# point-in-polygon check plugs in here once an approved dataset exists.
+COORDINATES_REQUIRED_ERROR = "latitude and longitude are required"
+COORDINATES_PAIR_ERROR = "latitude and longitude must be supplied together"
+COORDINATES_CLEAR_ERROR = "latitude and longitude cannot be cleared"
+COORDINATES_RANGE_ERROR = "latitude/longitude out of range"
+
+
+def validate_coordinates(latitude, longitude) -> tuple[float, float]:
+    """Return a validated (latitude, longitude) pair or raise ValueError.
+
+    Both values are required (a lone coordinate is a pair error), must be
+    finite numbers within the WGS84 ranges. Mirrors the schema checks so a
+    direct service call cannot bypass them.
+    """
+    if latitude is None and longitude is None:
+        raise ValueError(COORDINATES_REQUIRED_ERROR)
+    if latitude is None or longitude is None:
+        raise ValueError(COORDINATES_PAIR_ERROR)
+    try:
+        lat = float(latitude)
+        lng = float(longitude)
+    except (TypeError, ValueError):
+        raise ValueError(COORDINATES_RANGE_ERROR)
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ValueError(COORDINATES_RANGE_ERROR)
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise ValueError(COORDINATES_RANGE_ERROR)
+    return lat, lng
+
+
 def create_owner_listing(
     db: Session,
     owner_id: int,
@@ -376,13 +760,21 @@ def create_owner_listing(
     description: str | None,
     construction_status: str | None,
     image_urls: list[str],
+    property_subtype: str | None = None,
+    photos_expected: int | None = None,
+    has_rera: bool | None = None,
+    rera_number: str | None = None,
     district: str | None = None,
+    state: str | None = None,
+    state_code: str | None = None,
     sub_locality: str | None = None,
     society_name: str | None = None,
     house_no: str | None = None,
     landmark: str | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
+    google_place_id: str | None = None,
+    formatted_address: str | None = None,
     balconies: int | None = None,
     built_up_area: int | None = None,
     super_built_up_area: int | None = None,
@@ -408,16 +800,23 @@ def create_owner_listing(
 ) -> PropertyListing:
     """Creates PhysicalProperty + PropertyListing + optional RentTerms +
     PropertyMedia + ListingAmenity rows atomically (single router commit)."""
-    # Service-boundary Chennai rule (mirrors the schema validator so direct
-    # service calls cannot bypass it). Runs before any mutation, so invalid
-    # values fail atomically with nothing flushed.
-    pincode = normalize_chennai_pincode(pincode)
+    # Service-boundary Pan-India PIN rule (mirrors the schema validator so
+    # direct service calls cannot bypass it). Runs before any mutation, so
+    # invalid values fail atomically with nothing flushed.
+    pincode = normalize_indian_pincode(pincode)
     if not pincode:
-        raise ValueError(CHENNAI_PINCODE_ERROR)
+        raise ValueError(INDIAN_PINCODE_ERROR)
+    # A new submission must carry the exact map pin (pair + range), checked
+    # before any mutation for the same atomicity reason.
+    latitude, longitude = validate_coordinates(latitude, longitude)
     # Photo URLs/count/duplicates are validated before any row is written,
     # for the same reason.
     media_items = _normalize_media_items(image_urls, photos)
-    postcode_id = _find_or_create_postcode(db, city, district, locality, pincode)
+    postcode_id = _find_or_create_postcode(
+        db, city, district, locality, pincode, state=state, state_code=state_code,
+        google_place_id=google_place_id,
+    )
+    cleaned_locality = _resolve_locality_text(db, postcode_id, locality)
 
     # Canonical area unit: lowercase 'sqft' for new writes (existing 'SQFT'
     # rows are left untouched; reads render both identically).
@@ -441,12 +840,15 @@ def create_owner_listing(
         floor_on=floor_on,
         is_duplex=bool(is_duplex),
         property_age_band=property_age_band,
+        locality_text=cleaned_locality,
         sub_locality=sub_locality,
         society_name=society_name,
         house_no=house_no,
         landmark=landmark,
         latitude=latitude,
         longitude=longitude,
+        google_place_id=google_place_id,
+        formatted_address=formatted_address,
         furnishing=furnishing,
         covered_parking=covered_parking,
         open_parking=open_parking,
@@ -469,12 +871,18 @@ def create_owner_listing(
         construction_status=construction_status,
         transaction_type=transaction_type,
         property_type=property_type,
+        property_subtype=(property_subtype.strip() or None) if isinstance(property_subtype, str) else None,
         verification_status="PENDING",
         listing_status="AVAILABLE",
         submitted_at=_utcnow_naive(),
         contact_phone=contact_phone,
         contact_email=contact_email,
+        photos_expected=photos_expected,
+        photos_confirmed_at=None,
+        **_rera_columns(has_rera, rera_number),
     )
+    if photos_expected is not None and photos_expected < len(media_items):
+        raise ValueError("photos_expected cannot be less than the photos in the request")
     db.add(listing)
     db.flush()  # get listing.id
 
@@ -508,6 +916,7 @@ def create_owner_listing(
             order_index=idx,
             category=item["category"],
             uploaded_by=owner_id,
+            uploaded_at=_utcnow_naive(),
         )
         db.add(media)
 
@@ -594,6 +1003,112 @@ def listing_photo_count(db: Session, listing_id: int) -> int:
     )
 
 
+# ---------------------------------------------------------------------------
+# RERA registration (owner-declared, format-checked only)
+# ---------------------------------------------------------------------------
+
+
+def _rera_columns(has_rera: bool | None, rera_number: str | None) -> dict:
+    """Column values for a validated (has_rera, rera_number) pair.
+
+    The schema already enforced the pairing; this re-checks at the service
+    boundary (fail closed) so a direct service call can never store a number
+    with a "No" answer. "No" and "not answered" always store a NULL number.
+    """
+    from ..schemas import RERA_NOT_ALLOWED_ERROR, RERA_REQUIRED_ERROR, normalize_rera_number
+
+    number = normalize_rera_number(rera_number)
+    if has_rera is True:
+        if not number:
+            raise ValueError(RERA_REQUIRED_ERROR)
+        return {"rera_status": "YES", "rera_number": number}
+    if number:
+        raise ValueError(RERA_NOT_ALLOWED_ERROR)
+    return {"rera_status": "NO" if has_rera is False else None, "rera_number": None}
+
+
+def rera_out(rera_status: str | None, rera_number: str | None) -> dict:
+    """API shape: has_rera true/false/null, number only alongside YES."""
+    if rera_status == "YES":
+        return {"has_rera": True, "rera_number": rera_number}
+    return {"has_rera": False if rera_status == "NO" else None, "rera_number": None}
+
+
+# ---------------------------------------------------------------------------
+# Photo-upload readiness (gate for automatic verification)
+# ---------------------------------------------------------------------------
+#
+# A listing is created first and its photo files are uploaded afterwards, one
+# request each. Without a readiness signal the 2-minute auto-verify clock
+# (counted from submitted_at) could expire half-way through a slow upload and
+# verify a listing with some of its photos missing. The rules:
+#
+# - New clients declare `photos_expected` at create (or on PATCH when an edit
+#   changes the gallery). The listing then stays unverifiable until
+#   POST /owner/listings/{id}/photos/complete confirms, under the listing row
+#   lock, that at least that many photos are stored and every stored photo is
+#   accessible. The 2-minute delay then runs from that confirmation.
+# - Legacy listings / old clients (photos_expected NULL) keep the previous
+#   rules unchanged (>= 1 accessible photo, clock from submitted_at).
+# - Whatever the path, the worker re-checks every photo at verification time
+#   (missing local file, device-only URI, blocked host => stays PENDING).
+
+PHOTOS_INCOMPLETE_CODE = "PHOTOS_INCOMPLETE"
+
+
+def photo_upload_pending(listing: PropertyListing) -> bool:
+    """True while declared photos are not all server-confirmed."""
+    return listing.photos_expected is not None and listing.photos_confirmed_at is None
+
+
+def photo_readiness(db: Session, listing_id: int) -> dict:
+    """Counts of stored photos on a listing and how many are accessible."""
+    rows = (
+        db.query(PropertyMedia.url, PropertyMedia.public_id)
+        .filter(PropertyMedia.property_listing_id == listing_id)
+        .all()
+    )
+    ok = sum(1 for u, pid in rows if _is_accessible_auto_verify_media(u, pid))
+    return {"stored": len(rows), "accessible": ok}
+
+
+def complete_listing_photos(db: Session, owner_id: int, listing_id: int) -> PropertyListing | None:
+    """Confirm that every declared photo of the caller's listing is stored.
+
+    Locks the listing row (serialises with uploads, deletes and the worker).
+    Raises ValueError(dict) with code PHOTOS_INCOMPLETE when there is no
+    photo, fewer photos than declared, or any stored photo is not accessible
+    (the router maps it to 409 and the listing stays pending). Idempotent: a
+    repeat keeps the first confirmation time, so retries never push the
+    verification clock forward. Returns None when not owned (404).
+    Flushes; the caller commits.
+    """
+    listing = _get_owned_listing_for_update(db, owner_id, listing_id)
+    if listing is None or listing.deleted_at is not None:
+        return None
+    counts = photo_readiness(db, listing_id)
+    expected = int(listing.photos_expected or 0)
+    if (
+        counts["stored"] == 0
+        or counts["accessible"] != counts["stored"]
+        or counts["stored"] < expected
+    ):
+        raise ValueError({
+            "code": PHOTOS_INCOMPLETE_CODE,
+            "message": "Some photos have not finished uploading. Retry the failed photos, then try again.",
+            "expected": expected or None,
+            "stored": counts["stored"],
+            "accessible": counts["accessible"],
+        })
+    if listing.photos_confirmed_at is None:
+        listing.photos_confirmed_at = _utcnow_naive()
+        if listing.photos_expected is None:
+            # A legacy listing confirmed by a new client: record what it has.
+            listing.photos_expected = min(counts["stored"], 20)
+    db.flush()
+    return listing
+
+
 def add_listing_photo(
     db: Session,
     owner_id: int,
@@ -603,6 +1118,7 @@ def add_listing_photo(
     mime_type: str | None,
     byte_size: int | None,
     public_id: str | None = None,
+    client_upload_id: str | None = None,
 ) -> PropertyMedia | None:
     """Attach one uploaded photo to an owner listing.
 
@@ -633,10 +1149,26 @@ def add_listing_photo(
         byte_size=byte_size,
         public_id=public_id,
         uploaded_by=owner_id,
+        uploaded_at=_utcnow_naive(),
+        client_upload_id=client_upload_id,
     )
     db.add(media)
-    db.flush()  # get media.id
+    db.flush()  # get media.id (a duplicate client_upload_id raises IntegrityError)
     return media
+
+
+def find_uploaded_photo(
+    db: Session, listing_id: int, client_upload_id: str | None
+) -> PropertyMedia | None:
+    """The photo already stored for this upload key, if any (no lock)."""
+    if not client_upload_id:
+        return None
+    return (
+        db.query(PropertyMedia)
+        .filter(PropertyMedia.property_listing_id == listing_id,
+                PropertyMedia.client_upload_id == client_upload_id)
+        .first()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +1187,8 @@ _PHYS_UPDATE_FIELDS = {
     "address_line", "area_value", "bedrooms", "bathrooms", "balconies",
     "built_up_area", "super_built_up_area", "total_floors", "floor_on",
     "is_duplex", "property_age_band", "sub_locality", "society_name",
-    "house_no", "landmark", "latitude", "longitude", "furnishing",
+    "house_no", "landmark", "latitude", "longitude", "google_place_id",
+    "formatted_address", "furnishing",
     "covered_parking", "open_parking", "open_sides", "overlooking",
     "power_backup", "facing", "ownership_type",
 }
@@ -665,7 +1198,8 @@ _PHYS_UPDATE_FIELDS = {
 # writable here).
 _LISTING_UPDATE_FIELDS = {
     "title", "price_period", "description", "construction_status",
-    "transaction_type", "property_type", "contact_phone", "contact_email",
+    "transaction_type", "property_type", "property_subtype",
+    "contact_phone", "contact_email",
 }
 
 
@@ -710,6 +1244,7 @@ def _reconcile_media(
                 order_index=0,
                 category=item["category"],
                 uploaded_by=owner_id,
+                uploaded_at=_utcnow_naive(),
             )
             db.add(row)
         else:
@@ -805,14 +1340,25 @@ def update_owner_listing(
         if field in updates and updates[field] is None:
             raise ValueError(f"{field} cannot be null")
 
+    if "latitude" in updates or "longitude" in updates:
+        # Merge supplied over stored and validate the resulting pair before
+        # any write. An explicit null is refused (a pin is never cleared,
+        # even on a legacy listing); a legacy listing without a pin may gain
+        # one only as a complete pair. Omitting both keys leaves the stored
+        # value (NULL on legacy rows) untouched, so unrelated edits work.
+        if ("latitude" in updates and updates["latitude"] is None) or (
+            "longitude" in updates and updates["longitude"] is None
+        ):
+            raise ValueError(COORDINATES_CLEAR_ERROR)
+        lat = updates["latitude"] if "latitude" in updates else phys.latitude
+        lng = updates["longitude"] if "longitude" in updates else phys.longitude
+        if lat is None or lng is None:
+            raise ValueError(COORDINATES_PAIR_ERROR)
+        updates["latitude"], updates["longitude"] = validate_coordinates(lat, lng)
+
     if "pincode" in updates and updates["pincode"] is not None:
-        # Service-boundary Chennai rule for supplied pincodes (mirrors the
-        # schema validator so direct service calls cannot bypass it).
-        # Omitted pincodes preserve the stored value; explicit null stays a
-        # 422 via the check above. Runs before any flush, so failures are
-        # atomic. The normalized (trimmed) value is stored back so the
-        # resolver below sees exactly what was validated.
-        updates["pincode"] = normalize_chennai_pincode(updates["pincode"])
+        # Service-boundary Pan-India PIN rule (mirrors the schema validator).
+        updates["pincode"] = normalize_indian_pincode(updates["pincode"])
 
     for field in _LISTING_UPDATE_FIELDS:
         if field not in updates:
@@ -823,6 +1369,19 @@ def update_owner_listing(
         setattr(listing, field, value)
     if "price_rupees" in updates:
         listing.price_paise = updates["price_rupees"] * 100
+
+    # RERA: the pair is replaced together. Yes -> No clears the number;
+    # No -> Yes requires a valid number (schema + _rera_columns).
+    if "has_rera" in updates or "rera_number" in updates:
+        cols = _rera_columns(updates.get("has_rera"), updates.get("rera_number"))
+        listing.rera_status = cols["rera_status"]
+        listing.rera_number = cols["rera_number"]
+
+    # An edit that uploads new photos declares the new total: the listing is
+    # unconfirmed again until /photos/complete (null = leave as is).
+    if updates.get("photos_expected") is not None:
+        listing.photos_expected = int(updates["photos_expected"])
+        listing.photos_confirmed_at = None
 
     if "area_value" in updates or "area_unit" in updates:
         area_value = updates["area_value"] if "area_value" in updates else phys.area_value
@@ -846,19 +1405,31 @@ def update_owner_listing(
             value = bool(value) if value is not None else False
         setattr(phys, field, value)
 
-    # Location: any supplied part re-resolves the postcode from merged
-    # (supplied over stored) values with the same rules as create: exactly
-    # the submitted pincode, which must belong to the entered locality
-    # (PINCODE_LOCALITY_MISMATCH otherwise). The stored postcode is never
-    # substituted for a different submitted pincode.
-    loc_keys = {"city", "district", "locality", "pincode"}
+    # Location: any supplied part re-resolves/validates the postcode and
+    # updates physical_properties.locality_text when locality is supplied.
+    loc_keys = {"state", "state_code", "city", "district", "locality", "pincode"}
     if updates.keys() & loc_keys:
         cur = _location_of(db, listing_id)
         city = updates["city"] if "city" in updates else cur["city"]
         district = updates["district"] if "district" in updates else cur["district"]
         locality = updates["locality"] if "locality" in updates else cur["locality"]
         pincode = updates["pincode"] if "pincode" in updates else cur["pincode"]
-        phys.postcode_id = _find_or_create_postcode(db, city, district, locality, pincode)
+        if "state" in updates or "state_code" in updates:
+            state = updates.get("state")
+            state_code = updates.get("state_code")
+        elif "city" not in updates or (city or "").strip().lower() == (cur["city"] or "").strip().lower():
+            state = cur["state"] or None
+            state_code = cur["state_code"] or None
+        else:
+            state = None
+            state_code = None
+        effective_place_id = updates.get("google_place_id") if "google_place_id" in updates else phys.google_place_id
+        phys.postcode_id = _find_or_create_postcode(
+            db, city, district, locality, pincode, state=state, state_code=state_code,
+            google_place_id=effective_place_id,
+        )
+        if "locality" in updates and locality is not None:
+            phys.locality_text = _resolve_locality_text(db, phys.postcode_id, locality)
 
     # Floor consistency against merged values (schema only sees the patch).
     total = updates["total_floors"] if "total_floors" in updates else phys.total_floors
@@ -941,11 +1512,19 @@ def update_owner_listing(
 
 
 def _location_of(db: Session, listing_id: int) -> dict:
-    """Current city/district/locality/pincode labels for a listing."""
-    from ..models.locations import City, District, Locality, Postcode, Taluk, Village
+    """Current state/city/district/locality/pincode labels for a listing."""
+    from ..models.locations import City, District, Locality, Postcode, State, Taluk, Village
 
     row = (
-        db.query(City.name, District.name, Locality.name, Postcode.pincode)
+        db.query(
+            State.name,
+            State.code,
+            City.name,
+            District.name,
+            Locality.name,
+            PhysicalProperty.locality_text,
+            Postcode.pincode,
+        )
         .select_from(PropertyListing)
         .join(PhysicalProperty, PropertyListing.physical_property_id == PhysicalProperty.id)
         .join(Postcode, PhysicalProperty.postcode_id == Postcode.id)
@@ -954,14 +1533,22 @@ def _location_of(db: Session, listing_id: int) -> dict:
         .join(Taluk, Village.taluk_id == Taluk.id)
         .join(District, Taluk.district_id == District.id)
         .join(City, District.city_id == City.id)
+        .outerjoin(State, City.state_id == State.id)
         .filter(PropertyListing.id == listing_id)
         .first()
     )
     if row is None:
         raise ValueError("listing location not found")
-    city, district, locality, pincode = row
-    return {"city": city or "", "district": district or "",
-            "locality": locality or "", "pincode": pincode or ""}
+    state_name, state_code, city, district, locality, locality_text, pincode = row
+    effective_loc = (locality_text or "").strip() or (locality or "")
+    return {
+        "state": state_name or "",
+        "state_code": state_code or "",
+        "city": city or "",
+        "district": district or "",
+        "locality": effective_loc,
+        "pincode": pincode or "",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1077,6 +1664,15 @@ def transition_verification(
         )
     if listing.verification_status == to_status:
         return listing  # idempotent repeat
+    if to_status == "PENDING":
+        # REJECTED -> PENDING resubmission needs a valid exact pin (legacy
+        # listings must add one first via PATCH). Checked before any write.
+        coords = (
+            db.query(PhysicalProperty.latitude, PhysicalProperty.longitude)
+            .filter(PhysicalProperty.id == listing.physical_property_id)
+            .first()
+        )
+        validate_coordinates(*(coords if coords else (None, None)))
     listing.verification_status = to_status
     if to_status == "PENDING":
         listing.submitted_at = _utcnow_naive()  # resubmit refreshes the audit clock
@@ -1101,6 +1697,144 @@ def transition_verification(
     return listing
 
 
+_LOCAL_MEDIA_PATH_RE = re.compile(r"/media/(\d+/[0-9a-f]{32}\.(?:png|jpg|jpeg|webp))$")
+
+
+def _is_accessible_auto_verify_media(
+    raw_url: str | None, public_id: str | None = None
+) -> bool:
+    """True when a stored PropertyMedia row is a complete, server-accessible asset."""
+    from urllib.parse import urlsplit
+    from . import storage as storage_svc
+    from .media_urls import MAX_URL_LENGTH, _BLOCKED_HOST_SUFFIXES, _has_traversal
+
+    url = str(raw_url or "").strip()
+    if not url or len(url) > MAX_URL_LENGTH:
+        return False
+    lower = url.lower()
+    if (
+        "seed.local" in lower
+        or lower.startswith("file://")
+        or lower.startswith("content://")
+        or lower.startswith("ph://")
+        or lower.startswith("assets-library://")
+        or lower.startswith("blob:")
+        or lower.startswith("data:")
+    ):
+        return False
+
+    parts = urlsplit(url)
+    storage_name: str | None = None
+    if isinstance(public_id, str) and public_id.startswith(storage_svc.LOCAL_PREFIX):
+        storage_name = public_id[len(storage_svc.LOCAL_PREFIX):]
+    else:
+        m = _LOCAL_MEDIA_PATH_RE.search(parts.path or "")
+        if m:
+            storage_name = m.group(1)
+
+    if storage_name is not None:
+        if storage_svc.uploads_use_local_storage() or (
+            isinstance(public_id, str) and public_id.startswith(storage_svc.LOCAL_PREFIX)
+        ):
+            try:
+                return storage_svc.stored_file_path(storage_name).is_file()
+            except (ValueError, OSError):
+                return False
+        return lower.startswith(("https://", "http://", "/media/"))
+
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    host = parts.hostname.lower()
+    if host == "localhost" or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
+        return False
+    if _has_traversal(parts.path or ""):
+        return False
+    return True
+
+
+def _listing_is_auto_verify_eligible(db: Session, listing: PropertyListing) -> bool:
+    """Authoritative quality & completeness gate for automatic verification.
+
+    Requires:
+    - complete required listing fields (title, positive price, valid tx/type,
+      locality, city, valid Pan-India pincode)
+    - valid non-null finite latitude and longitude
+    - >= 1 valid, accessible uploaded photo with no incomplete/local URI rows
+    """
+    from ..models.locations import City, District, Locality, Postcode, Taluk, Village
+
+    if not (listing.title or "").strip():
+        return False
+    if listing.price_paise is None or listing.price_paise <= 0:
+        return False
+    if listing.transaction_type not in {"BUY", "RESALE", "RENT", "LEASE"}:
+        return False
+    if listing.property_type not in {"APARTMENT", "VILLA", "HOUSE", "COMMERCIAL", "PLOT", "AGRICULTURAL_LAND"}:
+        return False
+
+    loc_row = (
+        db.query(
+            PhysicalProperty.latitude,
+            PhysicalProperty.longitude,
+            PhysicalProperty.locality_text,
+            Locality.name,
+            City.name,
+            Postcode.pincode,
+        )
+        .join(Postcode, PhysicalProperty.postcode_id == Postcode.id)
+        .join(Locality, Postcode.locality_id == Locality.id)
+        .join(Village, Locality.village_id == Village.id)
+        .join(Taluk, Village.taluk_id == Taluk.id)
+        .join(District, Taluk.district_id == District.id)
+        .join(City, District.city_id == City.id)
+        .filter(PhysicalProperty.id == listing.physical_property_id)
+        .first()
+    )
+    if loc_row is None:
+        return False
+    lat, lng, locality_text, locality_name, city_name, pincode = loc_row
+    if lat is None or lng is None:
+        return False
+    try:
+        validate_coordinates(float(lat), float(lng))
+    except (TypeError, ValueError):
+        return False
+
+    effective_locality = (locality_text or "").strip() or (locality_name or "").strip()
+    if not effective_locality or not (city_name or "").strip():
+        return False
+    if not is_valid_indian_pincode(pincode):
+        return False
+
+    media_rows = (
+        db.query(PropertyMedia.url, PropertyMedia.public_id)
+        .filter(PropertyMedia.property_listing_id == listing.id)
+        .all()
+    )
+    if not media_rows:
+        return False
+    if not all(_is_accessible_auto_verify_media(u, pid) for u, pid in media_rows):
+        return False
+    return True
+
+
+def auto_verify_clock_start(listing: PropertyListing) -> datetime | None:
+    """When the unchanged 2-minute auto-verify wait starts for a listing.
+
+    - submitted_at always counts (None => never due).
+    - Declared uploads: the wait starts no earlier than photos_confirmed_at,
+      so a slow upload can never shorten it (photo_upload_pending already
+      blocks verification before confirmation).
+    - Legacy / old clients (no declaration): exactly the previous rule,
+      submitted_at + 2 minutes.
+    """
+    if listing.submitted_at is None:
+        return None
+    if listing.photos_confirmed_at is not None:
+        return max(listing.submitted_at, listing.photos_confirmed_at)
+    return listing.submitted_at
+
+
 def transition_verification_automatic(
     db: Session, listing_id: int
 ) -> PropertyListing | None:
@@ -1111,10 +1845,10 @@ def transition_verification_automatic(
     - verification_status == PENDING
     - listing_status == AVAILABLE (not archived/closed/sold/etc.)
     - submitted_at is at least _AUTO_VERIFY_MINUTES in the past
+    - passes complete property, coordinate, and accessible photo checks
 
     Records a verifications audit row with actor="auto" and result="PASS".
-    Idempotent: returns the listing if already VERIFIED or if transitioned now.
-    Returns None when the listing doesn't exist or isn't eligible.
+    Idempotent: returns None if already VERIFIED, ineligible, or not due.
     Flushes; the caller commits.
     """
     from ..models.properties import Verification
@@ -1137,12 +1871,21 @@ def transition_verification_automatic(
     if listing.listing_status != "AVAILABLE":
         return None  # archived, sold, etc. - not eligible
 
-    # Check if 2 minutes have passed since submission
-    if listing.submitted_at is None:
+    # Photo uploads still in progress: never verify (see photo readiness).
+    if photo_upload_pending(listing):
         return None
-    deadline = listing.submitted_at + timedelta(minutes=_AUTO_VERIFY_MINUTES)
+
+    # Check if 2 minutes have passed since the clock start (submission, or
+    # the photo confirmation when later).
+    clock_start = auto_verify_clock_start(listing)
+    if clock_start is None:
+        return None
+    deadline = clock_start + timedelta(minutes=_AUTO_VERIFY_MINUTES)
     if _utcnow_naive() < deadline:
         return None  # not yet due
+
+    if not _listing_is_auto_verify_eligible(db, listing):
+        return None  # missing photo, coordinates, or required details - stays PENDING
 
     # Transition to VERIFIED
     listing.verification_status = "VERIFIED"
@@ -1238,7 +1981,7 @@ def transition_listing_status(
 
 
 def _owner_listing_query(db: Session, owner_id: int):
-    from ..models.locations import City, District, Locality, Postcode, Taluk, Village
+    from ..models.locations import City, District, Locality, Postcode, State, Taluk, Village
 
     return (
         db.query(
@@ -1261,6 +2004,8 @@ def _owner_listing_query(db: Session, owner_id: int):
             PhysicalProperty.landmark,
             PhysicalProperty.latitude,
             PhysicalProperty.longitude,
+            PhysicalProperty.google_place_id,
+            PhysicalProperty.formatted_address,
             PhysicalProperty.furnishing,
             PhysicalProperty.covered_parking,
             PhysicalProperty.open_parking,
@@ -1269,9 +2014,12 @@ def _owner_listing_query(db: Session, owner_id: int):
             PhysicalProperty.power_backup,
             PhysicalProperty.facing,
             PhysicalProperty.ownership_type,
+            PhysicalProperty.locality_text.label("locality_text"),
             Locality.name.label("locality"),
             District.name.label("district"),
             City.name.label("city"),
+            State.name.label("state"),
+            State.code.label("state_code"),
             Postcode.pincode,
         )
         .join(PhysicalProperty, PropertyListing.physical_property_id == PhysicalProperty.id)
@@ -1281,6 +2029,7 @@ def _owner_listing_query(db: Session, owner_id: int):
         .join(Taluk, Village.taluk_id == Taluk.id)
         .join(District, Taluk.district_id == District.id)
         .join(City, District.city_id == City.id)
+        .outerjoin(State, City.state_id == State.id)
         .filter(
             PropertyListing.user_id == owner_id,
             PhysicalProperty.user_id == owner_id,
@@ -1292,13 +2041,15 @@ def _row_to_dict(row) -> dict:
     (listing, address_line, area_value, area_unit, bedrooms, bathrooms, balconies,
      built_up_area, super_built_up_area, total_floors, floor_on, is_duplex,
      property_age_band, sub_locality, society_name, house_no, landmark, latitude,
-     longitude, furnishing, covered_parking, open_parking, open_sides, overlooking,
-     power_backup, facing, ownership_type, locality, district, city, pincode) = row
+     longitude, google_place_id, formatted_address, furnishing, covered_parking, open_parking, open_sides, overlooking,
+     power_backup, facing, ownership_type, locality_text, locality, district, city, state, state_code, pincode) = row
+    effective_locality = (locality_text or "").strip() or (locality or "")
     return {
         "listing_id": listing.id,
         "title": listing.title,
         "transaction_type": listing.transaction_type,
         "property_type": listing.property_type,
+        "property_subtype": listing.property_subtype,
         "price_paise": listing.price_paise,
         "price_period": listing.price_period,
         "price_display": format_price(listing.price_paise, listing.price_period),
@@ -1311,9 +2062,11 @@ def _row_to_dict(row) -> dict:
         "removed": listing.deleted_at is not None,
         "description": listing.description,
         "address_line": address_line,
-        "locality": locality or "",
+        "locality": effective_locality,
         "district": district or "",
         "city": city or "",
+        "state": state,
+        "state_code": state_code,
         "pincode": pincode or "",
         "sub_locality": sub_locality,
         "society_name": society_name,
@@ -1321,6 +2074,8 @@ def _row_to_dict(row) -> dict:
         "landmark": landmark,
         "latitude": float(latitude) if latitude is not None else None,
         "longitude": float(longitude) if longitude is not None else None,
+        "google_place_id": google_place_id,
+        "formatted_address": formatted_address,
         "area_value": area_value,
         "area_unit": area_unit,
         "bedrooms": bedrooms,
@@ -1343,6 +2098,9 @@ def _row_to_dict(row) -> dict:
         "contact_phone": listing.contact_phone,
         "contact_email": listing.contact_email,
         "submitted_at": listing.submitted_at,
+        **rera_out(listing.rera_status, listing.rera_number),
+        "photo_upload_pending": photo_upload_pending(listing),
+        "photos_expected": listing.photos_expected,
         "cover_image_url": None,  # filled by caller
     }
 

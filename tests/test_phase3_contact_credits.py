@@ -330,14 +330,21 @@ def test_legacy_plan_bought_with_verified_payment(client, razorpay, fake_rzp):
     c, session = client
     if session.execute(text("SELECT COUNT(*) FROM plans WHERE code='RESTAMP_BUYER_PLUS'")).scalar() == 0:
         pytest.skip("RESTAMP_BUYER_PLUS not seeded")
-    lids = _listings(session, 2)
+    lids = _listings(session, 4)
     h, uid, _ = _user(c)
     co = c.post("/payments/checkout", headers=h, json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}).json()
     r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
                                                     "razorpay_payment_id": "pay_P3L",
                                                     "razorpay_signature": _checkout_sig(co["razorpay_order_id"], "pay_P3L")})
     assert r.status_code == 200 and r.json()["activated"] is True
-    assert _reveal(c, h, lids[0]).json()["unlock_status"] == "UNLOCKED_PLAN"
+    assert r.json()["credits_added"] == 10
+    s = _summary(c, h)
+    assert s["free_unlocks_remaining"] == 3 and s["credit_balance"] == 10 and s["total_credits_remaining"] == 13
+    # Spend the 3 free lifetime unlocks first, then consume from the 10 purchased credits.
+    for lid in lids[:3]:
+        assert _reveal(c, h, lid).json()["unlock_status"] == "UNLOCKED_FREE"
+    r4 = _reveal(c, h, lids[3])
+    assert r4.json()["unlock_status"] == "UNLOCKED_CREDIT" and r4.json()["credit_balance"] == 9
 
 
 # --- 4.7 Dealer separation ----------------------------------------------------------------

@@ -127,10 +127,23 @@ def test_existing_adyar_anna_nagar_t_nagar_are_reused_not_duplicated(client):
     c, session = client
     ho, _ = _user(c, "OWNER")
     p_t, p_t2, p_a, p_an = _free_pins(session, 4)
-    # Pre-existing rows exactly as owner listings create them ("T Nagar" spelling).
-    for title, locality, pin in (("T Flat", "T Nagar", p_t), ("A Flat", "Adyar", p_a), ("AN Flat", "Anna Nagar", p_an)):
-        r = c.post("/owner/listings", json={"title": title, "transaction_type": "RENT", "property_type": "APARTMENT",
-                                            "price_rupees": 20000, "locality": locality, "city": "Chennai",
+    # Pre-existing rows matching their seeded city (or Chennai on a fresh DB).
+    for title, locality, canonical, pin in (
+        ("T Flat", "T Nagar", "T. Nagar", p_t),
+        ("A Flat", "Adyar", "Adyar", p_a),
+        ("AN Flat", "Anna Nagar", "Anna Nagar", p_an),
+    ):
+        city_row = session.execute(
+            text(
+                "SELECT c.name FROM localities l "
+                "JOIN villages v ON v.id=l.village_id JOIN taluks t ON t.id=v.taluk_id "
+                "JOIN districts d ON d.id=t.district_id JOIN cities c ON c.id=d.city_id "
+                "WHERE REGEXP_REPLACE(LOWER(l.name), '[^a-z0-9]', '') = :k ORDER BY l.id LIMIT 1"
+            ),
+            {"k": loc_svc.name_key(canonical)},
+        ).fetchone()
+        r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, "title": title, "transaction_type": "RENT", "property_type": "APARTMENT",
+                                            "price_rupees": 20000, "locality": locality, "city": city_row[0] if city_row else "Chennai",
                                             "pincode": pin}, headers=ho)
         assert r.status_code == 201, r.text
     rows_before = {n: _key_rows(session, n) for n in ("T. Nagar", "Adyar", "Anna Nagar")}
@@ -640,9 +653,9 @@ def test_approved_pincodes_work_for_loader_owners_and_agents(client):
     grant_test_posting_plan(c, ho)
     body = {"title": "OMR flat", "transaction_type": "RENT", "property_type": "APARTMENT",
             "price_rupees": 25000, "locality": name, "city": "Chennai"}
-    r = c.post("/owner/listings", json={**body, "pincode": "600119"}, headers=ho)
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "pincode": "600119"}, headers=ho)
     assert r.status_code == 201 and r.json()["pincode"] == "600119", r.text
-    assert c.post("/owner/listings", json={**body, "pincode": "600125"}, headers=ho).status_code == 422
+    assert c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "pincode": "600125"}, headers=ho).status_code == 422
     # ...and an agent can select the approved locality within the plan.
     names = _unique_places(session, 2)
     h, _ = _starter(c, session, names, chosen=2)

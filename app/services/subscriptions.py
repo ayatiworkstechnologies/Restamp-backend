@@ -24,6 +24,7 @@ Invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -32,15 +33,31 @@ from fastapi import HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..config import payment_bypass_enabled
-from ..models import Payment, Plan, PlanVersion, PropertyListing, Subscription, User
+from ..config import (
+    demo_payment_enabled,
+    parse_demo_phones,
+    parse_demo_user_ids,
+    payment_bypass_enabled,
+    settings,
+)
+from ..models import (
+    AuditLog,
+    AuthIdentity,
+    Payment,
+    Plan,
+    PlanVersion,
+    PropertyListing,
+    Subscription,
+    User,
+)
 from . import capabilities, users_roles
 
 ROLES = ("BUYER", "OWNER", "BROKER")
 BILLING_CYCLES = ("one_time", "monthly", "quarterly", "yearly")
 BYPASS_PROVIDER = "BYPASS"
+DEMO_PROVIDER = "DEMO"
 ADMIN_PROVIDER = "ADMIN"
-UNPAID_PROVIDERS = ("SIMULATED", BYPASS_PROVIDER, ADMIN_PROVIDER, "FREE_TRIAL")
+UNPAID_PROVIDERS = ("SIMULATED", BYPASS_PROVIDER, DEMO_PROVIDER, ADMIN_PROVIDER, "FREE_TRIAL")
 _CODE_RE = re.compile(r"^[A-Z0-9_]{3,50}$")
 # The buyer free tier is the default when no paid plan is active; it is never a subscription.
 BUYER_FREE_CODE = "RESTAMP_BUYER_FREE"
@@ -51,7 +68,7 @@ def now() -> datetime:
 
 
 def _bad(detail: str) -> HTTPException:
-    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
 
 
 def _not_found() -> HTTPException:
@@ -264,31 +281,114 @@ def current(db: Session, user_id: int, role: str):
     return _current_q(db, user_id, role).first()
 
 
+OWNER_PLAN_ACTIVE_WITH_CREDITS = "OWNER_PLAN_ACTIVE_WITH_CREDITS"
+OWNER_CYCLE_ACTION = "OWNER_PLAN_CYCLE_STARTED"
+
+
+def _record_owner_cycle_baseline(db: Session, owner_id: int, sub: Subscription) -> None:
+    """Record the owner's highest PropertyListing.id when this OWNER
+    subscription begins so the new plan gets its own fresh posting allowance
+    while historical usage on prior plans stays untouched."""
+    max_lid = (
+        db.query(func.max(PropertyListing.id))
+        .filter(PropertyListing.user_id == owner_id)
+        .scalar()
+    ) or 0
+    _audit(
+        db,
+        owner_id,
+        OWNER_CYCLE_ACTION,
+        f"subscription:{sub.id}",
+        None,
+        {"subscription_id": sub.id, "baseline_max_listing_id": int(max_lid)},
+    )
+
+
 def owner_listing_count(db: Session, owner_id: int) -> int:
     return db.query(func.count(PropertyListing.id)).filter(
         PropertyListing.user_id == owner_id, PropertyListing.deleted_at.is_(None)).scalar() or 0
+
+
+def owner_listing_count_for_subscription(db: Session, owner_id: int, sub: Subscription | None) -> int:
+    """Count non-deleted listings created under `sub`. Uses the cycle baseline
+    recorded at activation when present; falls back to lifetime non-deleted
+    count for legacy/SQL-seeded subscriptions without a baseline row."""
+    if sub is None:
+        return owner_listing_count(db, owner_id)
+    row = (
+        db.query(AuditLog.after_json)
+        .filter(
+            AuditLog.user_id == owner_id,
+            AuditLog.action == OWNER_CYCLE_ACTION,
+            AuditLog.entity == f"subscription:{sub.id}",
+        )
+        .order_by(AuditLog.id.desc())
+        .first()
+    )
+    q = db.query(func.count(PropertyListing.id)).filter(
+        PropertyListing.user_id == owner_id,
+        PropertyListing.deleted_at.is_(None),
+    )
+    if row is not None and isinstance(row[0], dict) and "baseline_max_listing_id" in row[0]:
+        baseline = int(row[0]["baseline_max_listing_id"] or 0)
+        q = q.filter(PropertyListing.id > baseline)
+    return q.scalar() or 0
 
 
 def _limit(v: int | None) -> int | None:
     return None if v is None or v < 0 else v
 
 
-def ensure_owner_can_create(db: Session, owner_id: int) -> None:
-    """402 when a poster (Owner or Dealer) on a plan has used its listing
-    limit. The plan is the one of the account's poster type (Dealer accounts
-    use their Dealer plan's listing_limit; NULL/-1 = unlimited). Whether a
-    current paid plan exists at all is decided first by
-    capabilities.ensure_can_post (POST /owner/listings)."""
-    mode = users_roles.get_current_role(db, owner_id)
-    role = mode if mode in capabilities.POSTER_TYPES else (capabilities.get_poster_type(db, owner_id) or "OWNER")
-    cur = current(db, owner_id, role)
+def ensure_owner_plan_purchase_allowed(db: Session, user_id: int) -> None:
+    """409 OWNER_PLAN_ACTIVE_WITH_CREDITS when the user already holds an active
+    (unexpired, unsuspended) OWNER subscription with remaining posting credits.
+    Allowed when no active OWNER plan exists, when the plan is expired, or when
+    all posting credits on the current OWNER plan have been exhausted.
+    Never blocks BUYER or BROKER plan purchases."""
+    cur = current(db, user_id, "OWNER")
     if cur is None:
         return
-    _sub, plan = cur
+    sub, plan = cur
+    limit = _limit(plan.listing_limit)
+    used = owner_listing_count_for_subscription(db, user_id, sub)
+    if limit is not None and used >= limit:
+        return
+    remaining = None if limit is None else max(limit - used, 0)
+    if limit is None:
+        msg = f"Your {plan.name} is still active with unlimited posting credits remaining."
+    else:
+        msg = (
+            f"Your {plan.name} is still active with {remaining} posting "
+            f"credit{'s' if remaining != 1 else ''} remaining. You can purchase "
+            "another Owner plan after your current posting allowance is exhausted."
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": OWNER_PLAN_ACTIVE_WITH_CREDITS,
+            "message": msg,
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "listing_limit": limit,
+            "listings_used": used,
+            "listings_remaining": remaining,
+            "end_date": sub.end_date.isoformat() if sub.end_date else None,
+        },
+    )
+
+
+def ensure_owner_can_create(db: Session, owner_id: int) -> None:
+    """402 when an Owner on a plan has used its listing limit (NULL/-1 = unlimited).
+    Whether a current paid OWNER plan exists at all is decided first by
+    capabilities.ensure_can_post (POST /owner/listings)."""
+    cur = current(db, owner_id, "OWNER")
+    if cur is None:
+        return
+    sub, plan = cur
     limit = _limit(plan.listing_limit)
     if limit is None:
         return
-    used = owner_listing_count(db, owner_id)
+    used = owner_listing_count_for_subscription(db, owner_id, sub)
     if used >= limit:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
@@ -302,6 +402,10 @@ def _sub_dict(sub: Subscription, plan: Plan, payment: Payment | None = None) -> 
         "id": sub.id, "user_id": sub.user_id, "plan": plan_to_dict(plan), "status": sub_status(sub),
         "start_date": sub.start_date, "end_date": sub.end_date, "source": sub.source,
         "assigned_by_user_id": sub.assigned_by_user_id, "ended_reason": sub.ended_reason,
+        "pin_count": sub.pin_count,
+        "duration_days": sub.duration_days if sub.duration_days is not None else plan.duration_days,
+        "unit_price_paise": sub.unit_price_paise,
+        "total_price_paise": sub.total_price_paise,
         "payment_provider": payment.provider if payment else None,
         "payment_status": payment.status if payment else None,
         "payment_verified": bool(payment and payment.status == "SUCCESS" and payment.provider not in UNPAID_PROVIDERS),
@@ -331,7 +435,7 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
             entry["subscription"] = _sub_dict(sub, plan, pay)
         if role == "OWNER":
             limit = _limit(cur[1].listing_limit) if cur else None
-            used = owner_listing_count(db, user_id)
+            used = owner_listing_count_for_subscription(db, user_id, cur[0]) if cur else 0
             entry["usage"] = {"listings_used": used, "listing_limit": limit,
                               "listings_remaining": None if limit is None else max(limit - used, 0)}
         elif role == "BUYER":
@@ -368,15 +472,17 @@ def _end_current(db: Session, user_id: int, role: str, reason: str) -> list[int]
 
 
 def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str, amount_paise: int,
-              admin_id: int | None, end_reason: str, validity_days: int | None = None) -> tuple[Subscription, list[int]]:
+              admin_id: int | None, end_reason: str, validity_days: int | None = None,
+              idempotency_key: str | None = None,
+              provider_payment_id: str | None = None,
+              provider_order_id: str | None = None) -> tuple[Subscription, list[int]]:
     t = now()
-    # Owner XOR Dealer: the first poster-plan activation records the poster
-    # type; a plan of the other poster type is refused (409) before anything
-    # is written. Buyer plans are unaffected.
     capabilities.claim_poster_type(db, user_id, plan.role)
     ended = _end_current(db, user_id, plan.role, end_reason)
-    payment = Payment(user_id=user_id, provider=provider, provider_payment_id=None, amount_paise=amount_paise,
-                      currency="INR", status="INITIATED", plan_id=plan.id, idempotency_key=uuid.uuid4().hex, paid_at=None)
+    payment = Payment(user_id=user_id, provider=provider, provider_payment_id=provider_payment_id,
+                      provider_order_id=provider_order_id, amount_paise=amount_paise,
+                      currency="INR", status="INITIATED", plan_id=plan.id,
+                      idempotency_key=idempotency_key or uuid.uuid4().hex, paid_at=None)
     db.add(payment)
     db.flush()
     days = validity_days if validity_days is not None else plan.duration_days
@@ -385,6 +491,8 @@ def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str,
                        source=source, assigned_by_user_id=admin_id, updated_at=t)
     db.add(sub)
     db.flush()
+    if plan.role == "OWNER":
+        _record_owner_cycle_baseline(db, user_id, sub)
     return sub, ended
 
 
@@ -422,35 +530,162 @@ def admin_assign(db: Session, admin_id: int, user_id: int, plan_code: str, reaso
     return _sub_dict(sub, plan, db.get(Payment, sub.payment_id))
 
 
-def bypass_activate(db: Session, user_id: int, plan_code: str) -> dict:
-    """TEMPORARY payment bypass: activate a plan for the caller without payment.
-    Payment row: provider BYPASS, status INITIATED (never SUCCESS). Idempotent:
-    if the caller's current plan for that role is already this plan, it is returned."""
-    if not payment_bypass_enabled():
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment bypass is disabled")
-    _lock_user(db, user_id)  # serialises concurrent Continue presses for one user
+def _scoped_bypass_key(user_id: int, idempotency_key: str | None) -> str | None:
+    if not idempotency_key or not str(idempotency_key).strip():
+        return None
+    raw = f"{user_id}:{str(idempotency_key).strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:64]
+
+
+def is_demo_payment_user_allowed(db: Session, user_id: int) -> bool:
+    """Fail-closed allowlist check for server Demo Payment mode."""
+    phones = parse_demo_phones(settings.DEMO_PAYMENT_PHONES)
+    user_ids = parse_demo_user_ids(settings.DEMO_PAYMENT_USER_IDS)
+    if not phones and not user_ids:
+        return False
+    if user_id in user_ids:
+        return True
+    if phones:
+        ident = (
+            db.query(AuthIdentity.provider_identifier)
+            .filter(AuthIdentity.user_id == user_id, AuthIdentity.provider == "phone")
+            .first()
+        )
+        if ident is not None and ident[0] in phones:
+            return True
+    return False
+
+
+def generate_demo_payment_ref() -> tuple[str, str]:
+    """Generate distinct unique DEMO payment & order references (never Razorpay)."""
+    token = uuid.uuid4().hex.upper()[:20]
+    return f"DEMO-PAY-{token}", f"DEMO-ORD-{token}"
+
+
+def resolve_demo_or_bypass_mode(db: Session, user_id: int) -> tuple[str, str]:
+    """Return (provider, source) for Demo Payment mode or local dev bypass.
+
+    - RESTAMP_DEMO_PAYMENT_ENABLED=1: restricted to approved tester accounts;
+      records provider='DEMO', source='DEMO'. Fails closed if allowlist empty.
+    - Else local dev bypass (payment_bypass_enabled): records BYPASS/BYPASS.
+    - Otherwise raises 403.
+    """
+    if demo_payment_enabled():
+        if not is_demo_payment_user_allowed(db, user_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demo payment is restricted to approved tester accounts.",
+            )
+        return DEMO_PROVIDER, "DEMO"
+    if payment_bypass_enabled():
+        return BYPASS_PROVIDER, "BYPASS"
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment bypass is disabled")
+
+
+def bypass_activate(
+    db: Session,
+    user_id: int,
+    plan_code: str,
+    *,
+    idempotency_key: str | None = None,
+) -> dict:
+    """Controlled demo payment / local bypass activation without gateway.
+    Payment row: provider DEMO (in demo mode) or BYPASS (local dev), status
+    INITIATED (never SUCCESS), never counted as paid gateway revenue.
+
+    - Replay with the same (user_id, idempotency_key) returns the already
+      created subscription with `already_active=True` and `credits_added=0`.
+    - OWNER plans check `ensure_owner_plan_purchase_allowed()` so active Owner
+      plans with remaining posting credits block purchasing another Owner plan.
+    - BUYER plans allocate their configured credits into `contact_credit_accounts`
+      additively via `buyer_plans.activate_for_bypass()`.
+    """
+    from . import buyer_plans, contact_credits
+
+    provider, source = resolve_demo_or_bypass_mode(db, user_id)
+    _lock_user(db, user_id)  # serialises concurrent activations for one user
+    if plan_code == BUYER_FREE_CODE:
+        raise _bad("The free plan is already included")
     plan = db.query(Plan).filter(Plan.code == plan_code, Plan.role.isnot(None)).first()
     if plan is None or plan_status(plan) != "ACTIVE" or not plan.visible:
         raise _not_found()
-    if plan.code == BUYER_FREE_CODE:
-        raise _bad("The free plan is already included")
-    if plan.code in capabilities.TRIAL_PLAN_CODES:
-        # The Dealer free trial has its own once-per-account flow
-        # (POST /broker/trial); it is never activated through the bypass.
+    if plan.code in capabilities.TRIAL_PLAN_CODES or plan.code in ("RESTAMP_AGENT_PIN_30", "RESTAMP_AGENT_PIN_60"):
+        # The Dealer free trial and per-PIN plans cannot be activated through this route.
         raise _not_found()
-    # Buyer plans: buyer capability exists in every mode. Poster plans still
-    # require the matching mode (existing purchase flow), and the poster type
-    # exclusivity is enforced by claim_poster_type in _activate.
+
+    scoped_key = _scoped_bypass_key(user_id, idempotency_key)
+    if scoped_key is not None:
+        prev_pay = (
+            db.query(Payment)
+            .filter(Payment.user_id == user_id, Payment.idempotency_key == scoped_key)
+            .first()
+        )
+        if prev_pay is not None:
+            prev_sub = db.query(Subscription).filter(Subscription.payment_id == prev_pay.id).first()
+            if prev_sub is not None:
+                extra: dict = {
+                    "already_active": True,
+                    "demo_mode": prev_pay.provider == DEMO_PROVIDER,
+                    "transaction_id": prev_pay.provider_payment_id,
+                }
+                if plan.role == "BUYER":
+                    ent = contact_credits.summary(db, user_id)
+                    extra.update({
+                        "credits_added": 0,
+                        "credit_balance": int(ent["credit_balance"]),
+                        "free_unlocks_remaining": int(ent["free_unlocks_remaining"]),
+                        "total_credits_remaining": int(ent["total_credits_remaining"]),
+                    })
+                return {**_sub_dict(prev_sub, plan, prev_pay), **extra}
+
     role = users_roles.get_current_role(db, user_id)
     if plan.role != "BUYER" and role != plan.role:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{plan.role} role required")
+
+    demo_pay_id, demo_order_id = (
+        generate_demo_payment_ref() if provider == DEMO_PROVIDER else (None, None)
+    )
+
+    if plan.role == "BUYER":
+        sub, pay, extra = buyer_plans.activate_for_bypass(
+            db,
+            user_id,
+            plan,
+            idempotency_key=scoped_key,
+            provider=provider,
+            source=source,
+            provider_payment_id=demo_pay_id,
+            provider_order_id=demo_order_id,
+        )
+        extra["demo_mode"] = provider == DEMO_PROVIDER
+        extra["transaction_id"] = pay.provider_payment_id
+        return {**_sub_dict(sub, plan, pay), **extra}
+
+    if plan.role == "OWNER":
+        ensure_owner_plan_purchase_allowed(db, user_id)
+
     capabilities.ensure_compatible(db, user_id, plan.role)
-    existing = current(db, user_id, plan.role)
-    if existing is not None and existing[1].id == plan.id:
-        return {**_sub_dict(existing[0], plan, db.get(Payment, existing[0].payment_id)), "already_active": True}
-    sub, _ended = _activate(db, user_id, plan, BYPASS_PROVIDER, "BYPASS", plan.price_paise, None,
-                            f"Replaced by {plan.code} (payment bypass)")
-    return {**_sub_dict(sub, plan, db.get(Payment, sub.payment_id)), "already_active": False}
+    reason_mode = "demo payment" if provider == DEMO_PROVIDER else "payment bypass"
+    sub, _ended = _activate(
+        db,
+        user_id,
+        plan,
+        provider,
+        source,
+        plan.price_paise,
+        None,
+        f"Replaced by {plan.code} ({reason_mode})",
+        idempotency_key=scoped_key,
+        provider_payment_id=demo_pay_id,
+        provider_order_id=demo_order_id,
+    )
+    pay = db.get(Payment, sub.payment_id)
+    return {
+        **_sub_dict(sub, plan, pay),
+        "already_active": False,
+        "demo_mode": provider == DEMO_PROVIDER,
+        "transaction_id": pay.provider_payment_id if pay else None,
+    }
 
 
 def _sub_for_update(db: Session, sub_id: int) -> tuple[Subscription, Plan]:
@@ -520,6 +755,7 @@ def activate_for_payment(db: Session, payment: Payment, plan: Plan) -> dict:
            "plan_code": plan.code}
     if existing is not None:
         return {**out, "activated": False, "subscription_id": existing.id}
+    ensure_owner_plan_purchase_allowed(db, payment.user_id)
     capabilities.claim_poster_type(db, payment.user_id, "OWNER")
     t = now()
     _end_current(db, payment.user_id, "OWNER", f"Replaced by {plan.code} (payment)")
@@ -528,6 +764,7 @@ def activate_for_payment(db: Session, payment: Payment, plan: Plan) -> dict:
                        status="ACTIVE", source="PAYMENT", updated_at=t)
     db.add(sub)
     db.flush()
+    _record_owner_cycle_baseline(db, payment.user_id, sub)
     return {**out, "activated": True, "subscription_id": sub.id}
 
 

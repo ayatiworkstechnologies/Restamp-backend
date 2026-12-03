@@ -34,7 +34,7 @@ def _setup_owner(client) -> tuple[dict, str]:
 
 def test_create_listing_requires_auth(client):
     c, session = client
-    r = c.post("/owner/listings", json={"title": "Test Apartment", "price_rupees": 5000000})
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, "title": "Test Apartment", "price_rupees": 5000000})
     assert r.status_code == 401
 
 
@@ -46,7 +46,7 @@ def test_create_listing_requires_owner_role(client):
 
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": "Test Villa",
             "price_rupees": 7500000,
             "locality": "Indiranagar",
@@ -90,7 +90,7 @@ def test_create_and_fetch_owner_listing(client):
         ],
     }
 
-    r = c.post("/owner/listings", json=payload, headers=auth_header(token))
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
     assert r.status_code == 201, r.text
     created = r.json()
     assert created["title"] == "Luxury 3BHK Apartment in Indiranagar"
@@ -138,7 +138,7 @@ def test_owner_cannot_access_other_owner_listing(client):
     # Owner A creates listing
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": "Owner A Villa",
             "price_rupees": 5000000,
             # Free pincode + a locality unique to it: no reliance on rows that
@@ -192,7 +192,7 @@ def _create_listing(client, token: str, title: str, area_value=None, area_unit=N
         payload["area_unit"] = area_unit
     r = client.post(
         "/owner/listings",
-        json=payload,
+        json={"latitude": 13.0827, "longitude": 80.2707, **payload},
         headers=auth_header(token),
     )
     assert r.status_code == 201, r.text
@@ -528,7 +528,7 @@ def _post_listing(client, token: str, title: str, **overrides):
         "pincode": pin,
     }
     payload.update(overrides)
-    return client.post("/owner/listings", json=payload, headers=auth_header(token))
+    return client.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
 
 
 def _db_row(session, listing_id: int):
@@ -681,10 +681,8 @@ def test_create_validation_errors(client):
     bad_bodies = [
         ({"pincode": "12345"}, "pincode"),
         ({"pincode": "abcdef"}, "pincode"),
-        ({"pincode": "600000"}, "pincode-range-lo"),
-        ({"pincode": "600120"}, "pincode-range-hi"),
-        ({"pincode": "600125"}, "pincode-unapproved-chennai-district"),
-        ({"pincode": "600500"}, "pincode-range-far"),
+        ({"pincode": "000001"}, "pincode-leading-zero-1"),
+        ({"pincode": "012345"}, "pincode-leading-zero-2"),
         ({"pincode": "60001"}, "pincode-short"),
         ({"pincode": "6000118"}, "pincode-long"),
         ({"pincode": ""}, "pincode-empty"),
@@ -709,48 +707,40 @@ def test_create_validation_errors(client):
 
 def test_normalize_chennai_pincode_helper():
     from app.schemas import (
-        CHENNAI_PINCODE_ERROR, CHENNAI_PINCODE_MAX, CHENNAI_PINCODE_MIN,
-        normalize_chennai_pincode,
+        INDIAN_PINCODE_ERROR, CHENNAI_PINCODE_ERROR,
+        normalize_indian_pincode, normalize_chennai_pincode,
     )
-    assert (CHENNAI_PINCODE_MIN, CHENNAI_PINCODE_MAX) == (600001, 600118)
+    assert "6-digit Indian pincode" in INDIAN_PINCODE_ERROR
     assert "600001 and 600118" in CHENNAI_PINCODE_ERROR
-    # TEMPORARILY DISABLED — Chennai area seeding paused: 600119 is rejected
-    # again (approval commented out); 600045/600100 are in the base range.
-    for pin in ["600001", "600089", "600118", "600040", "600045", "600100"]:
-        assert normalize_chennai_pincode(pin) == pin
+    for pin in ["600001", "600089", "600118", "600119", "641001", "560038", "110001", "400001"]:
+        assert normalize_indian_pincode(pin) == pin
+    # Legacy Chennai helper remains intact for locality catalog loader (load_master).
+    assert normalize_chennai_pincode("600040") == "600040"
     # Strings preserved (never int-converted); surrounding spaces trimmed.
-    assert normalize_chennai_pincode(" 600089 ") == "600089"
-    assert normalize_chennai_pincode(None) is None
-    for bad in ["600000", "600119", "600120", "600125", "600500", "560038", "60001", "6000118",
-                "abcdef", "", "      "]:
-        with pytest.raises(ValueError, match="600001 and 600118"):
-            normalize_chennai_pincode(bad)
+    assert normalize_indian_pincode(" 600089 ") == "600089"
+    assert normalize_indian_pincode(None) is None
+    for bad in ["000001", "012345", "60001", "6000118", "abcdef", "", "      "]:
+        with pytest.raises(ValueError, match="6-digit Indian pincode"):
+            normalize_indian_pincode(bad)
 
 
 def test_chennai_pincode_range_boundaries(client):
     c, session = client
     token = _setup_owner_with_phone(c, "+919876543281")
-    # Boundaries + interior accepted. Each pin is paired with the locality
-    # that owns it in THIS test's session (created in the rolled-back
-    # transaction when unowned), so no pre-existing data is assumed.
+    # Chennai + Tamil Nadu + Pan-India 6-digit PINs accepted.
     pin_localities = [(pin, paired_locality(c, pin, "Range"))
-                      for pin in ("600001", "600089", "600118", "600040")]
+                      for pin in ("600001", "600089", "600118", "600119", "641001", "560038")]
     for idx, (pin, loc) in enumerate(pin_localities):
+        city = "Bengaluru" if pin == "560038" else ("Coimbatore" if pin == "641001" else "Chennai")
         r = _post_listing(c, token, f"Range Flat {idx}", pincode=pin,
-                          locality=loc)
+                          locality=loc, city=city)
         assert r.status_code == 201, (pin, r.status_code, r.text)
         assert r.json()["pincode"] == pin
-    # Out-of-range six-digit pincodes rejected (schema-level, unbypassable
-    # via direct API calls). Note 600120/600125/600500/560038 are
-    # format-valid six digits, so the 422 proves policy enforcement
-    # specifically (600125 is a Chennai-district pincode that is NOT approved). (App-level
-    # schema errors collapse to a generic detail string; service-level
-    # errors keep their message — asserted where applicable.)
-    for idx, pin in enumerate(["600000", "600119", "600120", "600125", "600500", "560038"]):
+    # Malformed or invalid-leading-zero pincodes rejected (schema-level 422).
+    for idx, pin in enumerate(["000001", "012345", "60001", "6000118", "abcdef", ""]):
         r = _post_listing(c, token, f"Range Reject {idx}", pincode=pin)
         assert r.status_code == 422, (pin, r.status_code, r.text)
-    # PATCH enforces the same rule on the same listing; 600089 is paired
-    # with whichever locality owns it in this session.
+    # PATCH enforces the same Pan-India rule on the same listing.
     patch_pin = fresh_pincode(c)
     lid = _post_listing(c, token, "Range Patch Flat", pincode=patch_pin,
                         locality=paired_locality(c, patch_pin, "RangePatch")).json()["listing_id"]
@@ -759,7 +749,7 @@ def test_chennai_pincode_range_boundaries(client):
                 headers=auth_header(token))
     assert r.status_code == 200, r.text
     assert r.json()["pincode"] == "600089"
-    for pin in ["600000", "600119", "600120", "600125", "abcdef", ""]:
+    for pin in ["000001", "012345", "60001", "6000118", "abcdef", ""]:
         r = c.patch(f"/owner/listings/{lid}", json={"pincode": pin},
                     headers=auth_header(token))
         assert r.status_code == 422, (pin, r.status_code, r.text)
@@ -776,7 +766,7 @@ def test_create_security(client):
     r = _post_listing(c, buyer_token, "Buyer Sneak Flat")
     assert r.status_code == 403, r.text
     # No token cannot create.
-    r = c.post("/owner/listings", json={"title": "Anon", "price_rupees": 5})
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, "title": "Anon", "price_rupees": 5})
     assert r.status_code == 401, r.text
     # Cross-owner read is 404.
     token_a = _setup_owner_with_phone(c, "+919876543278")
@@ -807,7 +797,8 @@ def test_create_rollback_on_invalid_amenity(client):
                 locality="Rollback Nagar", city="Chennai", pincode=pin,
                 address_line=None, area_value=None, area_unit=None, bedrooms=2,
                 bathrooms=2, description=None, construction_status=None,
-                image_urls=["https://t.test/r.jpg"], amenities=["Gym", "Bogus Room X"])
+                image_urls=["https://t.test/r.jpg"], amenities=["Gym", "Bogus Room X"],
+                latitude=13.0827, longitude=80.2707)
     finally:
         sp.rollback()
     assert session.execute(text("SELECT COUNT(*) FROM property_listings")).fetchone()[0] == before_listings

@@ -112,9 +112,9 @@ def test_owner_pincode_fix_and_agent_add_locations_stay_active(client):
     session.flush()
     body = {"title": "Flat", "transaction_type": "RENT", "property_type": "APARTMENT",
             "price_rupees": 20000, "city": "Chennai"}
-    assert c.post("/owner/listings", json={**body, "locality": other, "pincode": pin}, headers=ho).status_code == 422
+    assert c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "locality": other, "pincode": pin}, headers=ho).status_code == 422
     new_pin = fresh_pincode(c)
-    r = c.post("/owner/listings", json={**body, "locality": name, "pincode": new_pin}, headers=ho)
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "locality": name, "pincode": new_pin}, headers=ho)
     assert r.status_code == 201 and r.json()["pincode"] == new_pin  # never replaced by the catalog's pincode
     ha, _ = _user(c)
     assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [name]}, headers=ha).status_code == 200

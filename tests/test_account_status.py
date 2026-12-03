@@ -60,6 +60,7 @@ def test_disabled_account_cannot_log_in_with_otp(client):
     assert "access_token" not in r.text
 
 
+@pytest.mark.usefixtures("google_signin_enabled")  # opt-in path (default: refused)
 def test_disabled_account_cannot_log_in_with_google(client):
     c, session = client
     buyer = fresh_buyer(c)

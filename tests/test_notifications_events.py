@@ -48,7 +48,7 @@ def _pair(c, title="Notify Flat"):
 
 def _pending_listing(c, otoken, title="Pending Flat"):
     _SEQ["n"] += 1
-    r = c.post("/owner/listings", json={
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707,
         "title": title, "transaction_type": "BUY", "property_type": "APARTMENT",
         "price_rupees": 4000000, "locality": f"Notify Nagar {_SEQ['n']}", "city": "Chennai",
         "pincode": fresh_pincode(c)}, headers=auth_header(otoken))
@@ -314,7 +314,7 @@ def test_owner_self_verify_and_self_reject_are_silent(client):
     assert r.status_code == 403 and r.json()["detail"]["code"] == "ADMIN_VERIFICATION_REQUIRED"
     assert session.execute(text("SELECT verification_status FROM property_listings WHERE id=:l"),
                            {"l": lid1}).scalar() == "PENDING"
-    assert c.post(f"/owner/listings/{lid2}/reject", json={"reason": "x"}, headers=oh).status_code == 200
+    assert c.post(f"/owner/listings/{lid2}/reject", json={"reason": "x"}, headers=oh).status_code == 403
     assert _rows(session, out["user_id"]) == []
 
 
@@ -345,6 +345,13 @@ def test_automatic_verification_notifies_owner(client):
     c, session = client
     out, otoken = _owner(c)
     lid = _pending_listing(c, otoken, "Auto Flat")
+    session.execute(
+        text(
+            "INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
+            "VALUES (:i, 'https://res.cloudinary.com/test-cloud/image/upload/restamp/listings/1/photos/notify.jpg', 'IMAGE', 0)"
+        ),
+        {"i": lid},
+    )
     past = (datetime.now(timezone.utc) - timedelta(minutes=3)).replace(tzinfo=None)
     session.execute(text("UPDATE property_listings SET submitted_at=:t WHERE id=:i"), {"t": past, "i": lid})
     session.expire_all()

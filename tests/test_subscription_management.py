@@ -30,7 +30,7 @@ def _plan(c, h, role="OWNER", **kw):
 
 
 def _listing(c, h, n=0):
-    return c.post("/owner/listings", headers=h, json={
+    return c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707,
         "title": f"Limit test {n}", "transaction_type": "BUY", "property_type": "APARTMENT",
         "price_rupees": 5000000, "locality": "Adyar", "city": "Chennai", "pincode": "600020"})
 
@@ -104,20 +104,21 @@ def test_admin_assign_upgrade_downgrade_and_owner_limits(client):
     blocked = _listing(c, oh, 2)
     assert blocked.status_code == 402 and blocked.json()["detail"]["code"] == "OWNER_PLAN_LIMIT"
 
-    # upgrade -> limit follows; one current owner plan; history kept
+    # upgrade -> new plan gets its own fresh posting allowance; one current owner plan; history kept
     s2 = c.post(f"/admin/users/{owner_id}/subscription", headers=ah,
                 json={"plan_code": super_["code"], "reason": "upgrade"}).json()
     assert s2["plan"]["code"] == super_["code"]
     me = c.get("/subscriptions/me", headers=oh).json()["subscriptions"]["OWNER"]
-    assert me["subscription"]["id"] == s2["id"] and me["usage"]["listings_remaining"] == 2
+    assert me["subscription"]["id"] == s2["id"] and me["usage"]["listings_remaining"] == 3
     assert _listing(c, oh, 3).status_code == 201
     rows = session.execute(text("SELECT id, status FROM subscriptions WHERE user_id=:u ORDER BY id"), {"u": owner_id}).fetchall()
     assert [r[1] for r in rows] == ["EXPIRED", "ACTIVE"]
-    # downgrade back
+    # new plan assignment starts immediately with its own 1-listing allowance
     s3 = c.post(f"/admin/users/{owner_id}/subscription", headers=ah,
                 json={"plan_code": startup["code"], "reason": "downgrade"}).json()
     assert s3["plan"]["code"] == startup["code"]
-    assert _listing(c, oh, 4).status_code == 402
+    assert _listing(c, oh, 4).status_code == 201
+    assert _listing(c, oh, 5).status_code == 402
     assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE user_id=:u AND status='ACTIVE'"),
                            {"u": owner_id}).scalar() == 1
     pay = session.execute(text("SELECT provider, status, paid_at FROM payments WHERE id=(SELECT payment_id FROM subscriptions WHERE id=:s)"),
@@ -161,13 +162,16 @@ def test_payment_bypass_activation(client):
     # role must match the caller's current role (server-side)
     assert c.post("/subscriptions/bypass", headers=bh, json={"plan_code": p["code"]}).status_code == 403
     assert c.post("/subscriptions/bypass", json={"plan_code": p["code"]}).status_code == 401
-    r1 = c.post("/subscriptions/bypass", headers=oh, json={"plan_code": p["code"]})
+    r1 = c.post("/subscriptions/bypass", headers=oh, json={"plan_code": p["code"], "idempotency_key": "idem_sub_1"})
     assert r1.status_code == 200, r1.text
     a = r1.json()
     assert a["source"] == "BYPASS" and a["payment_provider"] == "BYPASS" and a["payment_verified"] is False
     assert a["already_active"] is False
-    r2 = c.post("/subscriptions/bypass", headers=oh, json={"plan_code": p["code"]}).json()
-    assert r2["id"] == a["id"] and r2["already_active"] is True  # no duplicate
+    r2 = c.post("/subscriptions/bypass", headers=oh, json={"plan_code": p["code"], "idempotency_key": "idem_sub_1"}).json()
+    assert r2["id"] == a["id"] and r2["already_active"] is True  # same request replay: no duplicate
+    # A new purchase attempt while active Owner plan still has posting credits is blocked (409)
+    r3 = c.post("/subscriptions/bypass", headers=oh, json={"plan_code": p["code"], "idempotency_key": "idem_sub_2"})
+    assert r3.status_code == 409 and r3.json()["detail"]["code"] == "OWNER_PLAN_ACTIVE_WITH_CREDITS"
     assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE user_id=:u"), {"u": owner_id}).scalar() == 1
     pay = session.execute(text("SELECT status, paid_at FROM payments WHERE user_id=:u"), {"u": owner_id}).fetchall()
     assert pay == [("INITIATED", None)]  # never a successful / paid payment
@@ -229,3 +233,19 @@ def test_my_payments_own_rows_only_never_paid_for_bypass(client):
     assert row["paid_at"] is None and row["plan_role"] == "OWNER" and row["subscription_id"]
     theirs = c.get("/subscriptions/payments", headers=other).json()["items"]
     assert [r["provider"] for r in theirs] == ["ADMIN"] and theirs[0]["paid"] is False
+
+
+def test_payment_bypass_disabled_in_production(monkeypatch):
+    from app.config import payment_bypass_enabled, settings
+
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setenv("RESTAMP_PAYMENT_BYPASS", "1")
+    assert payment_bypass_enabled() is False
+
+    monkeypatch.setattr(settings, "ENV", "staging")
+    assert payment_bypass_enabled() is False
+
+    monkeypatch.setattr(settings, "ENV", "local")
+    assert payment_bypass_enabled() is True
+    monkeypatch.setenv("RESTAMP_PAYMENT_BYPASS", "0")
+    assert payment_bypass_enabled() is False

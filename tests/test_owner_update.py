@@ -41,7 +41,7 @@ def _post_listing(client, token, title, **overrides):
                    {"url": "https://t.test/e2.jpg", "category": "Bedroom"}],
     }
     payload.update(overrides)
-    return client.post("/owner/listings", json=payload, headers=auth_header(token))
+    return client.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
 
 
 def _counts(session):
@@ -118,7 +118,7 @@ def test_patch_invalid_values_rejected_nothing_committed(client):
                          headers=auth_header(token)).json()["title"]
     bad = [
         {"pincode": "12345"}, {"pincode": "abcdef"},
-        {"pincode": "600000"}, {"pincode": "600120"}, {"pincode": "600500"},
+        {"pincode": "000001"}, {"pincode": "012345"}, {"pincode": "6000118"},
         {"floor_on": "9", "total_floors": 3},
         {"contact_phone": "123"}, {"contact_email": "nope"},
         {"furnishing": "Gold-Plated"}, {"ownership_type": "Mars"},
@@ -250,12 +250,20 @@ def test_patch_location_change_keeps_submitted_pincode(client):
                 headers=auth_header(token))
     assert r.status_code == 200, r.text
     assert r.json()["pincode"] == pin and r.json()["locality"] == "New Nagar Xyz"
-    # A different locality on a pincode that belongs to "New Nagar Xyz" is
-    # refused (it used to be silently ignored), and nothing changes.
-    r = c.patch(f"/owner/listings/{lid}", json={"locality": "Edit Nagar"},
+    # For non-master Pan-India PINs, updating locality keeps the submitted PIN
+    # and persists the specific locality in physical_properties.locality_text;
+    # for Dealer Master PINs, a mismatching locality is still refused (422).
+    non_master_pin = "641099"
+    r = c.patch(f"/owner/listings/{lid}",
+                json={"locality": "Peelamedu", "city": "Coimbatore", "state": "Tamil Nadu",
+                      "pincode": non_master_pin},
                 headers=auth_header(token))
-    assert r.status_code == 422, r.text
-    assert c.get(f"/owner/listings/{lid}", headers=auth_header(token)).json()["locality"] == "New Nagar Xyz"
+    assert r.status_code == 200, r.text
+    assert r.json()["pincode"] == non_master_pin and r.json()["locality"] == "Peelamedu"
+    r = c.patch(f"/owner/listings/{lid}", json={"locality": "Race Course"},
+                headers=auth_header(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["pincode"] == non_master_pin and r.json()["locality"] == "Race Course"
 
 
 def test_patch_media_endstate_reorder_remove_insert(client):
@@ -360,7 +368,7 @@ def test_delete_photo_renumbers_cover_and_destroys_cloud(client, monkeypatch):
                "property_type": "APARTMENT", "price_rupees": 25000,
                "price_period": "MONTHLY", "locality": paired_locality(c, pin, "Photo"),
                "city": "Chennai", "pincode": pin}
-    lid = c.post("/owner/listings", json=payload,
+    lid = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload},
                  headers=auth_header(token)).json()["listing_id"]
     first = _upload(lid, PNG_1PX, "a.png", "image/png", "Living Room").json()
     second = _upload(lid, JPEG_BYTES, "b.jpg", "image/jpeg", "Kitchen").json()
@@ -392,7 +400,7 @@ def test_delete_photo_cloud_failure_still_succeeds_row_gone(client, monkeypatch)
                "property_type": "APARTMENT", "price_rupees": 25000,
                "price_period": "MONTHLY", "locality": paired_locality(c, pin, "Photo"),
                "city": "Chennai", "pincode": pin}
-    lid = c.post("/owner/listings", json=payload,
+    lid = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload},
                  headers=auth_header(token)).json()["listing_id"]
     r = c.post(f"/owner/listings/{lid}/photos",
                files={"file": ("a.png", io.BytesIO(PNG_1PX), "image/png")},
@@ -518,11 +526,11 @@ def test_service_boundary_rejects_out_of_range_pincode(client):
     from app.services import owner_listings as svc
     before = session.execute(text(
         "SELECT COUNT(*) FROM property_listings")).fetchone()[0]
-    # Direct create with out-of-range pincodes fails before any mutation.
-    for pin in ["600000", "600120", "600125", "600500", "560038", "abcdef", ""]:
+    # Direct create with invalid Indian pincodes fails before any mutation.
+    for pin in ["000001", "012345", "12345", "1234567", "abcdef", ""]:
         sp = session.begin_nested()
         try:
-            with pytest.raises(ValueError, match="600001 and 600118"):
+            with pytest.raises(ValueError, match="6-digit Indian pincode"):
                 svc.create_owner_listing(
                     session, owner_id, title="Svc Pin Flat",
                     transaction_type="RENT", property_type="APARTMENT",
@@ -535,13 +543,13 @@ def test_service_boundary_rejects_out_of_range_pincode(client):
             sp.rollback()
     assert session.execute(text(
         "SELECT COUNT(*) FROM property_listings")).fetchone()[0] == before
-    # Direct update with an out-of-range pincode fails; omitted preserves.
+    # Direct update with an invalid pincode fails; omitted preserves.
     svc_resp = _post_listing(c, token, "Svc Update Flat").json()
     lid, svc_pin = svc_resp["listing_id"], svc_resp["pincode"]
     sp = session.begin_nested()
     try:
-        with pytest.raises(ValueError, match="600001 and 600118"):
-            svc.update_owner_listing(session, owner_id, lid, {"pincode": "600125"})
+        with pytest.raises(ValueError, match="6-digit Indian pincode"):
+            svc.update_owner_listing(session, owner_id, lid, {"pincode": "000125"})
     finally:
         sp.rollback()
     assert c.get(f"/owner/listings/{lid}",

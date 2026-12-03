@@ -96,7 +96,9 @@ def test_local_upload_writes_file_with_https_url(client, local_mode):
     assert r.status_code == 201, r.text
     body = r.json()
     # Same PhotoUploadOut fields as before; URL is absolute https on BASE.
-    assert set(body) == {"id", "url", "category", "mime_type", "byte_size", "order_index", "is_cover"}
+    assert set(body) == {"id", "url", "category", "mime_type", "byte_size", "order_index", "is_cover",
+                         # Idempotent retry key echo (j6k7l8m9n0o1).
+                         "client_upload_id", "replayed"}
     m = _URL_RE.match(body["url"])
     assert m and int(m.group(1)) == lid
     assert "127.0.0.1" not in body["url"] and "testserver" not in body["url"]

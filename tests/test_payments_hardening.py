@@ -235,7 +235,8 @@ def test_racing_duplicate_webhook_gets_duplicate_not_500(client, razorpay, fake_
 def test_payment_responses_match_declared_models(client, razorpay, fake_rzp):
     c, _session = client
     _tok, h = _user(c)
-    assert set(c.get("/payments/config", headers=h).json()) == {"provider", "razorpay_key_id"}
+    # + bypass_enabled: the backend tells apps whether the temporary bypass is on.
+    assert set(c.get("/payments/config", headers=h).json()) == {"provider", "razorpay_key_id", "bypass_enabled"}
     co = _checkout(c, h).json()
     assert "unmatched_localities" not in co and "locality_limit" not in co["plan"]
     assert KEY_SECRET_ABSENT(co)

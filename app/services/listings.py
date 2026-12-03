@@ -20,6 +20,7 @@ from ..models import (
     Postcode,
     PropertyListing,
     PropertyMedia,
+    State,
     Taluk,
     Village,
 )
@@ -39,6 +40,13 @@ def format_price(price_paise: int, period: str) -> str:
     return f"{main}/mo" if period == "MONTHLY" else main
 
 
+def _effective_locality_expr():
+    return func.coalesce(
+        func.nullif(func.trim(PhysicalProperty.locality_text), ""),
+        Locality.name,
+    )
+
+
 def _location_joins(q):
     return (
         q.join(PhysicalProperty, PropertyListing.physical_property_id == PhysicalProperty.id)
@@ -48,6 +56,7 @@ def _location_joins(q):
         .join(Taluk, Village.taluk_id == Taluk.id)
         .join(District, Taluk.district_id == District.id)
         .join(City, District.city_id == City.id)
+        .outerjoin(State, City.state_id == State.id)
     )
 
 
@@ -63,8 +72,11 @@ def apply_listing_filters(
     q,
     deal: str | None = None,
     property_type: str | None = None,
+    state: str | None = None,
+    district: str | None = None,
     locality: str | None = None,
     city: str | None = None,
+    pincode: str | None = None,
     bedrooms: int | None = None,
     bedrooms_min: int | None = None,
     min_price_paise: int | None = None,
@@ -72,16 +84,37 @@ def apply_listing_filters(
     query: str | None = None,
     construction_status: str | None = None,
 ):
+    effective_loc = _effective_locality_expr()
     if deal is not None:
         q = q.filter(PropertyListing.transaction_type == deal)
     if property_type is not None:
-        q = q.filter(PropertyListing.property_type == property_type)
+        norm_pt = property_type.strip().upper()
+        if norm_pt in {"HOUSE", "VILLA", "HOME", "HOME_VILLA", "HOME / VILLA"}:
+            q = q.filter(PropertyListing.property_type.in_(("HOUSE", "VILLA")))
+        else:
+            q = q.filter(PropertyListing.property_type == norm_pt)
     if construction_status is not None:
         q = q.filter(PropertyListing.construction_status == construction_status)
-    if locality is not None:
-        q = q.filter(Locality.name.ilike(f"%{locality}%"))
-    if city is not None:
-        q = q.filter(City.name.ilike(f"%{city}%"))
+    if state is not None and state.strip():
+        st = state.strip()
+        like_state = f"%{escape_like_term(st)}%"
+        q = q.filter(
+            or_(
+                State.name.ilike(like_state, escape="\\"),
+                func.lower(State.code) == st.lower(),
+            )
+        )
+    if district is not None and district.strip():
+        like_dist = f"%{escape_like_term(district.strip())}%"
+        q = q.filter(District.name.ilike(like_dist, escape="\\"))
+    if locality is not None and locality.strip():
+        like_loc = f"%{escape_like_term(locality.strip())}%"
+        q = q.filter(effective_loc.ilike(like_loc, escape="\\"))
+    if city is not None and city.strip():
+        like_city = f"%{escape_like_term(city.strip())}%"
+        q = q.filter(City.name.ilike(like_city, escape="\\"))
+    if pincode is not None and pincode.strip():
+        q = q.filter(Postcode.pincode == pincode.strip())
     if bedrooms is not None:
         q = q.filter(PhysicalProperty.bedrooms == bedrooms)
     if bedrooms_min is not None:
@@ -93,19 +126,22 @@ def apply_listing_filters(
     if query is not None:
         # Smart multi-term text search: normalize whitespace, split into at
         # most 5 terms, and require EVERY term (AND) to match ANY searchable
-        # field (OR): title, description, locality, address line, city.
-        # Matching stays case-insensitive substring (ilike with %...%), so
-        # mid-word partials keep working. LIKE specials are escaped so user
-        # input is always literal. Empty terms add no filter.
+        # field (OR): title, description, effective locality, sub-locality,
+        # address line, city, district, state, pincode.
         for term in query.split()[:5]:
             like = f"%{escape_like_term(term)}%"
             q = q.filter(
                 or_(
                     PropertyListing.title.ilike(like, escape="\\"),
                     PropertyListing.description.ilike(like, escape="\\"),
-                    Locality.name.ilike(like, escape="\\"),
+                    PropertyListing.property_subtype.ilike(like, escape="\\"),
+                    effective_loc.ilike(like, escape="\\"),
+                    PhysicalProperty.sub_locality.ilike(like, escape="\\"),
                     PhysicalProperty.address_line.ilike(like, escape="\\"),
                     City.name.ilike(like, escape="\\"),
+                    District.name.ilike(like, escape="\\"),
+                    State.name.ilike(like, escape="\\"),
+                    Postcode.pincode.ilike(like, escape="\\"),
                 )
             )
     return q
@@ -119,7 +155,25 @@ def escape_like_term(term: str) -> str:
 
 
 def _card_row(row) -> dict:
-    (listing, address_line, area_value, area_unit, bedrooms, bathrooms, locality, city, pincode) = row
+    (
+        listing,
+        address_line,
+        area_value,
+        area_unit,
+        bedrooms,
+        bathrooms,
+        locality,
+        city,
+        pincode,
+        locality_text,
+        sub_locality,
+        district,
+        state,
+        state_code,
+    ) = row
+    effective_locality = (locality_text or "").strip() or (locality or "")
+    place_parts = [p for p in (effective_locality, city, state) if p]
+    loc_label = f"{', '.join(place_parts)} {pincode}".strip() if pincode else ", ".join(place_parts)
     return {
         "listing_id": listing.id,
         "title": listing.title,
@@ -128,6 +182,7 @@ def _card_row(row) -> dict:
         "price_display": format_price(listing.price_paise, listing.price_period),
         "transaction_type": listing.transaction_type,
         "property_type": listing.property_type,
+        "property_subtype": listing.property_subtype,
         "construction_status": listing.construction_status,
         "description": listing.description,
         "area_value": area_value,
@@ -135,11 +190,16 @@ def _card_row(row) -> dict:
         "bedrooms": bedrooms,
         "bathrooms": bathrooms,
         "address_line": address_line,
-        "locality": locality,
+        "locality": effective_locality,
+        "sub_locality": (sub_locality or "").strip() or None,
         "city": city,
+        "district": (district or "").strip() or None,
+        "state": (state or "").strip() or None,
+        "state_code": (state_code or "").strip() or None,
         "pincode": pincode,
-        "location_label": f"{locality}, {city} {pincode}",
+        "location_label": loc_label,
         "cover_image_url": None,  # filled by attach_covers()
+        "photo_count": 0,         # filled by attach_covers() / attach_media_metadata()
     }
 
 
@@ -153,11 +213,16 @@ _CARD_COLUMNS = (
     Locality.name,
     City.name,
     Postcode.pincode,
+    PhysicalProperty.locality_text,
+    PhysicalProperty.sub_locality,
+    District.name,
+    State.name,
+    State.code,
 )
 
 
 def fetch_cover_map(db: Session, listing_ids: list[int]) -> dict[int, str]:
-    """One batched query: first media (order_index, id) per listing."""
+    """One batched query: first valid media (order_index, id) per listing."""
     if not listing_ids:
         return {}
     rows = (
@@ -168,14 +233,49 @@ def fetch_cover_map(db: Session, listing_ids: list[int]) -> dict[int, str]:
     )
     covers: dict[int, str] = {}
     for listing_id, url in rows:
-        covers.setdefault(listing_id, url)
+        clean = str(url or "").strip()
+        if not clean:
+            continue
+        covers.setdefault(listing_id, clean)
     return covers
 
 
-def attach_covers(cards: list[dict], covers: dict[int, str]) -> list[dict]:
+def fetch_photo_count_map(db: Session, listing_ids: list[int]) -> dict[int, int]:
+    """One batched query: exact valid photo count per listing."""
+    if not listing_ids:
+        return {}
+    rows = (
+        db.query(PropertyMedia.property_listing_id, PropertyMedia.url)
+        .filter(PropertyMedia.property_listing_id.in_(listing_ids))
+        .all()
+    )
+    counts: dict[int, int] = {}
+    for listing_id, url in rows:
+        if not str(url or "").strip():
+            continue
+        counts[listing_id] = counts.get(listing_id, 0) + 1
+    return counts
+
+
+def attach_covers(
+    cards: list[dict],
+    covers: dict[int, str],
+    photo_counts: dict[int, int] | None = None,
+) -> list[dict]:
     for card in cards:
-        card["cover_image_url"] = covers.get(card["listing_id"])
+        lid = card["listing_id"]
+        card["cover_image_url"] = covers.get(lid)
+        if photo_counts is not None:
+            card["photo_count"] = int(photo_counts.get(lid, 0))
     return cards
+
+
+def attach_media_metadata(db: Session, cards: list[dict]) -> list[dict]:
+    """Attach cover_image_url and photo_count to each listing card."""
+    if not cards:
+        return cards
+    ids = [c["listing_id"] for c in cards]
+    return attach_covers(cards, fetch_cover_map(db, ids), fetch_photo_count_map(db, ids))
 
 
 def apply_sort(q, sort: str):
@@ -273,17 +373,42 @@ def get_listing_detail(db: Session, listing_id: int) -> dict | None:
     if row is None:
         return None
     (listing, *_rest) = row
-    gallery = [
-        r[0]
-        for r in db.query(PropertyMedia.url)
+    media_rows = (
+        db.query(PropertyMedia.id, PropertyMedia.url, PropertyMedia.category, PropertyMedia.order_index)
         .filter(PropertyMedia.property_listing_id == listing_id)
         .order_by(PropertyMedia.order_index, PropertyMedia.id)
         .all()
-    ]
+    )
+    gallery = []
+    photos = []
+    for media_id, raw_url, category, _order_index in media_rows:
+        clean_url = str(raw_url or "").strip()
+        if not clean_url:
+            continue
+        idx = len(gallery)
+        gallery.append(clean_url)
+        photos.append(
+            {
+                "id": media_id,
+                "url": clean_url,
+                "category": category,
+                "order_index": idx,
+                "is_cover": idx == 0,
+            }
+        )
     card = _card_row(row)
     card["gallery"] = gallery
+    card["photos"] = photos
+    card["photo_count"] = len(gallery)
     card["verification_status"] = listing.verification_status
     card["listing_status"] = listing.listing_status
+    # Owner-declared RERA registration (format-checked only). RERA numbers
+    # are meant to be shown on property advertisements, so they are public
+    # detail information like the price; never presented as "verified".
+    card["has_rera"] = (
+        True if listing.rera_status == "YES" else False if listing.rera_status == "NO" else None
+    )
+    card["rera_number"] = listing.rera_number if listing.rera_status == "YES" else None
     # Both ownership records must agree before exposing a public name. A
     # mismatch means we cannot establish who the seller is.
     phys = (
@@ -310,6 +435,45 @@ def get_listing_detail(db: Session, listing_id: int) -> dict | None:
     return card
 
 
+# Exact-location fields of a listing detail. get_listing_detail never fills
+# them (it is shared by guest and authenticated callers); routers call
+# attach_exact_location only after deciding the caller may see them.
+EXACT_LOCATION_FIELDS = ("latitude", "longitude", "google_place_id", "formatted_address")
+
+
+def attach_exact_location(db: Session, detail: dict, listing_id: int) -> dict:
+    """Fill the exact map location into an already-authorised detail dict.
+
+    Call ONLY after the caller's access is established (signed-in buyer, or a
+    dealer whose plan covers the listing). Legacy listings without a saved
+    pin get nulls. Pure read.
+    """
+    row = (
+        db.query(
+            PhysicalProperty.latitude,
+            PhysicalProperty.longitude,
+            PhysicalProperty.google_place_id,
+            PhysicalProperty.formatted_address,
+        )
+        .join(PropertyListing, PropertyListing.physical_property_id == PhysicalProperty.id)
+        .filter(PropertyListing.id == listing_id)
+        .first()
+    )
+    lat, lng, place_id, formatted = row if row else (None, None, None, None)
+    detail["latitude"] = float(lat) if lat is not None else None
+    detail["longitude"] = float(lng) if lng is not None else None
+    detail["google_place_id"] = place_id
+    detail["formatted_address"] = formatted
+    return detail
+
+
+def strip_exact_location(detail: dict) -> dict:
+    """Force the exact-location fields to null (guest / unauthorised view)."""
+    for key in EXACT_LOCATION_FIELDS:
+        detail[key] = None
+    return detail
+
+
 def find_similar(db: Session, listing_id: int, limit: int = 5) -> list[dict] | None:
     """Deterministic similarity over authoritative fields only (no ML/AI).
 
@@ -325,17 +489,24 @@ def find_similar(db: Session, listing_id: int, limit: int = 5) -> list[dict] | N
     price, area = source["price_paise"], source["area_value"]
 
     def base_pool():
+        pt = source["property_type"]
+        pt_filter = (
+            PropertyListing.property_type.in_(("HOUSE", "VILLA"))
+            if pt in ("HOUSE", "VILLA")
+            else (PropertyListing.property_type == pt)
+        )
         return (
             _visible(_location_joins(db.query(*_CARD_COLUMNS)))
             .filter(
                 PropertyListing.id != listing_id,
-                PropertyListing.property_type == source["property_type"],
+                pt_filter,
                 PropertyListing.transaction_type == source["transaction_type"],
             )
         )
 
-    pool = base_pool().filter(Locality.name == source["locality"]).all()
-    pool += base_pool().filter(Locality.name != source["locality"]).all()
+    effective_loc = _effective_locality_expr()
+    pool = base_pool().filter(effective_loc == source["locality"]).all()
+    pool += base_pool().filter(effective_loc != source["locality"]).all()
 
     def proximity(row) -> tuple:
         listing = row[0]
@@ -346,4 +517,4 @@ def find_similar(db: Session, listing_id: int, limit: int = 5) -> list[dict] | N
     pool.sort(key=proximity)
     chosen = pool[:limit]
     cards = [_card_row(r) for r in chosen]
-    return attach_covers(cards, fetch_cover_map(db, [c["listing_id"] for c in cards]))
+    return attach_media_metadata(db, cards)

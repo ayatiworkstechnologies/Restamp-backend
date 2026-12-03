@@ -310,12 +310,15 @@ def test_expo_adapter_maps_outcomes_without_network(monkeypatch):
     assert provider.send(message, "restamp-push-1-1") == "ticket-1"
     assert seen["url"] == "https://exp.host/--/api/v2/push/send"
     assert seen["json"]["to"] == "ExponentPushToken[a]" and seen["json"]["data"] == {"target": "NONE"}
+    assert seen["json"]["priority"] == "high"
+    assert seen["json"]["channelId"] == "restamp-default"
     assert seen["headers"]["Authorization"] == "Bearer exp_secret"  # credentials ride only in headers
     assert "exp_secret" not in json.dumps(seen["json"])
     for ticket, kind in (
         ({"status": "error", "details": {"error": "DeviceNotRegistered"}}, "recipient"),
         ({"status": "error", "details": {"error": "MessageRateExceeded"}}, "rate_limit"),
         ({"status": "error", "details": {"error": "MessageTooBig"}}, "invalid_message"),
+        ({"status": "error", "details": {"error": "InvalidCredentials"}}, "config"),
         ({"status": "error", "details": {"error": "something else"}}, "retry"),
     ):
         seen["ticket"] = ticket
@@ -335,6 +338,77 @@ def test_expo_adapter_maps_outcomes_without_network(monkeypatch):
     with pytest.raises(PushSendError) as err:
         provider.send(message, "k")
     assert err.value.kind == "retry"
+
+
+def test_expo_adapter_handles_single_dict_response_shape(monkeypatch):
+    """Live Expo /push/send returns {"data": {...}} (dict) when given one object."""
+    seen = {}
+
+    def fake_post(url, headers, json, timeout):
+        seen["payload"] = json
+        return _Resp(200, {"data": seen["ticket"]})
+
+    monkeypatch.setattr(push_providers.httpx, "post", fake_post)
+    provider = push_providers.ExpoProvider("exp_secret", 15)
+    message = push_providers.PushMessage("ExponentPushToken[a]", "T", "B", {"target": "OWNER_LEAD"})
+
+    seen["ticket"] = {"status": "ok", "id": "ticket-dict-1"}
+    assert provider.send(message, "restamp-push-2-1") == "ticket-dict-1"
+    assert seen["payload"]["priority"] == "high"
+    assert seen["payload"]["channelId"] == "restamp-default"
+
+    for ticket, kind in (
+        ({"status": "error", "details": {"error": "DeviceNotRegistered"}}, "recipient"),
+        ({"status": "error", "details": {"error": "InvalidCredentials"}}, "config"),
+        ({"status": "error", "details": {"error": "MessageRateExceeded"}}, "rate_limit"),
+        ({}, "retry"),
+    ):
+        seen["ticket"] = ticket
+        with pytest.raises(PushSendError) as err:
+            provider.send(message, "k")
+        assert err.value.kind == kind
+
+    for malformed in ({"data": []}, {"data": None}, {}):
+        monkeypatch.setattr(push_providers.httpx, "post", lambda *a, _m=malformed, **k: _Resp(200, _m))
+        with pytest.raises(PushSendError) as err:
+            provider.send(message, "k")
+        assert err.value.kind == "retry"
+
+
+def test_expo_get_receipts_developer_error_and_redacted_logging(monkeypatch, caplog):
+    fcm_body = json.dumps({
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "details": [{"reason": "IAM_PERMISSION_DENIED"}],
+        }
+    })
+    raw_token = "ExponentPushToken[secretDeviceToken123456]"
+    bearer = "exp_super_secret_token"
+
+    def fake_post(url, headers, json, timeout):
+        return _Resp(200, {
+            "data": {
+                "ticket-dev-err": {
+                    "status": "error",
+                    "message": f"Bad request for {raw_token} using {bearer}",
+                    "details": {"error": "DeveloperError", "fcm": {"httpStatus": 403, "response": fcm_body}},
+                }
+            }
+        })
+
+    monkeypatch.setattr(push_providers.httpx, "post", fake_post)
+    provider = push_providers.ExpoProvider(bearer, 15)
+    with caplog.at_level("WARNING", logger="restamp.push"):
+        receipts = provider.get_receipts(["ticket-dev-err"])
+    assert receipts == {
+        "ticket-dev-err": {"status": "error", "error": "config", "name": "DeveloperError"}
+    }
+    assert "DeveloperError" in caplog.text
+    assert "IAM_PERMISSION_DENIED" in caplog.text
+    assert raw_token not in caplog.text
+    assert bearer not in caplog.text
+    assert "ticket-dev-err" not in caplog.text
 
 
 def test_mask_token():

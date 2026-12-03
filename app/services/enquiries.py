@@ -128,6 +128,7 @@ def _listing_info(db: Session, listing_ids: list[int]) -> dict[int, dict]:
     """listing_id -> {listing, locality, city, cover} in three batched reads.
     Listings are never hard-deleted, so every enquiry's listing row exists;
     locality/city are None if the location chain is incomplete."""
+    from sqlalchemy import func as _fn
     from ..models.locations import City, Locality
 
     ids = sorted({int(i) for i in listing_ids})
@@ -136,10 +137,11 @@ def _listing_info(db: Session, listing_ids: list[int]) -> dict[int, dict]:
     listings = {
         int(l.id): l for l in db.query(PropertyListing).filter(PropertyListing.id.in_(ids)).all()
     }
+    effective_loc = _fn.coalesce(_fn.nullif(_fn.trim(PhysicalProperty.locality_text), ""), Locality.name)
     places = {
         int(lid): (loc, city)
         for lid, loc, city in listing_svc._location_joins(
-            db.query(PropertyListing.id, Locality.name, City.name)
+            db.query(PropertyListing.id, effective_loc, City.name)
         ).filter(PropertyListing.id.in_(ids)).all()
     }
     covers = listing_svc.fetch_cover_map(db, ids)
@@ -388,7 +390,7 @@ def create_enquiry(
         # must not create a lead on (or inflate the counts of) their own
         # listing. Checked before any read or write of enquiry state.
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Cannot enquire on your own listing",
         )
     body = _clean_message(message)
@@ -529,9 +531,9 @@ def transition_owner_lead(
     enquiry = _owned_lead(db, owner_id, lead_id, for_update=True)
     previous_status, previous_reason = enquiry.status, enquiry.closing_reason
     if previous_status == "CLOSED":
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Lead is already closed")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Lead is already closed")
     if to_status not in _ALLOWED_OWNER_TRANSITIONS.get(previous_status, set()):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     enquiry.status = to_status
     cancelled: list = []
     if to_status == "CLOSED":
@@ -681,10 +683,10 @@ def reply_as_owner(db: Session, owner_id: int, lead_id: int, body: str) -> tuple
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     if enquiry.buyer_user_id == owner_id:
         # Only possible for rows created before self-enquiries were refused.
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="Cannot reply to your own enquiry")
     if enquiry.status == "CLOSED":
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Lead is closed")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Lead is closed")
     # M9: no contact details to a buyer who has not unlocked THIS listing.
     # Read-only check on server-side ids, before anything is stored or
     # notified (refusal = 422, no message row, notification or audit row).

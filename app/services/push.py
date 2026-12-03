@@ -685,7 +685,8 @@ def poll_receipts(limit: int = RECEIPT_BATCH, session_factory=None) -> dict:
         try:
             receipts = provider.get_receipts([c[3] for c in claimed])
             call_failed = False
-        except PushSendError:
+        except PushSendError as exc:
+            log.warning("Push receipt call failed: kind=%s", exc.kind)
             receipts, call_failed = {}, True
         except Exception as exc:
             log.error("Push receipt call failed: %s", type(exc).__name__)

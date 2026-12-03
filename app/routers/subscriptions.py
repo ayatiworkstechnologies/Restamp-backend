@@ -8,6 +8,8 @@
                                     caller without payment (provider BYPASS, never paid).
                                     The plan's role must equal the caller's current role
                                     (read from the DB). Idempotent. Off with RESTAMP_PAYMENT_BYPASS=0.
+  POST /subscriptions/bypass/dealer-pins  same bypass for Dealer per-PIN plans (group_ids +
+                                    30/60 days; server-priced; BROKER role; idempotent).
 Users can never change another user's plan here; admin changes live in /admin.
 """
 from __future__ import annotations
@@ -20,6 +22,7 @@ from sqlalchemy.orm import Session
 from .. import schemas
 from ..db import get_db
 from ..security import ensure_active_user, get_current_user_id
+from ..services import agent_plans as agent_plan_svc
 from ..services import subscriptions as sub_svc
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
@@ -46,10 +49,32 @@ def bypass_activate(
     user_id: int = Depends(get_current_user_id),
 ):
     ensure_active_user(db, user_id)
-    out = sub_svc.bypass_activate(db, user_id, body.plan_code)
+    out = sub_svc.bypass_activate(
+        db,
+        user_id,
+        body.plan_code,
+        idempotency_key=body.idempotency_key,
+    )
     db.commit()
     return out
 
+
+@router.post("/bypass/dealer-pins", response_model=schemas.DealerPinBypassOut)
+def bypass_dealer_pins(
+    body: schemas.DealerPinBypassIn,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+):
+    """TEMPORARY payment bypass for Dealer per-PIN plans (no gateway).
+    403 when the bypass is off or the caller's current role is not BROKER;
+    422 for unknown/inactive PIN groups; 409 when a group is already active.
+    The price is computed server-side; idempotent per idempotency_key."""
+    ensure_active_user(db, user_id)
+    out = agent_plan_svc.bypass_purchase_pins(
+        db, user_id, body.duration_days, body.group_ids, idempotency_key=body.idempotency_key
+    )
+    db.commit()
+    return out
 
 
 @router.get("/payments", response_model=schemas.MyPaymentsResponse)

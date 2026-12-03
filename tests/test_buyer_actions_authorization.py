@@ -68,7 +68,7 @@ def _listing(c, token, title=None):
     _SEQ["n"] += 1
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": title or f"Buyer Action Flat {_SEQ['n']}",
             "transaction_type": "BUY",
             "property_type": "APARTMENT",

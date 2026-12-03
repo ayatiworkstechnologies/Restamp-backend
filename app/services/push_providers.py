@@ -43,6 +43,7 @@ call frame, never logged, never returned by an API).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
 import httpx
@@ -55,6 +56,7 @@ log = logging.getLogger("restamp.push")
 # message fields built server-side from the outbox row.
 _EXPO_URL = "https://exp.host/--/api/v2/push/send"
 _EXPO_RECEIPTS_URL = "https://exp.host/--/api/v2/push/getReceipts"
+_PUSH_TOKEN_SCRUB_RE = re.compile(r"Expo(?:nent)?PushToken\[[^\]]*\]")
 # Expo answers getReceipts for at most 1000 ids per request.
 RECEIPT_BATCH_MAX = 1000
 
@@ -65,6 +67,7 @@ _EXPO_ERROR_KINDS = {
     "MessageRateExceeded": "rate_limit",      # retry later
     "InvalidCredentials": "config",           # operator must fix push credentials
     "MismatchSenderId": "config",
+    "DeveloperError": "config",               # e.g. FCM IAM permission / project config error
 }
 
 
@@ -165,6 +168,16 @@ class ExpoProvider:
         self._access_token = (access_token or "").strip()
         self._timeout = timeout
 
+    @staticmethod
+    def _safe_error_message(raw_message, access_token: str) -> str:
+        text = str(raw_message or "").strip()
+        if not text:
+            return ""
+        text = _PUSH_TOKEN_SCRUB_RE.sub("[push-token]", text)
+        if access_token:
+            text = text.replace(access_token, "[redacted]")
+        return text[:200]
+
     def send(self, message: PushMessage, idempotency_key: str) -> str | None:
         body = {
             "to": message.to,
@@ -172,9 +185,12 @@ class ExpoProvider:
             "body": message.body,
             "data": message.payload or {},
             "sound": "default",
+            "priority": "high",
+            "channelId": "restamp-default",
         }
         headers = {"Content-Type": "application/json"}
-        if self._access_token:
+        has_bearer = bool(self._access_token)
+        if has_bearer:
             headers["Authorization"] = f"Bearer {self._access_token}"
         try:
             response = httpx.post(_EXPO_URL, headers=headers, json=body, timeout=self._timeout)
@@ -182,23 +198,61 @@ class ExpoProvider:
             raise PushSendError("retry") from None
         code = response.status_code
         if 200 <= code < 300:
-            # {"data":[{"status":"ok","id":"..."}]} for the single message sent.
+            # Expo returns {"data": {"status": ...}} for a single message object,
+            # or {"data": [{"status": ...}]} for batch requests. Support both.
             try:
-                items = response.json().get("data") or []
-                first = items[0] if items else {}
+                data = response.json().get("data")
+                if isinstance(data, list):
+                    first = data[0] if data else {}
+                elif isinstance(data, dict):
+                    first = data
+                else:
+                    first = {}
             except Exception:
+                log.warning("Expo push send parse failure: http_status=%d has_bearer=%s", code, has_bearer)
                 raise PushSendError("retry") from None
+            if not isinstance(first, dict) or not first:
+                log.warning("Expo push send missing ticket: http_status=%d has_bearer=%s", code, has_bearer)
+                raise PushSendError("retry")
             status = first.get("status")
             if status == "ok":
                 ticket = first.get("id")
                 return str(ticket)[:191] if ticket else None
             # A ticket error: the message was NOT accepted.
-            raise PushSendError(expo_error_kind((first.get("details") or {}).get("error")))
+            err_name = (first.get("details") or {}).get("error")
+            safe_msg = self._safe_error_message(first.get("message"), self._access_token)
+            log.warning(
+                "Expo push ticket error: http_status=%d has_bearer=%s error=%s message=%s",
+                code, has_bearer, str(err_name or "unknown")[:60], safe_msg,
+            )
+            raise PushSendError(expo_error_kind(err_name))
+        log.warning("Expo push non-2xx: http_status=%d has_bearer=%s", code, has_bearer)
         if code == 429:
             raise PushSendError("rate_limit")
         if code in (401, 403):
             raise PushSendError("config")
         raise PushSendError("retry")
+
+    @staticmethod
+    def _safe_fcm_summary(details: dict) -> tuple[str, str]:
+        fcm = details.get("fcm") if isinstance(details, dict) else None
+        if not isinstance(fcm, dict):
+            return ("", "")
+        http_status = str(fcm.get("httpStatus") or "")[:12]
+        reason = ""
+        raw_resp = fcm.get("response")
+        if isinstance(raw_resp, str) and raw_resp:
+            try:
+                import json as _json
+                err_obj = _json.loads(raw_resp).get("error") or {}
+                reason = str(err_obj.get("status") or "")[:40]
+                for item in (err_obj.get("details") or []):
+                    if isinstance(item, dict) and item.get("reason"):
+                        reason = str(item["reason"])[:40]
+                        break
+            except Exception:
+                pass
+        return (http_status, reason)
 
     def get_receipts(self, ticket_ids: list[str]) -> dict[str, dict]:
         """Receipts for accepted tickets: {ticket_id: {"status": "ok"} |
@@ -207,7 +261,8 @@ class ExpoProvider:
         Raises PushSendError("retry" | "rate_limit" | "config") when the call
         itself fails; nothing else changes then."""
         headers = {"Content-Type": "application/json"}
-        if self._access_token:
+        has_bearer = bool(self._access_token)
+        if has_bearer:
             headers["Authorization"] = f"Bearer {self._access_token}"
         try:
             response = httpx.post(_EXPO_RECEIPTS_URL, headers=headers,
@@ -215,6 +270,8 @@ class ExpoProvider:
         except httpx.HTTPError:
             raise PushSendError("retry") from None
         code = response.status_code
+        if not 200 <= code < 300:
+            log.warning("Expo push receipts non-2xx: http_status=%d has_bearer=%s", code, has_bearer)
         if code == 429:
             raise PushSendError("rate_limit")
         if code in (401, 403):
@@ -224,6 +281,7 @@ class ExpoProvider:
         try:
             data = response.json().get("data") or {}
         except Exception:
+            log.warning("Expo push receipts parse failure: http_status=%d has_bearer=%s", code, has_bearer)
             raise PushSendError("retry") from None
         out = {}
         for tid, receipt in (data.items() if isinstance(data, dict) else []):
@@ -232,7 +290,14 @@ class ExpoProvider:
             if receipt.get("status") == "ok":
                 out[str(tid)] = {"status": "ok"}
             elif receipt.get("status") == "error":
-                name = (receipt.get("details") or {}).get("error")
+                details = receipt.get("details") or {}
+                name = details.get("error") if isinstance(details, dict) else None
+                safe_msg = self._safe_error_message(receipt.get("message"), self._access_token)
+                fcm_status, fcm_reason = self._safe_fcm_summary(details)
+                log.warning(
+                    "Expo push receipt error: error=%s fcm_status=%s fcm_reason=%s message=%s",
+                    str(name or "unknown")[:60], fcm_status or "-", fcm_reason or "-", safe_msg,
+                )
                 out[str(tid)] = {"status": "error", "error": expo_error_kind(name), "name": str(name or "")[:60]}
         return out
 

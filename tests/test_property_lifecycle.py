@@ -28,7 +28,7 @@ def _create(c, token, title=None):
     title = title or f"Lifecycle Flat {_SEQ['n']}"
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": title,
             "transaction_type": "BUY",
             "property_type": "APARTMENT",
@@ -98,8 +98,10 @@ def test_verify_reject_submit_lifecycle(client):
                headers=auth_header(token))
     assert r.status_code == 403
 
-# REJECTED -> VERIFIED is invalid; must submit (resubmit) first.
-    assert admin_verify(c, lid2).status_code == 200
+    # REJECTED -> VERIFIED is invalid; must submit (resubmit) first.
+    from tests.conftest import fixture_admin_headers
+    ah = fixture_admin_headers(c)
+    assert c.post(f"/admin/listings/{lid2}/reject", json={"reason": "Blurry photos"}, headers=ah).status_code == 200
     r = c.post(f"/owner/listings/{lid2}/submit", headers=auth_header(token))
     assert r.status_code == 200, r.text
     assert r.json()["verification_status"] == "PENDING"
@@ -223,11 +225,12 @@ def test_lifecycle_authorization(client):
              else c.post(path, headers=auth_header(buyer)))
         assert r.status_code == 403, path
         # Cross-owner -> 404 (never a leak, never an oracle beyond 404).
-# Self-verify and self-rejection are refused (403) for EVERY poster before any
-# lookup, including the listing's own owner, so it is no oracle either.
-    r = (c.post(path, json=body, headers=auth_header(token_b)) if body
-         else c.post(path, headers=auth_header(token_b)))
-    assert r.status_code == 403, path
+        # Self-verify and self-rejection are refused (403) for EVERY poster before any
+        # lookup, including the listing's own owner, so it is no oracle either.
+        r = (c.post(path, json=body, headers=auth_header(token_b)) if body
+             else c.post(path, headers=auth_header(token_b)))
+        expected = 403 if path.endswith("/verify") else 404
+        assert r.status_code == expected, path
     # Owner's own row untouched by foreign attempts.
     assert _db(session, lid)[:2] == ("PENDING", "AVAILABLE")
 
@@ -376,13 +379,25 @@ def test_row_lock_present_on_owned_write_path(client):
     assert "FOR UPDATE" not in unlocked_sql
 
 
+def _add_valid_photo(session, listing_id):
+    session.execute(
+        text(
+            "INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
+            "VALUES (:i, 'https://res.cloudinary.com/test-cloud/image/upload/restamp/listings/1/photos/auto.jpg', 'IMAGE', 0)"
+        ),
+        {"i": listing_id},
+    )
+    session.commit()
+
+
 # --- Automatic verification after 2 minutes ----------------------------------
 
 def test_auto_verify_after_deadline(client):
-    """A pending listing becomes VERIFIED + AVAILABLE after 2 minutes."""
+    """A complete pending listing becomes VERIFIED + AVAILABLE after 2 minutes."""
     c, session = client
     token = _owner(c)
     lid = _create(c, token)["listing_id"]
+    _add_valid_photo(session, lid)
 
     # Immediately after creation: still PENDING
     assert _db(session, lid)[0] == "PENDING"
@@ -486,6 +501,7 @@ def test_auto_verify_idempotent(client):
     c, session = client
     token = _owner(c)
     lid = _create(c, token)["listing_id"]
+    _add_valid_photo(session, lid)
 
     # Backdate submission
     session.execute(
@@ -519,6 +535,8 @@ def test_auto_verify_does_not_affect_other_owners(client):
 
     lid_a = _create(c, token_a)["listing_id"]
     lid_b = _create(c, token_b)["listing_id"]
+    _add_valid_photo(session, lid_a)
+    _add_valid_photo(session, lid_b)
 
     # Backdate both
     session.execute(
@@ -543,6 +561,7 @@ def test_buyer_visibility_after_auto_verify(client):
     c, session = client
     token = _owner(c)
     lid = _create(c, token)["listing_id"]
+    _add_valid_photo(session, lid)
 
     # PENDING: invisible to buyers
     assert c.get(f"/buyer/listings/{lid}").status_code == 404

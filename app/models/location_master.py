@@ -44,8 +44,11 @@ class LocationMasterRecord(Base):
     dedupe_key = Column(String(300), nullable=True, unique=True)
     idempotency_key = Column(String(64), nullable=True, unique=True)
     version = Column(Integer, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
     created_by = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+    updated_at = Column(DateTime, nullable=True)
+    archived_at = Column(DateTime, nullable=True)
     __table_args__ = (
         Index("idx_lmr_pincode", "pincode"),
         Index("idx_lmr_version", "version"),
@@ -59,12 +62,18 @@ class AgentLocationGroup(Base):
     postcode_id = Column(
         mysql.BIGINT(unsigned=True),
         ForeignKey("postcodes.id", ondelete="RESTRICT", onupdate="RESTRICT"),
-        nullable=False,
+        # d0f6b2c4e8a3: NULL until this PIN has a postcodes row. Seeding and
+        # admin additions only link existing rows; a row is created only when
+        # coverage is granted (location_master.ensure_group_postcode).
+        nullable=True,
         unique=True,
     )
     primary_name = Column(String(255), nullable=False)
     zone = Column(Enum(*CHENNAI_ZONES, name="chennai_zone"), nullable=False)
     needs_review = Column(Boolean, nullable=False, default=False, server_default="0")
+    # d0f6b2c4e8a3: False hides the group from NEW selection (agent options,
+    # plan purchases, trial); existing coverage grants are never touched.
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
     created_version = Column(Integer, nullable=False)
     updated_version = Column(Integer, nullable=False)
     created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)

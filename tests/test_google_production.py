@@ -17,6 +17,12 @@ AUD = "test-client-id.apps.googleusercontent.com"
 ISS = "https://accounts.google.com"
 
 
+# These tests cover the Google routes when an operator opts in
+# (RESTAMP_GOOGLE_ENABLED=1); by default the routes are refused (501), see
+# tests/test_google_signin_disabled.py.
+pytestmark = pytest.mark.usefixtures("google_signin_enabled")
+
+
 @pytest.fixture()
 def verifier(monkeypatch):
     monkeypatch.setattr(config_module.settings, "GOOGLE_CLIENT_ID", AUD)
@@ -135,7 +141,7 @@ def _phone_user(c, session, tag: str) -> str:
     ).lastrowid
     session.execute(_sa_text(
         "INSERT INTO auth_identities (user_id, provider, provider_identifier) "
-        "VALUES (:u, 'phone', :p)"), {"u": uid, "p": f"+9191000000{tag}"})
+        "VALUES (:u, 'phone', :p)"), {"u": uid, "p": f"+9191998877{tag}"})
     session.execute(_sa_text(
         "INSERT INTO user_current_role (user_id, role) VALUES (:u, 'BUYER')"),
         {"u": uid})

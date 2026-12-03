@@ -202,7 +202,14 @@ def test_normal_otp_flow_still_authenticates(client):
     assert ver.status_code == 200
     body = ver.json()
     assert set(body) == {
-        "access_token", "token_type", "expires_in", "user_id", "role"
+        "access_token",
+        "refresh_token",
+        "token_type",
+        "expires_in",
+        "user_id",
+        "role",
+        "profile_completed",
+        "available_roles",
     }
     me = c.get(
         "/auth/me", headers={"Authorization": f"Bearer {body['access_token']}"}

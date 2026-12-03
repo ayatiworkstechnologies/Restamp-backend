@@ -111,7 +111,7 @@ async def request_refund(db: Session, admin_id: int, payment_id: int, reason: st
     pay_svc._require_configured()
     reason = (reason or "").strip()
     if not reason:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A reason is required")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="A reason is required")
     payment = db.query(Payment).filter(Payment.id == payment_id).with_for_update().first()
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")

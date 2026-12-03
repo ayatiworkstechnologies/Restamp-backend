@@ -44,6 +44,13 @@ Endpoints (permission in brackets; "admin" = any admin):
   POST /admin/agents/{user_id}/localities [settings.configure_platform]  assign (plan limit)
   DELETE /admin/agents/{user_id}/localities/{locality_id}
                                           [settings.configure_platform]  revoke one
+  Agent Location Master (services/location_master.py; no bulk import):
+  GET  /admin/location-master[?q=&zone=&pincode=] [users.view]   original records
+  GET  /admin/location-master/groups      [users.view]   PIN groups incl. inactive
+  GET  /admin/location-master/status      [users.view]
+  POST /admin/location-master             [settings.configure_platform]  add one locality
+  PATCH /admin/location-master/groups/{id} [settings.configure_platform] primary name / zone
+  POST /admin/location-master/groups/{id}/activate|deactivate [settings.configure_platform]
 Writes commit only on success; every write is audited (services/admin.py).
 GET /admin/ping and POST /admin/grants live in users.py (unchanged paths).
 """
@@ -51,7 +58,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from .. import schemas
@@ -59,11 +66,13 @@ from ..config import area_seeding_enabled
 from ..db import get_db
 from ..deps import require_admin, require_admin_permission
 from ..services import admin as admin_svc
+from ..services import admin_auth as admin_auth_svc
 from ..services import capabilities as capabilities_svc
 from ..services import payment_refunds as refund_svc
 from ..services import contact_credits as credit_svc
 from ..services import subscriptions as sub_svc
 from ..services import agent_plans as agent_plan_svc
+from ..services import agent_pricing as agent_pricing_svc
 from ..services import email as email_svc
 from ..services import localities as locality_svc
 from ..services import push as push_svc
@@ -76,6 +85,37 @@ PropType = Literal["APARTMENT", "VILLA", "HOUSE", "COMMERCIAL", "PLOT", "AGRICUL
 UserRole = Literal["BUYER", "OWNER", "BROKER"]
 AccountStatus = Literal["active", "suspended", "closed"]
 EnquiryStatus = Literal["NEW", "CONTACTED", "CLOSED"]
+
+
+# --- dedicated admin authentication ---------------------------------------------------
+
+@router.post("/auth/login", response_model=schemas.AdminLoginOut)
+def admin_login(
+    body: schemas.AdminLoginIn,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Dedicated password login for admin accounts (separate from customer OTP/Google)."""
+    return admin_auth_svc.authenticate_admin(
+        db, username=body.username, password=body.password, request=request
+    )
+
+
+@router.post("/auth/change-password", status_code=204)
+def admin_change_password(
+    body: schemas.AdminChangePasswordIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin),
+):
+    """Rotate the signed-in admin's own password (invalidates prior tokens)."""
+    admin_auth_svc.change_own_password(
+        db,
+        admin_id=admin_id,
+        current_password=body.current_password,
+        new_password=body.new_password,
+    )
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --- identity -------------------------------------------------------------------------
@@ -523,10 +563,44 @@ def admin_grant_staff(
     admin_id: int = Depends(require_admin_permission("settings.manage_team")),
 ):
     """Make an existing, active user an admin with an explicit role. 409 when
-    already an admin. The user must already have signed up (OTP/Google)."""
+    already an admin. Optionally provision dedicated admin login credentials."""
     row = admin_svc.grant_staff(db, admin_id, body.user_id, body.admin_role)
+    if (body.username is None) != (body.password is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide both username and password, or omit both.",
+        )
+    if body.username is not None and body.password is not None:
+        admin_auth_svc.set_admin_credentials(
+            db,
+            actor_admin_id=admin_id,
+            target_user_id=body.user_id,
+            username=body.username,
+            password=body.password,
+            audit_action="ADMIN_STAFF_CREDENTIALS_SET",
+        )
     db.commit()
     return row
+
+
+@router.post("/staff/{user_id}/credentials", status_code=204)
+def admin_set_staff_credentials(
+    user_id: int,
+    body: schemas.AdminStaffCredentialsIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.manage_team")),
+):
+    """Provision or reset dedicated login credentials for an existing admin staff account."""
+    admin_auth_svc.set_admin_credentials(
+        db,
+        actor_admin_id=admin_id,
+        target_user_id=user_id,
+        username=body.username,
+        password=body.password,
+        audit_action="ADMIN_STAFF_CREDENTIALS_SET",
+    )
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.patch("/staff/{user_id}", response_model=schemas.AdminStaffRow)
@@ -666,11 +740,14 @@ def admin_list_location_master(
     q: str | None = Query(default=None, max_length=255),
     zone: Literal["North Chennai", "Central Chennai", "South Chennai"] | None = Query(default=None),
     pincode: str | None = Query(default=None, max_length=6, pattern=r"^\d{1,6}$"),
+    include_archived: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
 ):
     """Individual locality records (Sheet 1), searchable by name, PIN, zone."""
-    return location_master_svc.list_records(db, q=q, zone=zone, pincode=pincode, page=page, page_size=page_size)
+    return location_master_svc.list_records(
+        db, q=q, zone=zone, pincode=pincode, page=page, page_size=page_size, include_archived=include_archived
+    )
 
 
 @router.get("/location-master/groups")
@@ -680,8 +757,9 @@ def admin_list_location_groups(
     q: str | None = Query(default=None, max_length=255),
     zone: Literal["North Chennai", "Central Chennai", "South Chennai"] | None = Query(default=None),
 ):
-    """The published agent location groups (Sheet 2), one per PIN code."""
-    return location_master_svc.list_groups(db, q=q, zone=zone)
+    """The published agent location groups, one per PIN code, INCLUDING
+    inactive ones (with is_active / needs_review) so they can be re-activated."""
+    return location_master_svc.list_groups(db, q=q, zone=zone, admin=True)
 
 
 @router.get("/location-master/status")
@@ -711,3 +789,108 @@ def admin_add_location(
     if result.get("replayed"):
         response.status_code = status.HTTP_200_OK
     return result
+
+
+class LocationMasterUpdateIn(BaseModel):
+    locality_name: str | None = Field(default=None, max_length=255)
+    pincode: str | None = Field(default=None, max_length=20)
+    zone: str | None = Field(default=None, max_length=40)
+
+
+@router.patch("/location-master/{record_id}")
+def admin_update_location_record(
+    record_id: int,
+    body: LocationMasterUpdateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Edit a locality record's name, PIN code (moving between groups), and/or
+    region. Preserves existing agent grants, audits and republishes."""
+    return location_master_svc.update_locality(
+        db,
+        admin_id,
+        record_id,
+        locality_name=body.locality_name,
+        pincode=body.pincode,
+        zone=body.zone,
+    )
+
+
+@router.delete("/location-master/{record_id}")
+def admin_archive_location_record(
+    record_id: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Soft-archive a locality record and recalculate its PIN group. Preserves
+    existing agent grants, audits and republishes."""
+    return location_master_svc.archive_locality(db, admin_id, record_id)
+
+
+class LocationGroupUpdateIn(BaseModel):
+    primary_name: str | None = Field(default=None, max_length=255)
+    zone: str | None = Field(default=None, max_length=40)
+
+
+@router.patch("/location-master/groups/{group_id}")
+def admin_update_location_group(
+    group_id: int,
+    body: LocationGroupUpdateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Edit a PIN group's primary name and/or zone (the PIN code and the
+    original locality records never change). Audited and republished only
+    when something actually changes; a repeat returns changed=false."""
+    return location_master_svc.update_group(db, admin_id, group_id, primary_name=body.primary_name, zone=body.zone)
+
+
+@router.post("/location-master/groups/{group_id}/activate")
+def admin_activate_location_group(
+    group_id: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Offer the group to agents again. Idempotent (no audit on a repeat)."""
+    return location_master_svc.set_group_active(db, admin_id, group_id, True)
+
+
+@router.post("/location-master/groups/{group_id}/deactivate")
+def admin_deactivate_location_group(
+    group_id: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Hide the group from agent options and NEW plan / trial grants. Existing
+    agent coverage, subscriptions and records are kept. Idempotent."""
+    return location_master_svc.set_group_active(db, admin_id, group_id, False)
+
+
+class AgentPinPricingUpdateIn(BaseModel):
+    price_per_pin_paise: int = Field(..., ge=100, le=10_000_000)
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.get("/agent-pricing")
+def admin_get_agent_pricing(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    """View current admin-configurable per-PIN prices (30-day and 60-day)."""
+    return {"currency": "INR", "items": agent_pricing_svc.list_pricing(db)}
+
+
+@router.put("/agent-pricing/{duration_days}")
+@router.patch("/agent-pricing/{duration_days}")
+def admin_update_agent_pricing(
+    duration_days: int,
+    body: AgentPinPricingUpdateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Update per-PIN price for 30 or 60 days. Audited; never alters existing subscriptions."""
+    out = agent_pricing_svc.update_price(
+        db, admin_id, duration_days, body.price_per_pin_paise, note=body.note
+    )
+    db.commit()
+    return out

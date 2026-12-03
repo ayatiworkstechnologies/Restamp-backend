@@ -45,13 +45,10 @@ def get_user(
     user_id: int,
     db: Session = Depends(get_db),
     caller: int = Depends(get_current_user_id),
-    amr: str | None = Depends(get_session_amr),
 ):
-    # Reading another user's record is an admin capability; a fixed-OTP
-    # session never has it, even when the account is an admin.
-    if caller != user_id and (
-        is_fixed_otp_session(amr) or not users_roles.is_admin(db, caller)
-    ):
+    # Customer JWTs may only read the caller's own basic profile; reading other
+    # accounts requires admin authentication via /admin/users/{user_id}.
+    if caller != user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     user = users_roles.get_user(db, user_id)
     return schemas.UserOut(
@@ -75,19 +72,7 @@ def update_my_profile(
         updated.email = body.email or None
     db.commit()
     db.refresh(updated)
-    providers = [
-        r.provider
-        for r in db.query(AuthIdentity).filter(AuthIdentity.user_id == updated.id).all()
-    ]
-    return schemas.MeOut(
-        id=updated.id,
-        display_name=updated.display_name,
-        email=updated.email,
-        role=users_roles.get_current_role(db, updated.id),
-        providers=providers,
-        is_admin=users_roles.is_admin(db, updated.id),
-        capabilities=capabilities.capabilities(db, updated.id),
-    )
+    return users_roles.build_me_out(db, updated)
 
 
 @router.get("/users/me/role", response_model=schemas.RoleOut)

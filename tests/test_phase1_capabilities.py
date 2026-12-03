@@ -99,7 +99,8 @@ def test_registration_buyer_owner_dealer(client):
         assert caps["owner"] is (poster == "OWNER") and caps["dealer"] is (poster == "BROKER")
         # Registration grants NO posting plan.
         assert caps["poster_plan_status"] == "INACTIVE" and caps["poster_plan"] is None
-        assert caps["allowed_modes"] == ["BUYER", poster]
+        assert set(caps["allowed_modes"]) == {"BUYER", "OWNER", "BROKER"}
+        assert caps["available_roles"] == [poster]
 
 
 def test_registration_account_type_is_validated(client):
@@ -157,7 +158,8 @@ def test_buyer_acquires_dealer_capability_same_user_id(client):
     caps = _caps(c, h)
     assert caps["poster_type"] == "BROKER" and caps["dealer"] is True
     assert caps["poster_plan_status"] == "ACTIVE"
-    assert caps["allowed_modes"] == ["BUYER", "BROKER"]
+    assert set(caps["allowed_modes"]) == {"BUYER", "OWNER", "BROKER"}
+    assert "BROKER" in caps["available_roles"]
 
 
 def test_bypass_activation_claims_poster_type(client):
@@ -182,49 +184,47 @@ def test_buyer_plan_bypass_allowed_in_any_mode(client):
     assert _poster_type(session, uid) == "OWNER"  # buyer plan never touches poster type
 
 
-# --- Owner XOR Dealer -----------------------------------------------------------
+# --- Owner & Dealer Coexistence -------------------------------------------------
 
 
-def test_owner_cannot_acquire_dealer_plan(client):
+def test_owner_can_acquire_dealer_plan(client):
     c, session = client
     ah, _ = _admin(c, session)
-    _h, uid, _ = _register(c)
+    h, uid, _ = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER")).status_code == 200
     before = _sub_count(session, uid)
     r = _assign(c, ah, uid, _plan(c, ah, "BROKER"))
-    assert r.status_code == 409
-    assert r.json()["detail"]["code"] == "POSTER_TYPE_CONFLICT"
-    assert _sub_count(session, uid) == before
-    assert _poster_type(session, uid) == "OWNER"
+    assert r.status_code == 200, r.text
+    assert _sub_count(session, uid) == before + 1
+    caps = _caps(c, h)
+    assert caps["owner"] is True and caps["dealer"] is True
+    assert set(caps["available_roles"]) >= {"OWNER", "BROKER"}
 
 
-def test_dealer_can_add_owner_plan_via_bypass(client):
-    """Dealer first (Sales Hub), then an Owner add-on plan (My Properties)."""
+def test_dealer_can_acquire_owner_plan_via_bypass(client):
     c, session = client
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER")
     h, uid, _ = _register(c, "DEALER")
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=h)
-    assert r.status_code == 200, r.text
+    # Switching to Owner mode is now allowed cleanly
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     r = c.post("/subscriptions/bypass", headers=h, json={"plan_code": code})
     assert r.status_code == 200, r.text
-    assert _sub_count(session, uid) == 1
-    assert _poster_type(session, uid) == "BROKER"  # still a Dealer account
-    caps = c.get("/users/me/capabilities", headers=h).json()
-    assert caps["owner_addon_plan"]["plan_code"] == code and caps["can_post_owner"] is True
-    assert "OWNER" in caps["allowed_modes"] and "BROKER" in caps["allowed_modes"]
+    caps = _caps(c, h)
+    assert caps["owner"] is True and caps["dealer"] is True and caps["can_post"] is True
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
 
 
 def test_mode_switching_rules(client):
     c, session = client
     oh, ouid, _ = _register(c, "OWNER")
-    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=oh).status_code == 409
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=oh).status_code == 200
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=oh).status_code == 200
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     assert _poster_type(session, ouid) == "OWNER"
 
     dh, duid, _ = _register(c, "BROKER")
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 409
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 200
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=dh).status_code == 200
     assert _poster_type(session, duid) == "BROKER"
 
@@ -248,16 +248,19 @@ def test_client_cannot_set_capabilities_through_payloads(client):
     assert _caps(c, h)["poster_type"] is None
 
 
-def test_poster_mode_refused_on_conflicting_legacy_row(client):
+def test_poster_mode_allows_owner_and_dealer_switching_while_enforcing_role_gates(client):
     c, session = client
     h, uid, _ = _register(c, "DEALER")
     session.execute(text("UPDATE user_current_role SET role='OWNER' WHERE user_id=:u"), {"u": uid})
     session.flush()
-    assert c.get("/owner/listings", headers=h).status_code == 403
+    assert c.get("/owner/listings", headers=h).status_code == 200
+    # Dealer without an active paid Owner plan cannot post properties.
+    assert c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707, }).status_code in (402, 422)
     oh, ouid, _ = _register(c, "OWNER")
     session.execute(text("UPDATE user_current_role SET role='BROKER' WHERE user_id=:u"), {"u": ouid})
     session.flush()
-    assert c.get("/broker/profile", headers=oh).status_code == 403
+    assert c.get("/broker/profile", headers=oh).status_code == 200
+    assert c.post("/owner/listings", headers=oh, json={"latitude": 13.0827, "longitude": 80.2707, }).status_code in (403, 422)
 
 
 # --- Buyer capability in every mode -------------------------------------------

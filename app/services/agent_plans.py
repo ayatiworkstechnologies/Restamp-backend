@@ -51,9 +51,11 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..models import (
+    AgentLocationGroup,
     AuditLog,
     BrokerPostcodeAccessCurrent,
     BrokerPostcodeAccessHistory,
+    DealerPinSubscription,
     Locality,
     Payment,
     PhysicalProperty,
@@ -91,7 +93,13 @@ BY_KEY = {**{p.code: p for p in PLANS}, **{p.app_id: p for p in PLANS}}
 # Started once per account with start_trial; never purchasable through
 # subscribe_simulated, and upgrading to a paid tier replaces it.
 TRIAL = AgentPlan("RESTAMP_AGENT_TRIAL", "agent-trial", "Dealer Free Trial", 0, None, 1)
-BY_CODE = {p.code: p for p in (*PLANS, TRIAL)}
+PIN_30 = AgentPlan("RESTAMP_AGENT_PIN_30", "agent-pin-30", "Dealer 30-Day PIN Plan", 20000, 30, 0)
+PIN_60 = AgentPlan("RESTAMP_AGENT_PIN_60", "agent-pin-60", "Dealer 60-Day PIN Plan", 30000, 60, 0)
+PIN_PLANS = (PIN_30, PIN_60)
+PIN_PLAN_CODES = tuple(p.code for p in PIN_PLANS)
+PIN_PLAN_BY_DURATION = {30: PIN_30, 60: PIN_60}
+BY_KEY = {**BY_KEY, **{p.code: p for p in PIN_PLANS}, **{p.app_id: p for p in PIN_PLANS}}
+BY_CODE = {p.code: p for p in (*PLANS, TRIAL, *PIN_PLANS)}
 CODES = tuple(BY_CODE)
 
 AREA_REQUIRED_CODE = "AGENT_AREA_NOT_IN_PLAN"
@@ -106,11 +114,33 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
 
+def resolve_pin_plan(key: str, duration_days: int | None = None) -> AgentPlan | None:
+    """Resolve a dynamic PIN plan by code/app_id or generic 'RESTAMP_AGENT_PIN' + duration_days."""
+    if key in ("RESTAMP_AGENT_PIN", "agent-pin"):
+        if duration_days not in PIN_PLAN_BY_DURATION:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="duration_days must be 30 or 60.",
+            )
+        return PIN_PLAN_BY_DURATION[duration_days]
+    plan = BY_KEY.get(key)
+    if plan is not None and plan.code in PIN_PLAN_CODES and duration_days is not None and duration_days != plan.duration_days:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{plan.code} has a fixed {plan.duration_days}-day duration.",
+        )
+    return plan
+
+
 def _plan_row(db: Session, plan: AgentPlan) -> Plan:
     """Get-or-create the catalogue row for an agent plan. An existing row is never
     overwritten: admins manage it (services/subscriptions.py)."""
     row = db.query(Plan).filter(Plan.code == plan.code).first()
-    label = f"{plan.locality_limit} localities"
+    label = (
+        f"Per-PIN Chennai coverage for {plan.duration_days} days"
+        if plan.code in PIN_PLAN_CODES
+        else f"{plan.locality_limit} localities"
+    )
     if row is None:
         row = Plan(
             code=plan.code,
@@ -120,25 +150,36 @@ def _plan_row(db: Session, plan: AgentPlan) -> Plan:
             duration_days=plan.duration_days,
             status="ACTIVE",
             role="BROKER",
-            location_limit=plan.locality_limit,
+            location_limit=None if plan.code in PIN_PLAN_CODES else plan.locality_limit,
         )
         db.add(row)
         db.flush()
     return row
 
 
-def _from_row(row: Plan) -> AgentPlan:
-    """The agent plan as stored: admin edits to name/price/locality limit apply."""
+def _from_row(row: Plan, sub: Subscription | None = None) -> AgentPlan:
+    """The agent plan as stored: subscription snapshot takes precedence over
+    mutable catalogue rows so future price changes never affect past purchases."""
     known = BY_CODE.get(row.code)
-    limit = row.location_limit if row.location_limit is not None else (known.locality_limit if known else 0)
+    snap_limit = sub.pin_count if (sub is not None and sub.pin_count is not None) else None
+    snap_price = sub.total_price_paise if (sub is not None and sub.total_price_paise is not None) else None
+    snap_days = sub.duration_days if (sub is not None and sub.duration_days is not None) else None
+    limit = (
+        snap_limit
+        if snap_limit is not None
+        else (row.location_limit if row.location_limit is not None else (known.locality_limit if known else 0))
+    )
+    price = int(snap_price) if snap_price is not None else int(row.price_paise)
+    days = int(snap_days) if snap_days is not None else (row.duration_days if row.duration_days is not None else (known.duration_days if known else 30))
     if known is not None:
-        return replace(known, name=row.name, price_paise=row.price_paise, locality_limit=limit)
-    return AgentPlan(row.code, row.code.lower(), row.name, row.price_paise, row.duration_days, limit)
+        return replace(known, name=row.name, price_paise=price, duration_days=days, locality_limit=limit)
+    return AgentPlan(row.code, row.code.lower(), row.name, price, days, limit)
 
 
 def _active(db: Session, user_id: int):
     """Latest ACTIVE, unexpired agent subscription -> (Subscription, AgentPlan) or None."""
-    row = (
+    now = _now()
+    rows = (
         db.query(Subscription, Plan)
         .join(Plan, Plan.id == Subscription.plan_id)
         .filter(
@@ -147,15 +188,250 @@ def _active(db: Session, user_id: int):
             or_(Plan.role == "BROKER", Plan.code.in_(CODES)),
             Subscription.suspended_at.is_(None),
             # The free trial has no end date; paid plans must not be expired.
-            or_(Subscription.end_date.is_(None), Subscription.end_date > _now()),
+            or_(Subscription.end_date.is_(None), Subscription.end_date > now),
         )
-        .order_by(Subscription.start_date.desc(), Subscription.id.desc())
-        .first()
+        .order_by(Subscription.end_date.is_(None).desc(), Subscription.end_date.desc(), Subscription.id.desc())
+        .all()
     )
-    if row is None:
+    if not rows:
         return None
-    sub, plan_row = row
-    return sub, _from_row(plan_row)
+    has_active_pins = None
+    for sub, plan_row in rows:
+        if plan_row.code in PIN_PLAN_CODES:
+            if has_active_pins is None:
+                has_active_pins = bool(_active_pin_subscriptions_map(db, user_id, now=now))
+            if not has_active_pins:
+                continue
+        return sub, _from_row(plan_row, sub)
+    return None
+
+
+def format_expiry_date(expires_at: datetime) -> str:
+    return expires_at.strftime("%d %B %Y")
+
+
+def _remaining_validity(expires_at: datetime, now: datetime) -> tuple[int, int]:
+    secs = max(0, int((expires_at - now).total_seconds()))
+    if secs <= 0:
+        return 0, 0
+    days = (secs + 86399) // 86400
+    hours = (secs + 3599) // 3600
+    return days, hours
+
+
+def _active_pin_subscriptions_map(
+    db: Session,
+    user_id: int,
+    group_ids: list[int] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[int, DealerPinSubscription]:
+    check_now = now or _now()
+    q = (
+        db.query(DealerPinSubscription)
+        .join(Subscription, Subscription.id == DealerPinSubscription.subscription_id)
+        .filter(
+            DealerPinSubscription.user_id == user_id,
+            DealerPinSubscription.revoked_at.is_(None),
+            DealerPinSubscription.expires_at > check_now,
+            Subscription.user_id == user_id,
+            Subscription.status == "ACTIVE",
+            Subscription.suspended_at.is_(None),
+        )
+    )
+    if group_ids is not None:
+        clean_ids = sorted({int(i) for i in group_ids})
+        if not clean_ids:
+            return {}
+        q = q.filter(DealerPinSubscription.group_id.in_(clean_ids))
+    out: dict[int, DealerPinSubscription] = {}
+    for row in q.order_by(DealerPinSubscription.expires_at.desc(), DealerPinSubscription.id.desc()).all():
+        gid = int(row.group_id)
+        if gid not in out:
+            out[gid] = row
+    return out
+
+
+def ensure_pin_groups_purchasable(
+    db: Session,
+    user_id: int,
+    groups: list,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Reject (HTTP 409) if any selected PIN group is already active for this dealer."""
+    check_now = now or _now()
+    active_map = _active_pin_subscriptions_map(
+        db, user_id, [int(g.id) for g in groups], now=check_now
+    )
+    if not active_map:
+        return
+    blocked = [g for g in groups if int(g.id) in active_map]
+    if len(blocked) == 1:
+        sub = active_map[int(blocked[0].id)]
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This location is already active in your subscription until {format_expiry_date(sub.expires_at)}.",
+        )
+    parts = [
+        f"{g.primary_name} - {g.pincode} (until {format_expiry_date(active_map[int(g.id)].expires_at)})"
+        for g in blocked
+    ]
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"Selected locations are already active in your subscription: {', '.join(parts)}.",
+    )
+
+
+def location_availability_map(
+    db: Session,
+    user_id: int,
+    *,
+    now: datetime | None = None,
+) -> dict[int, dict]:
+    """Per-group availability for Dealer Plans picker: active vs expired vs available."""
+    check_now = now or _now()
+    rows = (
+        db.query(DealerPinSubscription, Subscription)
+        .join(Subscription, Subscription.id == DealerPinSubscription.subscription_id)
+        .filter(DealerPinSubscription.user_id == user_id)
+        .order_by(DealerPinSubscription.expires_at.desc(), DealerPinSubscription.id.desc())
+        .all()
+    )
+    out: dict[int, dict] = {}
+    for row, parent_sub in rows:
+        gid = int(row.group_id)
+        is_active = (
+            row.revoked_at is None
+            and row.expires_at > check_now
+            and parent_sub.status == "ACTIVE"
+            and parent_sub.suspended_at is None
+        )
+        existing = out.get(gid)
+        if existing is not None and existing["is_active_subscription"]:
+            continue
+        if is_active:
+            rem_days, _ = _remaining_validity(row.expires_at, check_now)
+            out[gid] = {
+                "subscription_status": "ACTIVE",
+                "is_active_subscription": True,
+                "selectable": False,
+                "purchased_at": row.purchased_at.replace(tzinfo=timezone.utc),
+                "expires_at": row.expires_at.replace(tzinfo=timezone.utc),
+                "remaining_days": rem_days,
+                "duration_days": int(row.duration_days),
+                "blocked_reason": (
+                    f"This location is already active in your subscription until "
+                    f"{format_expiry_date(row.expires_at)}."
+                ),
+            }
+        elif existing is None:
+            out[gid] = {
+                "subscription_status": "EXPIRED",
+                "is_active_subscription": False,
+                "selectable": True,
+                "purchased_at": row.purchased_at.replace(tzinfo=timezone.utc),
+                "expires_at": row.expires_at.replace(tzinfo=timezone.utc),
+                "remaining_days": 0,
+                "duration_days": int(row.duration_days),
+                "blocked_reason": None,
+            }
+    return out
+
+
+def attach_location_availability(db: Session, user_id: int, items: list[dict]) -> list[dict]:
+    avail = location_availability_map(db, user_id)
+    enriched = []
+    for item in items:
+        gid = int(item["id"])
+        meta = avail.get(gid)
+        if meta is None:
+            enriched.append(
+                {
+                    **item,
+                    "subscription_status": "AVAILABLE",
+                    "is_active_subscription": False,
+                    "selectable": True,
+                    "purchased_at": None,
+                    "expires_at": None,
+                    "remaining_days": None,
+                    "duration_days": None,
+                    "blocked_reason": None,
+                }
+            )
+        else:
+            enriched.append({**item, **meta})
+    return enriched
+
+
+def list_purchased_locations(db: Session, user_id: int) -> dict:
+    """Return all active (nearest expiry first) and expired (most recent first)
+    per-PIN subscriptions for the authenticated dealer only."""
+    from . import location_master as lm_svc
+
+    now = _now()
+    rows = (
+        db.query(DealerPinSubscription, AgentLocationGroup, Subscription)
+        .join(AgentLocationGroup, AgentLocationGroup.id == DealerPinSubscription.group_id)
+        .join(Subscription, Subscription.id == DealerPinSubscription.subscription_id)
+        .filter(DealerPinSubscription.user_id == user_id)
+        .all()
+    )
+    if not rows:
+        return {"active_count": 0, "expired_count": 0, "active": [], "expired": []}
+
+    catalog_by_id = {int(g["id"]): g for g in lm_svc.list_groups(db, admin=True)["items"]}
+    active: list[dict] = []
+    expired: list[dict] = []
+    for sub, group, parent_sub in rows:
+        gid = int(group.id)
+        meta = catalog_by_id.get(gid)
+        localities = list(meta["localities"]) if meta else [group.primary_name]
+        display_name = (
+            meta["display_name"] if meta else lm_svc.display_name(group.primary_name, localities, group.pincode)
+        )
+        locality_count = int(meta["locality_count"]) if meta else len(localities)
+        is_active = (
+            sub.revoked_at is None
+            and sub.expires_at > now
+            and parent_sub.status == "ACTIVE"
+            and parent_sub.suspended_at is None
+        )
+        rem_days, rem_hours = _remaining_validity(sub.expires_at, now) if is_active else (0, 0)
+        entry = {
+            "subscription_record_id": int(sub.id),
+            "subscription_id": int(sub.subscription_id),
+            "payment_id": int(sub.payment_id),
+            "group_id": gid,
+            "pincode": broker_svc.normalize_pincode(sub.pincode or group.pincode) or sub.pincode or group.pincode,
+            "primary_name": group.primary_name,
+            "display_name": display_name,
+            "zone": str(group.zone),
+            "localities": localities,
+            "locality_count": locality_count,
+            "duration_days": int(sub.duration_days),
+            "unit_price_paise": int(sub.unit_price_paise),
+            "purchased_at": sub.purchased_at.replace(tzinfo=timezone.utc),
+            "expires_at": sub.expires_at.replace(tzinfo=timezone.utc),
+            "remaining_days": rem_days,
+            "remaining_hours": rem_hours,
+            "expiring_soon": bool(is_active and rem_days <= 5),
+            "status": "ACTIVE" if is_active else "EXPIRED",
+            "selectable": not is_active,
+        }
+        if is_active:
+            active.append(entry)
+        else:
+            expired.append(entry)
+
+    active.sort(key=lambda r: (r["expires_at"], r["display_name"].lower()))
+    expired.sort(key=lambda r: (r["expires_at"], r["purchased_at"]), reverse=True)
+    return {
+        "active_count": len(active),
+        "expired_count": len(expired),
+        "active": active,
+        "expired": expired,
+    }
 
 
 NOT_SERVED = "None of the chosen localities are served yet."
@@ -181,6 +457,23 @@ def _slots(db: Session, postcode_ids) -> dict[str, str]:
     return out
 
 
+def _granted_usage(db: Session, postcode_ids) -> int:
+    """Slots ALREADY-GRANTED coverage uses: the smaller of the PIN-group count
+    (_slots) and the previous per-locality count (postcode_keys).
+
+    Grandfathering: before the Agent Location Master, a locality spanning
+    several PIN codes used ONE slot. Counting existing grants with the new
+    per-PIN rule alone could silently cut an existing agent's remaining slots,
+    so existing coverage is never counted higher than the previous rule did.
+    NEW choices (purchases, trial, additions) are still counted per PIN group.
+    Limitation: where a locality spans several PINs this can leave an agent
+    one slot more than the strict PIN rule would (never fewer than before)."""
+    ids = sorted({int(i) for i in postcode_ids})
+    if not ids:
+        return 0
+    return min(len(_slots(db, ids)), len(locality_svc.postcode_keys(db, ids)))
+
+
 def _covered(db: Session, user_id: int) -> dict[str, str]:
     """{slot key: label} the agent covers now (unexpired grants)."""
     return _slots(db, broker_svc.active_postcode_ids(db, user_id))
@@ -192,23 +485,47 @@ def _covered_groups(db: Session, user_id: int) -> list[dict]:
 
     groups = lm_svc.groups_for_postcodes(db, broker_svc.active_postcode_ids(db, user_id))
     return sorted(
-        ({"id": int(g.id), "pincode": g.pincode, "primary_name": g.primary_name, "zone": g.zone}
+        ({"id": int(g.id), "pincode": g.pincode, "primary_name": g.primary_name, "zone": g.zone,
+          "is_active": bool(g.is_active)}
          for g in groups.values()),
         key=lambda g: g["pincode"],
     )
 
 
-def _group_choice(db: Session, group_ids) -> tuple[list[int], list[str], list[str]]:
-    """Chosen Agent Location Master groups -> (postcode ids, labels, unknown
-    ids as strings). Ids are the stable group ids from /locations/agent-groups."""
+def _group_choice(db: Session, group_ids) -> tuple[list, list[str], list[str]]:
+    """Chosen Agent Location Master groups -> (published active groups,
+    labels, unknown ids as strings). Read only: a group whose PIN has no
+    postcodes row yet is still a valid choice (see _materialize). Ids are the
+    stable group ids from /locations/agent-groups."""
     from . import location_master as lm_svc
 
     found, unknown = lm_svc.resolve_group_ids(db, group_ids)
-    return (
-        sorted(int(g.postcode_id) for g in found),
-        [f"{g.primary_name} - {g.pincode}" for g in found],
-        [str(i) for i in unknown],
-    )
+    return found, [f"{g.primary_name} - {g.pincode}" for g in found], [str(i) for i in unknown]
+
+
+def _group_key(g) -> str:
+    return f"pin:{g.pincode}"
+
+
+def _materialize(db: Session, groups) -> list[int]:
+    """Postcode ids to grant for these groups, linking/creating each PIN's
+    postcodes row (location_master.ensure_group_postcode). Call ONLY on a
+    grant path and only AFTER the plan limit has passed."""
+    from . import location_master as lm_svc
+
+    return sorted({lm_svc.ensure_group_postcode(db, int(g.id)) for g in groups})
+
+
+def _check_limit(db: Session, plan: AgentPlan, kept_ids, extra_keys, noun: str) -> None:
+    """Renewal-aware limit: coverage the agent ALREADY holds and chose again
+    (``kept_ids``) is counted with the grandfathered rule (_granted_usage);
+    everything else (``extra_keys``, PIN-group / locality slot keys) counts
+    one slot each under the PIN rule. Raises 422; nothing is written."""
+    if _granted_usage(db, kept_ids) + len(extra_keys) > plan.locality_limit:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{plan.name} covers up to {plan.locality_limit} {noun}.",
+        )
 
 
 def _split(resolved: list) -> tuple[list, list[str], list[str]]:
@@ -221,7 +538,7 @@ def _split(resolved: list) -> tuple[list, list[str], list[str]]:
 def _refuse_when_nothing_usable(ok: list, unavailable: list[str]) -> None:
     if not ok:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=NOT_AVAILABLE if unavailable else NOT_SERVED,
         )
 
@@ -249,12 +566,17 @@ def status_for(db: Session, user_id: int) -> dict:
     sub, plan = active
     localities = sorted(_covered(db, user_id).values())
     groups = _covered_groups(db, user_id)
+    used = _granted_usage(db, broker_svc.active_postcode_ids(db, user_id))
     return {
         "has_plan": True,
         "plan_code": plan.code,
         "plan_id": plan.app_id,
         "plan_name": plan.name,
-        "price_paise": plan.price_paise,
+        "price_paise": int(sub.total_price_paise) if sub.total_price_paise is not None else plan.price_paise,
+        "duration_days": int(sub.duration_days) if sub.duration_days is not None else plan.duration_days,
+        "pin_count": int(sub.pin_count) if sub.pin_count is not None else None,
+        "unit_price_paise": int(sub.unit_price_paise) if sub.unit_price_paise is not None else None,
+        "total_price_paise": int(sub.total_price_paise) if sub.total_price_paise is not None else None,
         "locality_limit": plan.locality_limit,
         "start_date": sub.start_date,
         "valid_until": sub.end_date,
@@ -262,117 +584,276 @@ def status_for(db: Session, user_id: int) -> dict:
         "localities": localities,
         "location_groups": groups,
         "group_ids": [g["id"] for g in groups],
-        "localities_remaining": max(0, plan.locality_limit - len(localities)),
+        "localities_remaining": max(0, plan.locality_limit - used),
     }
 
 
 def _resolve_choice(
-    db: Session, plan: AgentPlan, localities: list[str], group_ids=None
+    db: Session, plan: AgentPlan, localities: list[str], group_ids=None,
+    *, user_id: int | None = None, materialize: bool = True,
 ) -> tuple[list[int], list[str], list[str], list[str]]:
     """Validate a locality choice against the plan's limit: (postcode_ids,
     canonical names, unmatched, unavailable). Raises 422 when nothing is
-    usable or the limit would be exceeded — nothing is written. ``group_ids``
-    (Agent Location Master PIN groups) take precedence over names."""
+    usable or the limit would be exceeded. ``group_ids`` (Agent Location
+    Master PIN groups) take precedence over names.
+
+    Renewal grandfathering (``user_id``): chosen coverage the agent ALREADY
+    holds (unexpired grants) is counted with _granted_usage, so renewing the
+    exact same multi-PIN coverage is never refused only because the PIN rule
+    counts it higher than the previous rule did; anything NEW in the choice
+    counts one slot per PIN group. Without user_id everything counts as new.
+
+    ``materialize=False`` (checkout creation) validates without writing; the
+    group path's postcode ids are then []. With materialize (grant paths),
+    postcodes rows are linked/created only after the limit has passed."""
+    existing = set(broker_svc.active_postcode_ids(db, user_id)) if user_id else set()
     if group_ids:
-        postcode_ids, labels, unknown = _group_choice(db, group_ids)
-        if not postcode_ids:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=NOT_SERVED)
-        if len(_slots(db, postcode_ids)) > plan.locality_limit:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"{plan.name} covers up to {plan.locality_limit} locations.",
-            )
+        groups, labels, unknown = _group_choice(db, group_ids)
+        if not groups:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
+        kept = sorted({int(g.postcode_id) for g in groups
+                       if g.postcode_id is not None and int(g.postcode_id) in existing})
+        kept_keys = set(_slots(db, kept))
+        extra = {_group_key(g) for g in groups
+                 if g.postcode_id is None or int(g.postcode_id) not in existing} - kept_keys
+        _check_limit(db, plan, kept, extra, "locations")
+        postcode_ids = _materialize(db, groups) if materialize else []
         return postcode_ids, sorted(labels), unknown, []
     names = _clean_names(localities)
     if not names:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Choose at least one locality.",
         )
     resolved = locality_svc.resolve(db, names)
     ok, unmatched, unavailable = _split(resolved)
     if len(names) > plan.locality_limit or len({r.key for r in ok}) > plan.locality_limit:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"{plan.name} covers up to {plan.locality_limit} localities.",
         )
     _refuse_when_nothing_usable(ok, unavailable)
     postcode_ids = sorted({pid for r in ok for pid in r.postcode_ids})
-    if len(_slots(db, postcode_ids)) > plan.locality_limit:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"{plan.name} covers up to {plan.locality_limit} localities.",
-        )
+    kept = [p for p in postcode_ids if p in existing]
+    extra = set(_slots(db, [p for p in postcode_ids if p not in existing])) - set(_slots(db, kept))
+    _check_limit(db, plan, kept, extra, "localities")
     canonical = sorted({r.name for r in ok if r.name})
     return postcode_ids, canonical, unmatched, unavailable
 
 
 def _activate(
-    db: Session, user_id: int, plan: AgentPlan, postcode_ids: list[int],
-    payment_id: int, now: datetime,
+    db: Session,
+    user_id: int,
+    plan: AgentPlan,
+    postcode_ids: list[int],
+    payment_id: int,
+    now: datetime,
+    *,
+    duration_days: int | None = None,
+    pin_count: int | None = None,
+    unit_price_paise: int | None = None,
+    total_price_paise: int | None = None,
+    source: str | None = None,
+    pin_groups: list | None = None,
 ) -> None:
-    """Activate a paid agent plan from a payment row: one active agent plan at
-    a time (the new purchase replaces the old one), coverage = exactly the
-    chosen localities (replaced grants stay visible in history, marked
-    EXPIRED), role switches to BROKER."""
+    """Activate an agent plan from a payment row.
+
+    For configurable per-PIN plans (`pin_groups` given), each PIN code retains an
+    independent subscription period (`dealer_pin_subscriptions`) and independent
+    expiry in `broker_postcode_access_current`; active subscriptions on other
+    PIN codes are preserved untouched, while any already-active chosen PIN is
+    refused with HTTP 409.
+    """
     # Dealer XOR Owner: refuse (409) before any write when the account is an
     # Owner; otherwise record BROKER as the poster type.
     capabilities.claim_poster_type(db, user_id, "BROKER")
-    (
-        db.query(Subscription)
-        .filter(
-            Subscription.user_id == user_id,
-            Subscription.status == "ACTIVE",
-            Subscription.plan_id.in_(db.query(Plan.id).filter(Plan.code.in_(CODES)).scalar_subquery()),
+    eff_days = int(duration_days if duration_days is not None else plan.duration_days)
+    end = now + timedelta(days=eff_days)
+
+    if pin_groups is not None:
+        db.query(User.id).filter(User.id == user_id).with_for_update().one()
+        ensure_pin_groups_purchasable(db, user_id, pin_groups, now=now)
+        # Expire only legacy/trial non-PIN subscriptions when upgrading to PIN plans.
+        legacy_codes = tuple(c for c in CODES if c not in PIN_PLAN_CODES)
+        expired_legacy = (
+            db.query(Subscription)
+            .filter(
+                Subscription.user_id == user_id,
+                Subscription.status == "ACTIVE",
+                Subscription.plan_id.in_(db.query(Plan.id).filter(Plan.code.in_(legacy_codes)).scalar_subquery()),
+            )
+            .update({Subscription.status: "EXPIRED"}, synchronize_session=False)
         )
-        .update({Subscription.status: "EXPIRED"}, synchronize_session=False)
-    )
-    end = now + timedelta(days=plan.duration_days)
-    db.add(
-        Subscription(
+        if expired_legacy:
+            active_pin_pids = broker_svc.active_pin_postcode_ids(db, user_id, now=now)
+            q_clear = db.query(BrokerPostcodeAccessCurrent).filter(
+                BrokerPostcodeAccessCurrent.broker_user_id == user_id
+            )
+            if active_pin_pids:
+                q_clear = q_clear.filter(~BrokerPostcodeAccessCurrent.postcode_id.in_(active_pin_pids))
+            q_clear.delete(synchronize_session=False)
+        sub = Subscription(
             user_id=user_id,
-            plan_id=db.query(Plan.id).filter(Plan.code == plan.code).scalar(),
+            plan_id=_plan_row(db, plan).id,
             payment_id=payment_id,
             start_date=now,
             end_date=end,
             status="ACTIVE",
+            source=source,
+            pin_count=pin_count,
+            duration_days=eff_days,
+            unit_price_paise=unit_price_paise,
+            total_price_paise=total_price_paise,
         )
-    )
+        db.add(sub)
+        db.flush()
 
-    (
-        db.query(BrokerPostcodeAccessHistory)
-        .filter(
-            BrokerPostcodeAccessHistory.broker_user_id == user_id,
-            BrokerPostcodeAccessHistory.status == "ACTIVE",
+        target_pids = sorted({int(p) for p in postcode_ids})
+        if target_pids:
+            (
+                db.query(BrokerPostcodeAccessHistory)
+                .filter(
+                    BrokerPostcodeAccessHistory.broker_user_id == user_id,
+                    BrokerPostcodeAccessHistory.postcode_id.in_(target_pids),
+                    BrokerPostcodeAccessHistory.status == "ACTIVE",
+                )
+                .update(
+                    {
+                        BrokerPostcodeAccessHistory.status: "EXPIRED",
+                        BrokerPostcodeAccessHistory.revoked_at: now,
+                        BrokerPostcodeAccessHistory.revoked_by: user_id,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            db.query(BrokerPostcodeAccessCurrent).filter(
+                BrokerPostcodeAccessCurrent.broker_user_id == user_id,
+                BrokerPostcodeAccessCurrent.postcode_id.in_(target_pids),
+            ).delete(synchronize_session=False)
+            _grant(db, user_id, user_id, target_pids, now, end, f"Agent plan purchase ({plan.code})")
+
+        unit_snapshot = int(unit_price_paise if unit_price_paise is not None else plan.price_paise)
+        for grp in pin_groups:
+            db.add(
+                DealerPinSubscription(
+                    user_id=user_id,
+                    group_id=int(grp.id),
+                    pincode=grp.pincode,
+                    subscription_id=sub.id,
+                    payment_id=payment_id,
+                    duration_days=eff_days,
+                    unit_price_paise=unit_snapshot,
+                    purchased_at=now,
+                    expires_at=end,
+                )
+            )
+    else:
+        (
+            db.query(Subscription)
+            .filter(
+                Subscription.user_id == user_id,
+                Subscription.status == "ACTIVE",
+                Subscription.plan_id.in_(db.query(Plan.id).filter(Plan.code.in_(CODES)).scalar_subquery()),
+            )
+            .update({Subscription.status: "EXPIRED"}, synchronize_session=False)
         )
-        .update(
-            {
-                BrokerPostcodeAccessHistory.status: "EXPIRED",
-                BrokerPostcodeAccessHistory.revoked_at: now,
-                BrokerPostcodeAccessHistory.revoked_by: user_id,
-            },
-            synchronize_session=False,
+        db.add(
+            Subscription(
+                user_id=user_id,
+                plan_id=_plan_row(db, plan).id,
+                payment_id=payment_id,
+                start_date=now,
+                end_date=end,
+                status="ACTIVE",
+                source=source,
+                pin_count=pin_count,
+                duration_days=eff_days,
+                unit_price_paise=unit_price_paise,
+                total_price_paise=total_price_paise,
+            )
         )
-    )
-    db.query(BrokerPostcodeAccessCurrent).filter(
-        BrokerPostcodeAccessCurrent.broker_user_id == user_id
-    ).delete(synchronize_session=False)
-    _grant(db, user_id, user_id, postcode_ids, now, end, f"Agent plan purchase ({plan.code})")
+        (
+            db.query(BrokerPostcodeAccessHistory)
+            .filter(
+                BrokerPostcodeAccessHistory.broker_user_id == user_id,
+                BrokerPostcodeAccessHistory.status == "ACTIVE",
+            )
+            .update(
+                {
+                    BrokerPostcodeAccessHistory.status: "EXPIRED",
+                    BrokerPostcodeAccessHistory.revoked_at: now,
+                    BrokerPostcodeAccessHistory.revoked_by: user_id,
+                },
+                synchronize_session=False,
+            )
+        )
+        db.query(BrokerPostcodeAccessCurrent).filter(
+            BrokerPostcodeAccessCurrent.broker_user_id == user_id
+        ).delete(synchronize_session=False)
+        _grant(db, user_id, user_id, postcode_ids, now, end, f"Agent plan purchase ({plan.code})")
 
     users_roles.set_current_role(db, user_id, "BROKER")
     db.flush()
 
 
-def subscribe_simulated(db: Session, user_id: int, key: str, localities: list[str], group_ids=None) -> dict:
+def _resolve_pin_groups_strict(db: Session, group_ids) -> list:
+    from . import location_master as lm_svc
+
+    ids = sorted({int(i) for i in group_ids or [] if str(i).strip().isdigit()})
+    if not ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Choose at least one active PIN location.",
+        )
+    groups, unknown = lm_svc.resolve_group_ids(db, ids)
+    if unknown or len(groups) != len(ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="One or more selected PIN locations are unavailable.",
+        )
+    return groups
+
+
+def subscribe_simulated(
+    db: Session,
+    user_id: int,
+    key: str,
+    localities: list[str],
+    group_ids=None,
+    *,
+    duration_days: int | None = None,
+) -> dict:
     """Activate an agent plan for the chosen localities. PAYMENT IS SIMULATED.
     Development environments only: refused (403) in production/staging."""
     from .buyer_plans import require_simulated_purchase_allowed
+    from . import agent_pricing
 
     require_simulated_purchase_allowed()
-    plan = BY_KEY.get(key)
+    plan = resolve_pin_plan(key, duration_days)
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    postcode_ids, _canonical, unmatched, unavailable = _resolve_choice(db, plan, localities, group_ids)
+
+    pin_groups = None
+    if plan.code in PIN_PLAN_CODES:
+        db.query(User.id).filter(User.id == user_id).with_for_update().one()
+        groups = _resolve_pin_groups_strict(db, group_ids)
+        ensure_pin_groups_purchasable(db, user_id, groups)
+        pin_groups = groups
+        pin_count = len(groups)
+        unit_price_paise, amount_paise = agent_pricing.calculate_total(db, plan.duration_days, pin_count)
+        postcode_ids = _materialize(db, groups)
+        unmatched, unavailable = [], []
+        snap_days = plan.duration_days
+        snap_pins = pin_count
+    else:
+        postcode_ids, _canonical, unmatched, unavailable = _resolve_choice(
+            db, plan, localities, group_ids, user_id=user_id
+        )
+        row_tmp = _plan_row(db, plan)
+        amount_paise = int(row_tmp.price_paise)
+        unit_price_paise = None
+        snap_days = plan.duration_days
+        snap_pins = None
 
     row = _plan_row(db, plan)
     now = _now()
@@ -380,8 +861,7 @@ def subscribe_simulated(db: Session, user_id: int, key: str, localities: list[st
         user_id=user_id,
         provider="SIMULATED",
         provider_payment_id=f"SIM-{uuid.uuid4().hex[:16]}",
-        # The plan row is admin-managed: record its current price, not the code default.
-        amount_paise=row.price_paise,
+        amount_paise=amount_paise,
         currency="INR",
         status="SUCCESS",
         plan_id=row.id,
@@ -391,19 +871,163 @@ def subscribe_simulated(db: Session, user_id: int, key: str, localities: list[st
     db.add(payment)
     db.flush()
 
-    _activate(db, user_id, plan, postcode_ids, payment.id, now)
+    _activate(
+        db,
+        user_id,
+        plan,
+        postcode_ids,
+        payment.id,
+        now,
+        duration_days=snap_days,
+        pin_count=snap_pins,
+        unit_price_paise=unit_price_paise,
+        total_price_paise=amount_paise if snap_pins is not None else None,
+        source="SIMULATED",
+        pin_groups=pin_groups,
+    )
 
     result = status_for(db, user_id)
     result["transaction_id"] = payment.provider_payment_id
-    result["amount_paise"] = plan.price_paise
+    result["amount_paise"] = amount_paise
     result["unmatched_localities"] = unmatched
     result["unavailable_localities"] = unavailable
     result["simulated"] = True
     return result
 
 
+def bypass_purchase_pins(
+    db: Session,
+    user_id: int,
+    duration_days: int,
+    group_ids,
+    *,
+    idempotency_key: str | None = None,
+) -> dict:
+    """TEMPORARY payment bypass for Dealer per-PIN plans (no gateway).
+
+    The same server rules as a real checkout + verify, minus the money:
+    - only while config.payment_bypass_enabled() (never in production);
+    - the caller's CURRENT role must be BROKER (a Buyer/Owner session is
+      refused with 403, like the other poster-plan bypasses);
+    - 30/60-day plan resolved server-side; every group id must be an active
+      Agent Location Master group (422 otherwise); groups already active for
+      this dealer are refused with 409 (checked under the user row lock, so a
+      different idempotency key can never create a second active row);
+    - the price comes from the admin PIN pricing (agent_pricing), never the
+      client; the payment row is provider BYPASS, status INITIATED (never
+      SUCCESS: bypass purchases are not counted as paid);
+    - a replay with the same idempotency key returns the original purchase
+      (already_active=True) and writes nothing.
+    Flushes; the caller commits.
+    """
+    from . import agent_pricing
+    from . import subscriptions as sub_svc
+
+    provider, source = sub_svc.resolve_demo_or_bypass_mode(db, user_id)
+    if duration_days not in (30, 60):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="duration_days must be 30 or 60")
+    plan = resolve_pin_plan(f"RESTAMP_AGENT_PIN_{duration_days}", duration_days)
+    if plan is None or plan.code not in PIN_PLAN_CODES:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    db.query(User.id).filter(User.id == user_id).with_for_update().one()
+
+    scoped_key = sub_svc._scoped_bypass_key(user_id, idempotency_key)
+    if scoped_key is not None:
+        prev = (
+            db.query(Payment)
+            .filter(Payment.user_id == user_id, Payment.idempotency_key == scoped_key)
+            .first()
+        )
+        if prev is not None:
+            prev_sub = db.query(Subscription).filter(Subscription.payment_id == prev.id).first()
+            if prev_sub is not None:
+                return _pin_purchase_result(db, user_id, prev, prev_sub, already_active=True)
+
+    if users_roles.get_current_role(db, user_id) != "BROKER":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="BROKER role required")
+
+    groups = _resolve_pin_groups_strict(db, group_ids)
+    ensure_pin_groups_purchasable(db, user_id, groups)
+    pin_count = len(groups)
+    unit_price_paise, amount_paise = agent_pricing.calculate_total(db, plan.duration_days, pin_count)
+    row = _plan_row(db, plan)
+    now = _now()
+    demo_pay_id, demo_order_id = (
+        sub_svc.generate_demo_payment_ref() if provider == sub_svc.DEMO_PROVIDER else (None, None)
+    )
+    payment = Payment(
+        user_id=user_id,
+        provider=provider,
+        provider_payment_id=demo_pay_id,
+        provider_order_id=demo_order_id,
+        amount_paise=amount_paise,
+        currency="INR",
+        status="INITIATED",
+        plan_id=row.id,
+        idempotency_key=scoped_key or uuid.uuid4().hex,
+    )
+    db.add(payment)
+    db.flush()
+    _activate(
+        db,
+        user_id,
+        plan,
+        _materialize(db, groups),
+        payment.id,
+        now,
+        duration_days=plan.duration_days,
+        pin_count=pin_count,
+        unit_price_paise=unit_price_paise,
+        total_price_paise=amount_paise,
+        source=source,
+        pin_groups=groups,
+    )
+    sub = db.query(Subscription).filter(Subscription.payment_id == payment.id).one()
+    return _pin_purchase_result(db, user_id, payment, sub, already_active=False)
+
+
+def _pin_purchase_result(db: Session, user_id: int, payment, sub, *, already_active: bool) -> dict:
+    """Current dealer plan status plus THIS purchase's own facts."""
+    from . import subscriptions as sub_svc
+
+    rows = (
+        db.query(DealerPinSubscription)
+        .filter(DealerPinSubscription.subscription_id == sub.id)
+        .order_by(DealerPinSubscription.pincode)
+        .all()
+    )
+    result = status_for(db, user_id)
+    is_demo = payment.provider == sub_svc.DEMO_PROVIDER
+    result.update({
+        "already_active": already_active,
+        "bypass": True,
+        "demo_mode": is_demo,
+        "payment_provider": payment.provider,
+        "transaction_id": payment.provider_payment_id or f"BYPASS-{payment.id}",
+        "amount_paise": int(payment.amount_paise),
+        "purchase": {
+            "subscription_id": int(sub.id),
+            "duration_days": int(sub.duration_days or 0),
+            "pin_count": len(rows),
+            "unit_price_paise": int(sub.unit_price_paise) if sub.unit_price_paise is not None else None,
+            "total_price_paise": int(payment.amount_paise),
+            "start_date": sub.start_date,
+            "expires_at": sub.end_date,
+            "group_ids": [int(r.group_id) for r in rows],
+            "pincodes": [r.pincode for r in rows],
+        },
+    })
+    return result
+
+
 def activate_for_payment(
-    db: Session, payment: Payment, plan: AgentPlan, localities: list[str], group_ids=None
+    db: Session,
+    payment: Payment,
+    plan: AgentPlan,
+    localities: list[str],
+    group_ids=None,
+    *,
+    order_notes: dict | None = None,
 ) -> dict:
     """Activate an agent plan from a verified payment row (real payment flow).
 
@@ -426,9 +1050,59 @@ def activate_for_payment(
         result["amount_paise"] = payment.amount_paise
         result["activated"] = False
         return result
-    postcode_ids, _canonical, unmatched, unavailable = _resolve_choice(db, plan, localities, group_ids)
+    pin_groups = None
+    if plan.code in PIN_PLAN_CODES:
+        notes = order_notes or {}
+        try:
+            snap_days = int(notes.get("duration_days", plan.duration_days))
+            snap_pins = int(notes.get("pin_count", 0))
+            unit_price_paise = int(notes.get("unit_price_paise", -1))
+            total_price_paise = int(notes.get("total_price_paise", -1))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This payment's order pricing snapshot is invalid. Contact support.",
+            )
+        db.query(User.id).filter(User.id == payment.user_id).with_for_update().one()
+        groups = _resolve_pin_groups_strict(db, group_ids)
+        ensure_pin_groups_purchasable(db, payment.user_id, groups)
+        if (
+            snap_days != plan.duration_days
+            or snap_pins != len(groups)
+            or unit_price_paise < 0
+            or total_price_paise != int(payment.amount_paise)
+            or snap_pins * unit_price_paise != total_price_paise
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This payment's order does not match the selected PIN pricing. Contact support.",
+            )
+        pin_groups = groups
+        postcode_ids = _materialize(db, groups)
+        unmatched, unavailable = [], []
+    else:
+        postcode_ids, _canonical, unmatched, unavailable = _resolve_choice(
+            db, plan, localities, group_ids, user_id=payment.user_id
+        )
+        snap_days = plan.duration_days
+        snap_pins = None
+        unit_price_paise = None
+        total_price_paise = None
     now = _now()
-    _activate(db, payment.user_id, plan, postcode_ids, payment.id, now)
+    _activate(
+        db,
+        payment.user_id,
+        plan,
+        postcode_ids,
+        payment.id,
+        now,
+        duration_days=snap_days,
+        pin_count=snap_pins,
+        unit_price_paise=unit_price_paise,
+        total_price_paise=total_price_paise,
+        source="PAYMENT",
+        pin_groups=pin_groups,
+    )
     result = status_for(db, payment.user_id)
     result["transaction_id"] = payment.provider_payment_id
     result["amount_paise"] = payment.amount_paise
@@ -490,18 +1164,20 @@ def add_localities(
     names = _clean_names(localities or [])
     if not names and not group_ids:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Choose at least one locality.",
         )
     if actor_id is not None and db.query(User.id).filter(User.id == user_id).first() is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     sub, plan = _lock_active(db, user_id)
 
+    groups: list = []
+    chosen_ids: list[int] = []
     if group_ids:
-        chosen_ids, _labels, unmatched = _group_choice(db, group_ids)
+        groups, _labels, unmatched = _group_choice(db, group_ids)
         unavailable: list[str] = []
-        if not chosen_ids:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=NOT_SERVED)
+        if not groups:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
     else:
         resolved = locality_svc.resolve(db, names)
         ok, unmatched, unavailable = _split(resolved)
@@ -519,13 +1195,18 @@ def add_localities(
         .all()
     }
     current = _slots(db, current_ids)
-    new_ids = sorted({pid for pid in chosen_ids if pid not in current_ids})
-    added = {k: n for k, n in _slots(db, new_ids).items() if k not in current}
-    if len(current) + len(added) > plan.locality_limit:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"{plan.name} covers up to {plan.locality_limit} localities.",
-        )
+    if group_ids:
+        new_groups = [g for g in groups if g.postcode_id is None or int(g.postcode_id) not in current_ids]
+        added = {_group_key(g): f"{g.primary_name} - {g.pincode}" for g in new_groups
+                 if _group_key(g) not in current}
+    else:
+        new_ids = sorted({pid for pid in chosen_ids if pid not in current_ids})
+        added = {k: n for k, n in _slots(db, new_ids).items() if k not in current}
+    # Existing grants are grandfathered (_granted_usage); additions per PIN group.
+    _check_limit(db, plan, current_ids, added, "localities")
+    if group_ids:
+        # Only now (limit passed) link/create the PINs' postcodes rows.
+        new_ids = [pid for pid in _materialize(db, new_groups) if pid not in current_ids]
 
     by_admin = actor_id is not None
     actor = actor_id if by_admin else user_id
@@ -582,6 +1263,23 @@ def revoke_locality(db: Session, admin_id: int, agent_id: int, locality_id: int,
     if not ids:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     now = _now()
+    revoked_pins = sorted(
+        {
+            p
+            for (raw_pin,) in db.query(Postcode.pincode).filter(Postcode.id.in_(ids)).all()
+            if (p := broker_svc.normalize_pincode(raw_pin))
+        }
+    )
+    if revoked_pins:
+        (
+            db.query(DealerPinSubscription)
+            .filter(
+                DealerPinSubscription.user_id == agent_id,
+                DealerPinSubscription.pincode.in_(revoked_pins),
+                DealerPinSubscription.revoked_at.is_(None),
+            )
+            .update({DealerPinSubscription.revoked_at: now}, synchronize_session=False)
+        )
     db.query(BrokerPostcodeAccessCurrent).filter(
         BrokerPostcodeAccessCurrent.broker_user_id == agent_id,
         BrokerPostcodeAccessCurrent.postcode_id.in_(ids),
@@ -659,7 +1357,7 @@ def start_trial(db: Session, user_id: int, locality: str, group_id: int | None =
     account's role becomes BROKER."""
     name = (locality or "").strip()
     if not name and not group_id:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Choose an area.")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Choose an area.")
     capabilities.ensure_compatible(db, user_id, "BROKER")
     if _active(db, user_id) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Dealer plan already active")
@@ -673,9 +1371,10 @@ def start_trial(db: Session, user_id: int, locality: str, group_id: int | None =
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Free trial already used")
     if group_id:
         # One Agent Location Master PIN group = the trial's one area.
-        postcode_ids, _labels, _unknown = _group_choice(db, [group_id])
-        if not postcode_ids:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=NOT_SERVED)
+        groups, _labels, _unknown = _group_choice(db, [group_id])
+        if not groups:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
+        postcode_ids = _materialize(db, groups)  # one area; a trial has no other limit
     else:
         ok, unmatched, unavailable = _split(locality_svc.resolve(db, [name]))
         _refuse_when_nothing_usable(ok, unavailable)

@@ -29,7 +29,20 @@ def test_similar_core_rules(client):
 
 
 def test_similar_visibility_and_matching(client):
+    from sqlalchemy import text
+
     c, session = client
+    # Isolate against any pre-existing shared-database Home/Villa rent rows
+    # within this rollback-only transaction so the empty-pool check is deterministic.
+    session.execute(
+        text(
+            "UPDATE property_listings SET listing_status='CLOSED' "
+            "WHERE property_type IN ('HOUSE', 'VILLA') "
+            "AND transaction_type='RENT' "
+            "AND verification_status='VERIFIED' "
+            "AND listing_status='AVAILABLE'"
+        )
+    )
     src = seed_listing(session, title="Src", ptype="VILLA", deal="RENT")
     seed_listing(session, title="Other type", ptype="APARTMENT", deal="RENT")
     seed_listing(session, title="Other deal", ptype="VILLA", deal="BUY")
@@ -52,7 +65,8 @@ def test_similar_no_private_info(client):
         assert "user_id" not in item and "phone" not in str(item).lower()
         assert set(item.keys()) <= {
             "listing_id", "title", "price_paise", "price_period", "price_display",
-            "transaction_type", "property_type", "construction_status", "description",
+            "transaction_type", "property_type", "property_subtype", "construction_status", "description",
             "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
-            "locality", "city", "pincode", "location_label", "cover_image_url",
+            "locality", "sub_locality", "city", "district", "state", "state_code",
+            "pincode", "location_label", "cover_image_url", "photo_count",
         }

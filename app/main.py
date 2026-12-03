@@ -26,6 +26,7 @@ from .routers import push as push_router
 from .routers import reva as reva_router
 from .routers import users as users_router
 from .routers import locations as locations_router
+from .routers import places as places_router
 from .services import storage as storage_svc
 from .worker import worker_lifespan
 
@@ -35,10 +36,9 @@ log = logging.getLogger("restamp")
 # - Production: ONLY the exact origins in RESTAMP_CORS_ORIGINS (validated at
 #   startup: exact public https origins, never "*", never localhost/LAN).
 #   Opt-in exception: RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION=1 adds
-#   http://localhost:3000 and http://localhost:8081
-#   (config.PRODUCTION_LOCAL_DEV_ORIGINS) plus the exact localhost /
-#   127.0.0.1 origins listed in RESTAMP_CORS_DEV_ORIGINS — exact strings,
-#   no regex, never LAN or external hosts.
+#   EXACTLY http://localhost:3000 and http://localhost:8081
+#   (config.PRODUCTION_LOCAL_DEV_ORIGINS) — no regex, no other port or host;
+#   RESTAMP_CORS_DEV_ORIGINS is ignored in production.
 # - Development: RESTAMP_CORS_ORIGINS if set, else these local defaults
 #   (Expo web :8081, classic :19006), plus any origins in
 #   RESTAMP_CORS_DEV_ORIGINS, plus any localhost / private-LAN origin
@@ -65,7 +65,7 @@ def _cors_settings() -> dict:
         # Exactly the configured origins; never a regex, never "*" (an
         # invalid list is refused at startup by validate_security_config),
         # plus — only with RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION=1 — the
-        # validated localhost origins (config.production_local_dev_origins).
+        # two fixed local origins. RESTAMP_CORS_DEV_ORIGINS is ignored here.
         allow_origins = list(dict.fromkeys(
             [o for o in configured if o != "*"] + production_local_dev_origins()
         ))
@@ -123,7 +123,7 @@ async def lifespan(app: FastAPI):
     # Phase 1 hardening: fail fast in production when the JWT secret is
     # missing/weak or dev auth modes are enabled. Messages are
     # non-sensitive (setting names only, never values).
-    from .config import fixed_otp_in_production, is_production, validate_security_config
+    from .config import demo_otp_enabled, fixed_otp_in_production, is_production, validate_security_config
 
     try:
         validate_security_config()
@@ -132,13 +132,11 @@ async def lifespan(app: FastAPI):
         raise
     # Phone OTP: no SMS provider is integrated, and the fixed testing OTP
     # (app/services/otp.py TEST_OTP) is environment-gated to local/staging.
-    # Production therefore has no working phone-OTP login: the request
-    # endpoint fails closed with a generic 503 and every verify is
-    # rejected. Say so loudly at startup instead of failing the whole API
-    # (browsing does not need OTP). With the explicit production opt-in
-    # (RESTAMP_PRODUCTION_FIXED_OTP=1) validate_security_config has already
-    # logged its own warning instead.
-    if is_production() and not fixed_otp_in_production():
+    # Production therefore has no working phone-OTP login unless an explicit
+    # opt-in (RESTAMP_PRODUCTION_FIXED_OTP=1 or RESTAMP_DEMO_OTP_ENABLED=1) is
+    # configured. Without either, POST /auth/otp/request returns 503 and verify
+    # rejects every code.
+    if is_production() and not fixed_otp_in_production() and not demo_otp_enabled():
         log.warning(
             "Phone OTP login is unavailable in production (no SMS provider "
             "is integrated): POST /auth/otp/request returns 503 and every "
@@ -301,6 +299,7 @@ def create_app() -> FastAPI:
     app.include_router(payments_router.router)
     app.include_router(subscriptions_router.router)
     app.include_router(locations_router.router)
+    app.include_router(places_router.router)
 
     # Servable uploaded listing photos (local-dev storage; see storage.py).
     # Never a source directory — RESTAMP_MEDIA_ROOT lives outside the repo.

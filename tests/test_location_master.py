@@ -30,6 +30,17 @@ def master(client, tmp_path, monkeypatch):
     c, session = client
     path = tmp_path / "master" / "agent_location_master.xlsx"
     monkeypatch.setenv("RESTAMP_LOCATION_MASTER_PATH", str(path))
+    # Clear any pre-existing dev location-master state/rows inside the
+    # rolled-back test transaction so tests always seed from a clean slate.
+    for tbl in (
+        "dealer_pin_subscriptions",
+        "location_publish_log",
+        "agent_location_groups",
+        "location_master_records",
+        "location_master_state",
+    ):
+        session.execute(text(f"DELETE FROM {tbl}"))
+    session.flush()
     report = lm.seed(session)
     assert report["status"] == "seeded", report
     return c, session, path
@@ -58,6 +69,20 @@ def _add(c, h, name, pin, zone, key=None):
     return c.post("/admin/location-master", json={"locality_name": name, "pincode": pin, "zone": zone}, headers=headers)
 
 
+def _link(session, *pins):
+    """Test-only: give each PIN a postcodes row, as an owner listing would
+    (seeding links existing rows only; grants create a missing row via
+    location_master.ensure_group_postcode)."""
+    from app.models import Postcode
+    from app.services.localities import _create_locality
+
+    for pin in pins:
+        if session.query(Postcode.id).filter(Postcode.pincode == pin).first() is None:
+            loc = _create_locality(session, f"Test Locality {pin}", "Chennai")
+            session.add(Postcode(locality_id=loc.id, pincode=pin))
+    session.flush()
+
+
 def _count(session, sql, **kw):
     return session.execute(text(sql), kw).scalar()
 
@@ -74,8 +99,8 @@ def test_seed_preserves_298_records_and_creates_112_groups(master):
     assert len({g["pincode"] for g in data["items"]}) == 112
     g = _by_pin(c)["600053"]
     assert g["primary_name"] == "Ambattur" and g["zone"] == "North Chennai"
-    assert g["display_name"].startswith("Ambattur (Ambattur Bazaar, Ambattur H O, Ambattur West")
-    assert g["display_name"].endswith("Vijayalakshmipuram) - 600053")
+    assert g["display_name"].startswith("Ambattur Bazaar, Ambattur H O, Ambattur West")
+    assert g["display_name"].endswith("Vijayalakshmipuram - 600053")
     assert path.exists() and lm.read_meta(path)["version"] == 1
 
 
@@ -135,7 +160,8 @@ def test_scenario_b_new_pin_creates_a_group(master):
     assert r.json()["created_group"] is True
     groups = _by_pin(c)
     assert len(groups) == 113 and groups["600119"]["display_name"] == "Test Nagar - 600119"
-    assert _count(session, "SELECT COUNT(*) FROM postcodes WHERE pincode='600119'") == 1
+    # Admin additions never create property postcodes (only a grant does).
+    assert _count(session, "SELECT COUNT(*) FROM postcodes WHERE pincode='600119'") == 0
 
 
 def test_scenario_c_repeated_submission_is_refused(master):
@@ -286,6 +312,7 @@ def test_busy_lock_is_reported_not_waited_forever(master, monkeypatch):
 def test_one_slot_per_pin_group_and_selection_survives_additions(master):
     c, session, _ = master
     h, uid = _user(c)
+    _link(session, "600053", "600001", "600004", "600020", "600099", "600002")
     pins = _by_pin(c)
     chosen = [pins[p]["id"] for p in ("600053", "600001", "600004", "600020", "600099")]
     r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": chosen}, headers=h)
@@ -310,7 +337,8 @@ def test_unpublished_or_unknown_group_ids_are_not_granted(master):
 
 
 def test_trial_with_a_group_id(master):
-    c, _, _ = master
+    c, session, _ = master
+    _link(session, "600020")
     h, _uid = _user(c)
     gid = _by_pin(c)["600020"]["id"]
     r = c.post("/broker/trial", json={"group_id": gid}, headers=h)

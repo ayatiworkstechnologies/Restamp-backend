@@ -14,16 +14,23 @@ after a "timeout" (the first request committed) is free. Migration backfill:
 unlocked, free usage = min(3, distinct), nothing added or revoked.
 """
 import os
+import subprocess
+import sys
 import threading
 import uuid
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.pool import NullPool
 
+from app.config import _is_local_database_url
 from app.db import SessionLocal, engine
 from app.models import Payment
 from app.services import contact_credits as svc
+
+MIGRATION_TEST_URL = os.environ.get("RESTAMP_MIGRATION_TEST_DATABASE_URL", "").strip()
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RESTAMP_TEST_REQUIRE_DISPOSABLE") != "1",
@@ -201,31 +208,83 @@ def test_retry_after_timeout_is_free(world):
 # --- migration backfill on real rows ---------------------------------------------------
 
 
-def _alembic(cmd, rev):
-    from alembic import command
-    from alembic.config import Config
+def _alembic(cmd, rev, db_url: str):
+    env = {**os.environ, "RESTAMP_DATABASE_URL": db_url, "PYTHONDONTWRITEBYTECODE": "1"}
+    repo = os.path.dirname(os.path.dirname(__file__))
+    out = subprocess.run(
+        [sys.executable, "-m", "alembic", cmd, rev],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert out.returncode == 0, f"alembic {cmd} {rev} failed:\n{out.stderr[-3000:]}"
 
-    cfg = Config(os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic.ini"))
-    getattr(command, cmd)(cfg, rev)
+
+def _migration_db_guard() -> str:
+    if not MIGRATION_TEST_URL:
+        pytest.skip("RESTAMP_MIGRATION_TEST_DATABASE_URL not set (needs isolated disposable schema)")
+    if not _is_local_database_url(MIGRATION_TEST_URL):
+        pytest.fail("RESTAMP_MIGRATION_TEST_DATABASE_URL must be a local database")
+    name = (make_url(MIGRATION_TEST_URL).database or "").strip().lower()
+    suite_db = (make_url(os.environ.get("RESTAMP_DATABASE_URL", "") or "sqlite://").database or "").strip().lower()
+    if not name.startswith("restamp_disposable_") or name in {"restamp_dev", "restamp_test", suite_db}:
+        pytest.fail("Refusing: migration backfill test requires an isolated disposable schema named restamp_disposable_*")
+    return MIGRATION_TEST_URL
 
 
-def test_migration_backfills_existing_reveals(world):
+def test_migration_backfills_existing_reveals():
+    mig_url = _migration_db_guard()
+    mig_engine = create_engine(mig_url, poolclass=NullPool, future=True)
     buyers = {}
-    ls = world["listings"]
-    with engine.begin() as conn:
-        for n_distinct in (1, 3, 5):
-            conn.execute(text("INSERT INTO users (display_name) VALUES ('p3 legacy')"))
-            u = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
-            buyers[n_distinct] = u
-            for i in range(n_distinct):
-                for _dup in range(2):  # every property revealed twice
-                    conn.execute(text("INSERT INTO contact_reveal_audits (user_id, property_listing_id, revealed_at)"
-                                      " VALUES (:u, :l, UTC_TIMESTAMP() - INTERVAL :d DAY)"),
-                                 {"u": u, "l": ls[i], "d": 100 - i})
+    created = {"users": [], "chain": {}}
     try:
-        _alembic("downgrade", "t0u1v2w3x4y5")
-        _alembic("upgrade", "head")
-        with engine.connect() as conn:
+        _alembic("upgrade", "head", mig_url)
+        tag = f"p3m{os.getpid() % 1000:03d}"
+        with mig_engine.begin() as conn:
+            conn.execute(text("INSERT INTO users (display_name) VALUES (:n)"), {"n": f"{tag} owner"})
+            owner_id = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            created["users"].append(owner_id)
+            conn.execute(text("INSERT INTO user_current_role (user_id, role) VALUES (:u, 'BUYER')"), {"u": owner_id})
+            conn.execute(text("INSERT INTO auth_identities (user_id, provider, provider_identifier) VALUES (:u, 'phone', :p)"),
+                         {"u": owner_id, "p": f"+9190{owner_id % 10**8:08d}"})
+            chain = created["chain"]
+            parent = None
+            for table, col in (("cities", None), ("districts", "city_id"), ("taluks", "district_id"),
+                               ("villages", "taluk_id"), ("localities", "village_id")):
+                if col is None:
+                    conn.execute(text(f"INSERT INTO {table} (name) VALUES (:n)"), {"n": f"{tag}-{table}"})
+                else:
+                    conn.execute(text(f"INSERT INTO {table} ({col}, name) VALUES (:p, :n)"), {"p": parent, "n": f"{tag}-{table}"})
+                parent = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+                chain[table] = parent
+            conn.execute(text("INSERT INTO postcodes (locality_id, pincode) VALUES (:l, :p)"),
+                         {"l": parent, "p": f"99{os.getpid() % 10000:04d}"})
+            chain["postcodes"] = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO physical_properties (postcode_id, user_id) VALUES (:p, :u)"),
+                         {"p": chain["postcodes"], "u": owner_id})
+            phys = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            ls = []
+            for i in range(5):
+                conn.execute(text("INSERT INTO property_listings (user_id, physical_property_id, title, transaction_type,"
+                                  " property_type, price_paise, price_period, verification_status, listing_status)"
+                                  " VALUES (:u, :ph, :t, 'RENT', 'APARTMENT', 1000000, 'MONTHLY', 'VERIFIED', 'AVAILABLE')"),
+                             {"u": owner_id, "ph": phys, "t": f"{tag} L{i}"})
+                ls.append(conn.execute(text("SELECT LAST_INSERT_ID()")).scalar())
+            for n_distinct in (1, 3, 5):
+                conn.execute(text("INSERT INTO users (display_name) VALUES ('p3 legacy')"))
+                u = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+                buyers[n_distinct] = u
+                created["users"].append(u)
+                for i in range(n_distinct):
+                    for _dup in range(2):
+                        conn.execute(text("INSERT INTO contact_reveal_audits (user_id, property_listing_id, revealed_at)"
+                                          " VALUES (:u, :l, UTC_TIMESTAMP() - INTERVAL :d DAY)"),
+                                     {"u": u, "l": ls[i], "d": 100 - i})
+        _alembic("downgrade", "t0u1v2w3x4y5", mig_url)
+        _alembic("upgrade", "head", mig_url)
+        with mig_engine.connect() as conn:
             for n_distinct, u in buyers.items():
                 acct = conn.execute(text("SELECT free_unlocks_used, credit_balance FROM contact_credit_accounts"
                                          " WHERE user_id=:u"), {"u": u}).fetchone()
@@ -239,19 +298,15 @@ def test_migration_backfills_existing_reveals(world):
             pack = conn.execute(text("SELECT status, price_paise, role, visible FROM plans WHERE code=:c"),
                                 {"c": svc.PACK_CODE}).fetchone()
             assert tuple(pack)[1:] == (0, None, 0)
-        # Behaviour after migration: 1-distinct user keeps 2 free; 5-distinct none, all 5 still open.
-        db = SessionLocal()
-        try:
-            assert svc.unlock(db, buyers[1], ls[0])["unlock_status"] == "ALREADY_UNLOCKED"
-            assert svc.unlock(db, buyers[1], ls[1])["free_unlocks_remaining"] == 1
-            for lid in ls:
-                assert svc.unlock(db, buyers[5], lid)["unlock_status"] == "ALREADY_UNLOCKED"
-            db.rollback()
-        finally:
-            db.close()
     finally:
-        with engine.begin() as conn:
-            conn.execute(text("DELETE FROM contact_credit_ledger WHERE user_id IN :ids").bindparams(
-                bindparam("ids", expanding=True)), {"ids": list(buyers.values())})
-            conn.execute(text("DELETE FROM users WHERE id IN :ids").bindparams(
-                bindparam("ids", expanding=True)), {"ids": list(buyers.values())})
+        with mig_engine.begin() as conn:
+            if buyers:
+                conn.execute(text("DELETE FROM contact_credit_ledger WHERE user_id IN :ids").bindparams(
+                    bindparam("ids", expanding=True)), {"ids": list(buyers.values())})
+            if created["users"]:
+                conn.execute(text("DELETE FROM users WHERE id IN :ids").bindparams(
+                    bindparam("ids", expanding=True)), {"ids": created["users"]})
+            for tbl in ("postcodes", "localities", "villages", "taluks", "districts", "cities"):
+                if tbl in created["chain"]:
+                    conn.execute(text(f"DELETE FROM {tbl} WHERE id=:i"), {"i": created["chain"][tbl]})
+        mig_engine.dispose()

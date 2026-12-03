@@ -262,3 +262,39 @@ def test_existing_broker_scope_endpoint_unchanged(client):
     _grant(session, uid, p, _granter(session))
     body = c.get("/broker/scope", headers=h).json()
     assert body == {"broker_user_id": uid, "postcodes": [p]}
+
+
+def test_broker_listings_supports_multi_pincode_and_all_locations(client):
+    c, session = client
+    h, uid = _user(c, "BROKER")
+    granter = _granter(session)
+    p1 = make_postcode(session, "-mp1", pincode="611001")
+    p2 = make_postcode(session, "-mp2", pincode="611002")
+    p3 = make_postcode(session, "-mp3", pincode="611003")
+    p_other = make_postcode(session, "-mp4", pincode="611099")
+    for pid in (p1, p2, p3):
+        _grant(session, uid, pid, granter)
+
+    _listing(session, p1, "Prop One")
+    _listing(session, p2, "Prop Two")
+    _listing(session, p3, "Prop Three")
+    _listing(session, p_other, "Uncovered Four")
+
+    # All Locations (omitted or empty pincodes) returns every covered property
+    assert _titles(c.get("/broker/listings", headers=h)) == ["Prop One", "Prop Three", "Prop Two"]
+    assert _titles(c.get("/broker/listings?pincodes=", headers=h)) == ["Prop One", "Prop Three", "Prop Two"]
+
+    # Multiple selected PIN codes (comma-separated and repeated query params) return combined matches
+    assert _titles(c.get("/broker/listings?pincodes=611001,611002", headers=h)) == ["Prop One", "Prop Two"]
+    assert _titles(c.get("/broker/listings?pincodes=611001&pincodes=611002&pincodes=611003", headers=h)) == [
+        "Prop One",
+        "Prop Three",
+        "Prop Two",
+    ]
+
+    # Single selected PIN returns only that PIN
+    assert _titles(c.get("/broker/listings?pincodes=611002", headers=h)) == ["Prop Two"]
+
+    # Requesting an uncovered PIN alongside a covered one never leaks the uncovered listing
+    assert _titles(c.get("/broker/listings?pincodes=611001,611099", headers=h)) == ["Prop One"]
+    assert _titles(c.get("/broker/listings?pincodes=611099", headers=h)) == []

@@ -94,7 +94,10 @@ def test_e2e_tampered_token_rejected(fx):
     assert e.value.kind == "login"
 
 
-def test_e2e_google_rules(fx):
+def test_e2e_google_rules(fx, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "GOOGLE_ENABLED", True)
     fc, session = fx
     before = session.execute(text("SELECT COUNT(*) FROM users")).fetchone()[0]
     with pytest.raises(ApiError) as e:
@@ -273,7 +276,7 @@ def test_regression_foundation_intact(client):
     } - {"alembic_version"}
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(tables) == 56  # + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
+    assert len(tables) == 63  # + states (h4i5j6k7l8m9); + conversations/messages/conversation_read_states + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "property_visits" in tables
@@ -283,7 +286,7 @@ def test_regression_foundation_intact(client):
             text("SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS "
                  "WHERE CONSTRAINT_SCHEMA = DATABASE()")
         ).fetchone()[0]
-        == 83  # + 7 contact-credit FKs (u1v2w3x4y5z6: accounts 1, unlocks 3, ledger 3); + 4 payment_refunds FKs (t0u1v2w3x4y5); + 1 plan_versions FK (q7r8s9t0u1v2); + 2 push_deliveries FKs (p6q7r8s9t0u1); + 4 email FKs (n4o5p6q7r8s9); + 2 enquiry_messages + 2 lead_notes FKs + 1 locality_aliases FK + 2 notifications FKs; + 4 push FKs (o5p6q7r8s9t1: push_devices 1, push_outbox 2, push_preferences 1) — rate_limit_windows (o5p6q7r8s9t0) has none
+        == 95  # + 1 cities.state_id FK (h4i5j6k7l8m9); + 7 contact-credit FKs (u1v2w3x4y5z6: accounts 1, unlocks 3, ledger 3); + 4 payment_refunds FKs (t0u1v2w3x4y5); + 1 plan_versions FK (q7r8s9t0u1v2); + 2 push_deliveries FKs (p6q7r8s9t0u1); + 4 email FKs (n4o5p6q7r8s9); + 2 enquiry_messages + 2 lead_notes FKs + 1 locality_aliases FK + 2 notifications FKs; + 4 push FKs (o5p6q7r8s9t1: push_devices 1, push_outbox 2, push_preferences 1) + dealer_pin_subscriptions/conversations FKs
     )
     idx = {
         r[0]
@@ -311,7 +314,7 @@ def test_regression_foundation_intact(client):
 
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(Base.metadata.tables) == 52  # + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + locality_aliases, notifications, 3 email tables; + rate_limit_windows (o5p6q7r8s9t0), push tables (o5p6q7r8s9t1)
+    assert len(Base.metadata.tables) == 60  # + states (h4i5j6k7l8m9); + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + locality_aliases, notifications, 3 email tables; + rate_limit_windows (o5p6q7r8s9t0), push tables (o5p6q7r8s9t1)
 
 
 def test_phase7_e2e_buyer_profile_owner_flow(client):

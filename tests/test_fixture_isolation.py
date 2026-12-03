@@ -10,7 +10,7 @@ import re
 
 from sqlalchemy import text
 
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import auth_header, fresh_pincode, grant_test_posting_plan, make_postcode, register_phone
 
 
 _probe = {}
@@ -21,6 +21,7 @@ def _setup_owner(client, phone: str) -> str:
     token = token_out["access_token"]
     r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
+    grant_test_posting_plan(client, auth_header(token), "OWNER")
     return token
 
 
@@ -29,7 +30,7 @@ def test_01_route_commit_visible_within_test(client):
     token = _setup_owner(c, "+919876543531")
     r = c.post(
         "/owner/listings",
-        json={
+        json={"latitude": 13.0827, "longitude": 80.2707,
             "title": "Isolation Probe Flat",
             "transaction_type": "RENT",
             "property_type": "APARTMENT",
@@ -37,7 +38,7 @@ def test_01_route_commit_visible_within_test(client):
             "price_period": "MONTHLY",
             "locality": "Isolation Probe Nagar",
             "city": "Chennai",
-            "pincode": "600040",
+            "pincode": fresh_pincode(c),
         },
         headers=auth_header(token),
     )

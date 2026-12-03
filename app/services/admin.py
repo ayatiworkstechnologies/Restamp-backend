@@ -86,7 +86,7 @@ def _not_found():
 
 
 def _unprocessable(detail: str):
-    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
 
 
 def record_audit(db: Session, admin_id: int, action: str, entity: str, before: dict | None, after: dict | None) -> None:
@@ -274,6 +274,11 @@ def decide_listing(
         return  # idempotent repeat
     if current != "PENDING" or to_status not in owner_svc._VERIFICATION_TRANSITIONS.get(current, set()):
         raise _unprocessable("Only pending listings can be verified or rejected")
+    if to_status == "VERIFIED" and owner_svc.photo_upload_pending(listing):
+        # The owner's declared photos are not all confirmed yet: verifying
+        # now would publish a listing with photos still missing. Rejecting
+        # stays allowed.
+        raise _unprocessable("Photo uploads for this listing are not complete yet")
     listing.verification_status = to_status
     action = "verified" if to_status == "VERIFIED" else "rejected"
     checks: dict = {"action": action, "actor": "admin"}
@@ -757,8 +762,8 @@ def revoke_staff(db: Session, admin_id: int, user_id: int) -> None:
 # a simulated activation as a real payment. Nothing here writes.
 
 SIMULATED_PROVIDER = "SIMULATED"
-# Providers that never represent money received (simulated, temporary bypass, admin assignment, free trial).
-UNPAID_PROVIDERS = ("SIMULATED", "BYPASS", "ADMIN", "FREE_TRIAL")
+# Providers that never represent money received (simulated, temporary bypass, demo mode, admin assignment, free trial).
+UNPAID_PROVIDERS = ("SIMULATED", "BYPASS", "DEMO", "ADMIN", "FREE_TRIAL")
 
 
 def list_subscriptions(

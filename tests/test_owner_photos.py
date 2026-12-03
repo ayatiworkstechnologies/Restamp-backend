@@ -100,7 +100,7 @@ def _create_listing(c, token: str, title: str, **extra) -> int:
         "locality": "Photo Nagar", "city": "Chennai", "pincode": fresh_pincode(c),
         **extra,
     }
-    r = c.post("/owner/listings", json=payload, headers=auth_header(token))
+    r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
     assert r.status_code == 201, r.text
     return r.json()["listing_id"]
 

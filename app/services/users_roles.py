@@ -17,9 +17,177 @@ from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import AdminAccount, AuthIdentity, RoleHistory, User, UserCurrentRole
+from ..models import (
+    AdminAccount,
+    AuthIdentity,
+    ContactCreditLedger,
+    Plan,
+    RoleHistory,
+    Subscription,
+    User,
+    UserCurrentRole,
+)
 
 USER_ROLES = ("BUYER", "OWNER", "BROKER")
+BUYER_FREE_PLAN_CODE = "RESTAMP_BUYER_FREE"
+
+
+def is_profile_completed(user: User | None) -> bool:
+    """True once the user has saved a real name (not the provisional phone string)."""
+    if user is None:
+        return False
+    name = (user.display_name or "").strip()
+    return bool(name) and not name.startswith("+")
+
+
+def normalize_registration_role(role: str | None) -> str:
+    """Normalize client registration role names (DEALER alias -> BROKER)."""
+    v = (role or "").strip().upper()
+    if v == "DEALER":
+        v = "BROKER"
+    if v not in USER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Role must be BUYER, OWNER, or DEALER",
+        )
+    return v
+
+
+def get_available_roles(db: Session, user_id: int) -> list[str]:
+    """Authoritative roles the account holds for login routing and role selection.
+
+    Combines:
+    - the account's initial registered role (earliest RoleHistory row, or
+      poster_type / current_role fallback), and
+    - roles unlocked by this user's own purchased or assigned plans
+      (excluding RESTAMP_BUYER_FREE, which never forces Buyer onto an
+      Owner-only or Dealer-only account), plus ContactCreditLedger purchases
+      which grant BUYER.
+
+    App mode switches alone never grant new roles, and one user's purchases
+    never grant roles to another user.
+    """
+    user = db.get(User, user_id)
+    if user is None:
+        return []
+
+    roles: set[str] = set()
+    first_hist = (
+        db.query(RoleHistory.role)
+        .filter(RoleHistory.user_id == user_id)
+        .order_by(RoleHistory.id.asc())
+        .first()
+    )
+    if first_hist and first_hist[0] in USER_ROLES:
+        roles.add(first_hist[0])
+    elif user.poster_type in ("OWNER", "BROKER"):
+        roles.add(user.poster_type)
+    else:
+        cur = get_current_role(db, user_id)
+        if cur in USER_ROLES:
+            roles.add(cur)
+
+    if user.poster_type in ("OWNER", "BROKER"):
+        roles.add(user.poster_type)
+
+    sub_roles = (
+        db.query(Plan.role)
+        .join(Subscription, Subscription.plan_id == Plan.id)
+        .filter(
+            Subscription.user_id == user_id,
+            Subscription.status.in_(("ACTIVE", "EXPIRED")),
+            Plan.role.in_(USER_ROLES),
+            Plan.code != BUYER_FREE_PLAN_CODE,
+        )
+        .distinct()
+        .all()
+    )
+    for (sub_role,) in sub_roles:
+        if sub_role in USER_ROLES:
+            roles.add(sub_role)
+
+    has_credit_purchase = (
+        db.query(ContactCreditLedger.id)
+        .filter(
+            ContactCreditLedger.user_id == user_id,
+            ContactCreditLedger.entry_type == "PURCHASE",
+        )
+        .first()
+        is not None
+    )
+    if has_credit_purchase:
+        roles.add("BUYER")
+
+    ordered = [r for r in USER_ROLES if r in roles]
+    return ordered or ["BUYER"]
+
+
+def complete_registration(
+    db: Session,
+    user_id: int,
+    display_name: str,
+    role: str,
+    email: str | None = None,
+) -> User:
+    """Complete first-time onboarding atomically: required name, optional email,
+    and the single initial role (BUYER, OWNER, or BROKER/DEALER).
+
+    Replaces provisional OTP-bootstrap role_history when no plan purchases exist
+    so a new Owner or Dealer is not forced to hold BUYER access unless they buy
+    a Buyer plan/credits later. Never permitted twice after profile completion.
+    """
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if is_profile_completed(user):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Registration is already completed",
+        )
+    cleaned_name = (display_name or "").strip()
+    if not cleaned_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="display_name cannot be empty or whitespace-only",
+        )
+    if len(cleaned_name) > 255:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="display_name cannot exceed 255 characters",
+        )
+    norm_role = normalize_registration_role(role)
+    user.display_name = cleaned_name
+    if email is not None:
+        cleaned_email = email.strip()
+        user.email = cleaned_email if cleaned_email else None
+    if norm_role in ("OWNER", "BROKER"):
+        user.poster_type = norm_role
+    else:
+        user.poster_type = None
+
+    current = db.get(UserCurrentRole, user_id)
+    if current is None:
+        db.add(UserCurrentRole(user_id=user_id, role=norm_role))
+    else:
+        current.role = norm_role
+
+    has_paid_sub = (
+        db.query(Subscription.id)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(
+            Subscription.user_id == user_id,
+            Plan.code != BUYER_FREE_PLAN_CODE,
+        )
+        .first()
+        is not None
+    )
+    if not has_paid_sub:
+        db.query(RoleHistory).filter(RoleHistory.user_id == user_id).delete(
+            synchronize_session=False
+        )
+    db.add(RoleHistory(user_id=user_id, role=norm_role))
+    db.flush()
+    return user
 
 
 def create_user(
@@ -50,18 +218,43 @@ def update_user_display_name(db: Session, user_id: int, display_name: str) -> Us
     cleaned = display_name.strip()
     if not cleaned:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="display_name cannot be empty or whitespace-only",
         )
     if len(cleaned) > 255:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="display_name cannot exceed 255 characters",
         )
     user = get_user(db, user_id)
     user.display_name = cleaned
     db.flush()
     return user
+
+
+def build_me_out(db: Session, user: User):
+    """Build the canonical MeOut response for GET /auth/me, /auth/complete-registration, and PATCH /users/me."""
+    from .. import schemas
+    from . import capabilities, email as email_svc
+
+    identities = db.query(AuthIdentity).filter(AuthIdentity.user_id == user.id).all()
+    providers = [r.provider for r in identities]
+    phone = next((r.provider_identifier for r in identities if r.provider == "phone"), None)
+    email_state = email_svc.get_status(db, int(user.id))
+    resolved_email = email_state["email"] if email_state["email"] is not None else user.email
+    return schemas.MeOut(
+        id=user.id,
+        display_name=user.display_name,
+        phone=phone,
+        email=resolved_email,
+        email_verified=bool(email_state["verified"]),
+        role=get_current_role(db, user.id),
+        providers=providers,
+        is_admin=is_admin(db, user.id),
+        profile_completed=is_profile_completed(user),
+        available_roles=get_available_roles(db, user.id),
+        capabilities=capabilities.capabilities(db, user.id),
+    )
 
 
 def get_current_role(db: Session, user_id: int) -> str | None:
@@ -82,7 +275,7 @@ def list_role_history(db: Session, user_id: int) -> list[RoleHistory]:
 def set_current_role(db: Session, user_id: int, role: str) -> str:
     """Switch current role; appends history. ADMIN is rejected here by design."""
     if role not in USER_ROLES:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unknown role")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Unknown role")
     get_user(db, user_id)
     current = db.get(UserCurrentRole, user_id)
     if current is None:

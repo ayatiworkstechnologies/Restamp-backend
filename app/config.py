@@ -112,6 +112,7 @@ class Settings:
     JWT_SECRET: str = _get("RESTAMP_JWT_SECRET", "restamp-local-dev-secret-change-me")
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = _get_int("RESTAMP_JWT_EXPIRE_MINUTES", 30)
+    REFRESH_TOKEN_EXPIRE_MINUTES: int = _get_int("RESTAMP_REFRESH_TOKEN_EXPIRE_MINUTES", 43200)
 
     # Phone OTP: the simplified login uses ONE fixed testing code
     # (app/services/otp.py TEST_OTP = "349086"), accepted and returned by
@@ -135,6 +136,30 @@ class Settings:
     # and marks the resulting session amr=fixed_otp, which can never reach
     # admin endpoints or link a Google identity.
     PRODUCTION_FIXED_OTP: str = _get("RESTAMP_PRODUCTION_FIXED_OTP", "0")
+
+    # Controlled server Demo OTP (explicit opt-in; default disabled everywhere).
+    # Only exact "1" enables it. Never active implicitly and never available
+    # for admin accounts; restricted to approved tester phones and/or CIDRs.
+    DEMO_OTP_ENABLED: str = _get("RESTAMP_DEMO_OTP_ENABLED", "0")
+    DEMO_OTP_PHONES: str = _get("RESTAMP_DEMO_OTP_PHONES", "")
+    DEMO_OTP_ALLOWED_CIDRS: str = _get("RESTAMP_DEMO_OTP_ALLOWED_CIDRS", "")
+    DEMO_OTP_TTL_SECONDS: int = _get_int("RESTAMP_DEMO_OTP_TTL_SECONDS", 300)
+    DEMO_OTP_MAX_VERIFY_ATTEMPTS: int = _get_int("RESTAMP_DEMO_OTP_MAX_VERIFY_ATTEMPTS", 5)
+    DEMO_OTP_REQ_PER_PHONE_HOUR: int = _get_int("RESTAMP_DEMO_OTP_REQ_PER_PHONE_HOUR", 5)
+    DEMO_OTP_REQ_PER_IP_HOUR: int = _get_int("RESTAMP_DEMO_OTP_REQ_PER_IP_HOUR", 20)
+    DEMO_OTP_VERIFY_PER_IP_HOUR: int = _get_int("RESTAMP_DEMO_OTP_VERIFY_PER_IP_HOUR", 30)
+
+    # Controlled server Demo Payment mode (explicit opt-in; default disabled).
+    # Only exact "1" enables it; restricted to approved tester accounts. While
+    # enabled, real Razorpay processing stays disabled.
+    DEMO_PAYMENT_ENABLED: str = _get("RESTAMP_DEMO_PAYMENT_ENABLED", "0")
+    DEMO_PAYMENT_PHONES: str = _get("RESTAMP_DEMO_PAYMENT_PHONES", "")
+    DEMO_PAYMENT_USER_IDS: str = _get("RESTAMP_DEMO_PAYMENT_USER_IDS", "")
+
+    # Dedicated Admin authentication (separate from customer OTP/Google).
+    ADMIN_JWT_EXPIRE_MINUTES: int = _get_int("RESTAMP_ADMIN_JWT_EXPIRE_MINUTES", 30)
+    ADMIN_LOGIN_MAX_ATTEMPTS: int = _get_int("RESTAMP_ADMIN_LOGIN_MAX_ATTEMPTS", 5)
+    ADMIN_LOGIN_LOCKOUT_SECONDS: int = _get_int("RESTAMP_ADMIN_LOGIN_LOCKOUT_SECONDS", 900)
 
     # Google verification. Real verification needs GOOGLE_CLIENT_ID and a real
     # verifier; dev mode accepts only synthetic "dev:<subject>" tokens.
@@ -185,10 +210,6 @@ class Settings:
     # Cloudinary (property photo uploads). Credentials come ONLY from the
     # environment — never hardcoded, never logged. When CLOUDINARY_CLOUD_NAME
     # is empty, photo uploads are treated as unconfigured (503).
-    CLOUDINARY_CLOUD_NAME: str = _get("CLOUDINARY_CLOUD_NAME", "")
-    CLOUDINARY_API_KEY: str = _get("CLOUDINARY_API_KEY", "")
-    CLOUDINARY_API_SECRET: str = _get("CLOUDINARY_API_SECRET", "")
-    CLOUDINARY_FOLDER: str = _get("CLOUDINARY_FOLDER", "restamp")
     # Cloudinary (property photo uploads). Credentials come ONLY from the
     # environment — never hardcoded, never logged. When CLOUDINARY_CLOUD_NAME
     # is empty, photo uploads are treated as unconfigured (503).
@@ -205,10 +226,8 @@ class Settings:
 
     # PRODUCTION ONLY: explicit opt-in that lets a local frontend call a
     # production-classified backend. Only the exact value "1" enables it, and
-    # it then allows the fixed origins in PRODUCTION_LOCAL_DEV_ORIGINS (below)
-    # plus the exact localhost / 127.0.0.1 origins listed in
-    # RESTAMP_CORS_DEV_ORIGINS (each validated by is_valid_localhost_origin;
-    # anything else in that list is ignored). Never LAN or external hosts.
+    # it then allows EXACTLY the fixed origins in PRODUCTION_LOCAL_DEV_ORIGINS
+    # (below) — never RESTAMP_CORS_DEV_ORIGINS, never other ports or hosts.
     # Default "0" (disabled): production allows only RESTAMP_CORS_ORIGINS.
     CORS_ALLOW_LOCALHOST_IN_PRODUCTION: bool = _get("RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION", "0") == "1"
 
@@ -255,6 +274,15 @@ class Settings:
     SMTP_USERNAME: str = _get("RESTAMP_SMTP_USERNAME", "")
     SMTP_PASSWORD: str = _get("RESTAMP_SMTP_PASSWORD", "")
     EMAIL_TIMEOUT_SECONDS: int = _get_int("RESTAMP_EMAIL_TIMEOUT_SECONDS", 15)
+
+    # Google Maps Platform server key for the property-location proxy
+    # (/owner/places/*: Places API (New) autocomplete + details, Geocoding
+    # API reverse geocoding). Read ONLY from the server environment — never
+    # hardcoded, never logged, never returned to a client. Restrict it in
+    # Google Cloud to those two APIs and (on Render) to the server's egress
+    # IPs. Empty = the endpoints answer 503 "unavailable"; nothing is faked.
+    GOOGLE_MAPS_SERVER_API_KEY: str = _get("RESTAMP_GOOGLE_MAPS_SERVER_API_KEY", "")
+    GOOGLE_MAPS_TIMEOUT_SECONDS: int = _get_int("RESTAMP_GOOGLE_MAPS_TIMEOUT_SECONDS", 8)
 
     # Push notifications (Phase 4). Provider credentials are read ONLY from
     # the server environment — never hardcoded, never logged, never sent to a
@@ -407,12 +435,77 @@ def is_production() -> bool:
 
 
 def payment_bypass_enabled() -> bool:
-    """TEMPORARY business decision (approved): users may activate a plan by
-    pressing Continue on the payment page without paying (subscription
-    source/payment provider BYPASS, never counted as paid). On by default;
-    RESTAMP_PAYMENT_BYPASS=0 turns it off at once (read at call time). Remove
-    this switch when a real payment gateway is connected."""
+    """TEMPORARY business decision (approved): in local/development/test
+    environments, users may activate a plan by pressing Continue on the
+    payment page without paying (subscription source/payment provider BYPASS,
+    never counted as paid). Never allowed in production (always returns False
+    when is_production() is True, even if RESTAMP_PAYMENT_BYPASS=1 is set).
+    In development, RESTAMP_PAYMENT_BYPASS=0 turns it off at once."""
+    if is_production():
+        return False
     return os.environ.get("RESTAMP_PAYMENT_BYPASS", "1").strip() != "0"
+
+
+def demo_otp_enabled() -> bool:
+    """True only when RESTAMP_DEMO_OTP_ENABLED is set to exact "1"."""
+    return settings.DEMO_OTP_ENABLED == "1"
+
+
+def parse_demo_phones(raw: str | None) -> tuple[str, ...]:
+    """Parse a comma-separated list of E.164 Indian mobile tester numbers."""
+    if not raw:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        p = part.strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return tuple(out)
+
+
+def parse_demo_user_ids(raw: str | None) -> tuple[int, ...]:
+    """Parse a comma-separated list of integer user ids (invalid entries fail closed)."""
+    if not raw:
+        return ()
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in str(raw).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            uid = int(p)
+        except ValueError:
+            continue
+        if uid > 0 and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+    return tuple(out)
+
+
+def parse_demo_cidrs(raw: str | None) -> tuple:
+    """Parse valid IPv4/IPv6 CIDR networks; ignores invalid entries fail-closed."""
+    import ipaddress
+
+    if not raw:
+        return ()
+    nets = []
+    for part in str(raw).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(p, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def demo_payment_enabled() -> bool:
+    """True only when RESTAMP_DEMO_PAYMENT_ENABLED is set to exact "1"."""
+    return settings.DEMO_PAYMENT_ENABLED == "1"
 
 
 def area_seeding_enabled() -> bool:
@@ -488,13 +581,8 @@ PRODUCTION_LOCAL_DEV_ORIGINS: tuple[str, ...] = ("http://localhost:3000", "http:
 
 
 def production_local_dev_origins() -> list[str]:
-    """The local origins production allows when opted in, else none: the
-    fixed pair plus each RESTAMP_CORS_DEV_ORIGINS entry that is an exact
-    http(s) localhost / 127.0.0.1 origin. Other entries are dropped."""
-    if not settings.CORS_ALLOW_LOCALHOST_IN_PRODUCTION:
-        return []
-    extra = [o for o in parse_cors_origins(settings.DEV_CORS_ORIGINS) if is_valid_localhost_origin(o)]
-    return list(dict.fromkeys(list(PRODUCTION_LOCAL_DEV_ORIGINS) + extra))
+    """The local origins production allows: the fixed pair when opted in, else none."""
+    return list(PRODUCTION_LOCAL_DEV_ORIGINS) if settings.CORS_ALLOW_LOCALHOST_IN_PRODUCTION else []
 
 
 def parse_cors_origins(raw: str | None) -> list[str]:
@@ -506,33 +594,6 @@ _PRIVATE_HOST = re.compile(
     r"^(localhost|.*\.localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1|10\.\d+\.\d+\.\d+|"
     r"192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+)$"
 )
-
-
-def is_valid_production_origin(origin: str) -> bool:
-    """An exact public https origin: scheme + host (+ optional port), nothing
-    else. Rejects "*", wildcards, http, paths/query/fragment, trailing
-    slashes, upper-case hosts, credentials in the URL, and localhost /
-    loopback / private-LAN hosts (those are development-only)."""
-    if not origin or "*" in origin or origin != origin.strip():
-        return False
-    try:
-        parts = urlsplit(origin)
-    except ValueError:
-        return False
-    if parts.scheme != "https" or not parts.hostname:
-        return False
-    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
-        return False
-    try:
-        port = parts.port
-    except ValueError:
-        return False
-    # Exactly as a browser sends it (lowercase host, no default-port noise):
-    # CORS compares origins as exact strings, so anything else never matches.
-    rebuilt = f"https://{parts.hostname}" + (f":{port}" if port else "")
-    if origin != rebuilt:
-        return False
-    return not _PRIVATE_HOST.match(parts.hostname.strip("[]"))
 
 
 def is_valid_production_origin(origin: str) -> bool:
@@ -837,6 +898,21 @@ def validate_security_config() -> None:
             "development/dev/test) for development."
         )
     validate_photo_storage_config(production=env in _PROD_ENVS)
+    if settings.REFRESH_TOKEN_EXPIRE_MINUTES <= 0:
+        raise RuntimeError(
+            "Unsafe configuration: RESTAMP_REFRESH_TOKEN_EXPIRE_MINUTES must "
+            "be a positive integer."
+        )
+    if settings.ADMIN_JWT_EXPIRE_MINUTES <= 0:
+        raise RuntimeError(
+            "Unsafe configuration: RESTAMP_ADMIN_JWT_EXPIRE_MINUTES must "
+            "be a positive integer."
+        )
+    if demo_payment_enabled() and settings.PAYMENT_PROVIDER == "razorpay":
+        raise RuntimeError(
+            "Unsafe configuration: RESTAMP_DEMO_PAYMENT_ENABLED=1 cannot be "
+            "combined with RESTAMP_PAYMENT_PROVIDER=razorpay."
+        )
     if env in _DEV_ENVS:
         if not _is_local_database_url(settings.DATABASE_URL):
             raise RuntimeError(
@@ -923,80 +999,25 @@ def validate_security_config() -> None:
             "only exact public https origins (scheme and host, no path, no "
             "wildcard, no localhost or private-network hosts)."
         )
-    # Local frontend origins (explicit opt-in): the fixed pair plus the
-    # exact localhost / 127.0.0.1 entries of RESTAMP_CORS_DEV_ORIGINS. Never
-    # silently: say which origins are open (all are localhost-only by
-    # construction) and how many configured entries were dropped as invalid.
-    dev_listed = parse_cors_origins(settings.DEV_CORS_ORIGINS)
+    # Local frontend origins (explicit opt-in). The allowed set is fixed in
+    # code (PRODUCTION_LOCAL_DEV_ORIGINS), so there is nothing to validate —
+    # but never silently: say which origins are open. RESTAMP_CORS_DEV_ORIGINS
+    # is a development setting and is ignored here (it can never widen
+    # production CORS). Setting names / fixed origins only, never values.
     if settings.CORS_ALLOW_LOCALHOST_IN_PRODUCTION:
         _log.warning(
             "RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION=1: browser origins %s "
             "may call this production backend (credentialed CORS). CORS is not "
             "authentication: every endpoint still requires its normal "
             "authentication and authorization.",
-            ", ".join(production_local_dev_origins()),
+            ", ".join(PRODUCTION_LOCAL_DEV_ORIGINS),
         )
-        dropped = sum(1 for o in dev_listed if not is_valid_localhost_origin(o))
-        if dropped:
-            _log.warning(
-                "RESTAMP_CORS_DEV_ORIGINS: %d entr%s ignored in production (only "
-                "exact http(s)://localhost or 127.0.0.1 origins are allowed).",
-                dropped, "y" if dropped == 1 else "ies",
-            )
-    elif dev_listed:
+    if parse_cors_origins(settings.DEV_CORS_ORIGINS):
         _log.warning(
-            "RESTAMP_CORS_DEV_ORIGINS is set but ignored in production; set "
-            "RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION=1 to allow its "
-            "localhost origins."
+            "RESTAMP_CORS_DEV_ORIGINS is set but ignored in production; use "
+            "RESTAMP_CORS_ALLOW_LOCALHOST_IN_PRODUCTION=1 for the approved "
+            "local origins."
         )
-    if is_staging():
-        # The fixed testing OTP is ALWAYS active in staging (there is no
-        # flag): anyone who can reach this backend can log in as any phone
-        # number with the published testing code. A staging process must
-        # therefore never serve the public site — refuse that combination
-        # and say so loudly at startup.
-        if _PUBLIC_SITE_ORIGINS & set(cors):
-            raise RuntimeError(
-                "Insecure staging configuration: RESTAMP_CORS_ORIGINS must "
-                "not list the public site (https://restamp.in or "
-                "https://www.restamp.in) while the fixed testing OTP is "
-                "active. Point the public site at a production backend."
-            )
-        _log.warning(
-            "RESTAMP_ENV=staging: the fixed testing OTP is active — every "
-            "phone number can log in with the published testing code. Never "
-            "point real users at this deployment."
-        )
-    if fixed_otp_in_production():
-        # Not a refusal (an explicit owner opt-in), but never silent. All the
-        # production checks above still ran and passed before this point.
-        _log.warning(
-            "RESTAMP_PRODUCTION_FIXED_OTP=1: the fixed OTP is accepted in "
-            "production. Anyone can sign in as any ordinary (non-admin) phone "
-            "account. Admin accounts are refused and fixed-OTP sessions cannot "
-            "use admin endpoints or link Google."
-        )
-    # Photo-upload storage: NOT a hard failure (that would be a behavior
-    # change requiring an explicit product decision). When production has no
-    # Cloudinary cloud configured, uploads fall back to the local disk.
-    # Warn loudly at startup so the trade-off is visible, naming settings
-    # only (never values).
-    if not settings.CLOUDINARY_CLOUD_NAME:
-        if settings.PHOTO_STORAGE == "local":
-            # New uploads go to disk; Cloudinary is only needed to destroy
-            # legacy Cloudinary photos when an owner removes them.
-            _log.warning(
-                "CLOUDINARY_CLOUD_NAME is empty: removing legacy Cloudinary "
-                "listing photos will leave their Cloudinary assets in place."
-            )
-        else:
-            _log.warning(
-                "Production media storage not fully configured: CLOUDINARY_CLOUD_NAME "
-                "is empty; listing photo uploads will fall back to local-disk storage "
-                "under RESTAMP_MEDIA_ROOT. Set RESTAMP_PHOTO_STORAGE=local with "
-                "RESTAMP_MEDIA_PUBLIC_BASE_URL for server storage, or configure "
-                "CLOUDINARY_CLOUD_NAME/CLOUDINARY_API_KEY/CLOUDINARY_API_SECRET."
-            )
     if is_staging():
         # The fixed testing OTP is ALWAYS active in staging (there is no
         # flag): anyone who can reach this backend can log in as any phone
@@ -1016,61 +1037,31 @@ def validate_security_config() -> None:
             "point real users at this deployment."
         )
         return
-    if fixed_otp_in_production():
-        # Not a refusal (an explicit owner opt-in), but never silent. All the
-        # production checks above still ran and passed before this point.
-        _log.warning(
-            "RESTAMP_PRODUCTION_FIXED_OTP=1: the fixed OTP is accepted in "
-            "production. Anyone can sign in as any ordinary (non-admin) phone "
-            "account. Admin accounts are refused and fixed-OTP sessions cannot "
-            "use admin endpoints or link Google."
-        )
-    # Photo-upload storage: NOT a hard failure (that would be a behavior
-    # change requiring an explicit product decision). When production has no
-    # Cloudinary cloud configured, uploads fall back to the local disk.
-    # Warn loudly at startup so the trade-off is visible, naming settings
-    # only (never values).
-    if not settings.CLOUDINARY_CLOUD_NAME:
-        if settings.PHOTO_STORAGE == "local":
-            # New uploads go to disk; Cloudinary is only needed to destroy
-            # legacy Cloudinary photos when an owner removes them.
-            _log.warning(
-                "CLOUDINARY_CLOUD_NAME is empty: removing legacy Cloudinary "
-                "listing photos will leave their Cloudinary assets in place."
-            )
-        else:
-            _log.warning(
-                "Production media storage not fully configured: CLOUDINARY_CLOUD_NAME "
-                "is empty; listing photo uploads will fall back to local-disk storage "
-                "under RESTAMP_MEDIA_ROOT. Set RESTAMP_PHOTO_STORAGE=local with "
-                "RESTAMP_MEDIA_PUBLIC_BASE_URL for server storage, or configure "
-                "CLOUDINARY_CLOUD_NAME/CLOUDINARY_API_KEY/CLOUDINARY_API_SECRET."
-            )
-    if not all(is_valid_production_origin(o) for o in cors):
+    if fixed_otp_in_production() and demo_otp_enabled():
         raise RuntimeError(
-            "Insecure production configuration: RESTAMP_CORS_ORIGINS must contain "
-            "only exact public https origins (scheme and host, no path, no "
-            "wildcard, no localhost or private-network hosts)."
+            "Unsafe production configuration: RESTAMP_PRODUCTION_FIXED_OTP=1 "
+            "cannot be combined with RESTAMP_DEMO_OTP_ENABLED=1."
         )
-    if is_staging():
-        # The fixed testing OTP is ALWAYS active in staging (there is no
-        # flag): anyone who can reach this backend can log in as any phone
-        # number with the published testing code. A staging process must
-        # therefore never serve the public site — refuse that combination
-        # and say so loudly at startup.
-        if _PUBLIC_SITE_ORIGINS & set(cors):
+    if demo_otp_enabled():
+        if not parse_demo_phones(settings.DEMO_OTP_PHONES) and not parse_demo_cidrs(settings.DEMO_OTP_ALLOWED_CIDRS):
             raise RuntimeError(
-                "Insecure staging configuration: RESTAMP_CORS_ORIGINS must "
-                "not list the public site (https://restamp.in or "
-                "https://www.restamp.in) while the fixed testing OTP is "
-                "active. Point the public site at a production backend."
+                "Unsafe production configuration: RESTAMP_DEMO_OTP_ENABLED=1 "
+                "requires RESTAMP_DEMO_OTP_PHONES or RESTAMP_DEMO_OTP_ALLOWED_CIDRS."
             )
         _log.warning(
-            "RESTAMP_ENV=staging: the fixed testing OTP is active — every "
-            "phone number can log in with the published testing code. Never "
-            "point real users at this deployment."
+            "RESTAMP_DEMO_OTP_ENABLED=1: controlled server Demo OTP is active "
+            "for approved tester allowlists (admin accounts are refused)."
         )
-        return
+    if demo_payment_enabled():
+        if not parse_demo_phones(settings.DEMO_PAYMENT_PHONES) and not parse_demo_user_ids(settings.DEMO_PAYMENT_USER_IDS):
+            raise RuntimeError(
+                "Unsafe production configuration: RESTAMP_DEMO_PAYMENT_ENABLED=1 "
+                "requires RESTAMP_DEMO_PAYMENT_PHONES or RESTAMP_DEMO_PAYMENT_USER_IDS."
+            )
+        _log.warning(
+            "RESTAMP_DEMO_PAYMENT_ENABLED=1: controlled server Demo Payment mode "
+            "is active for approved tester accounts; Razorpay processing is disabled."
+        )
     if fixed_otp_in_production():
         # Not a refusal (an explicit owner opt-in), but never silent. All the
         # production checks above still ran and passed before this point.

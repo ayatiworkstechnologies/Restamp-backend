@@ -47,8 +47,7 @@ def save_listing(db: Session, buyer_id: int, listing_id: int) -> tuple[dict, boo
     except IntegrityError:
         created = False  # concurrent duplicate won elsewhere; fall through to existing
     card = listing_svc._card_row(row)
-    covers = listing_svc.fetch_cover_map(db, [listing_id])
-    card["cover_image_url"] = covers.get(listing_id)
+    listing_svc.attach_media_metadata(db, [card])
     return card, created
 
 
@@ -63,7 +62,7 @@ def list_saved(db: Session, buyer_id: int, page: int, page_size: int) -> tuple[l
     )
     cards = [listing_svc._card_row(r) for r in rows]
     return (
-        listing_svc.attach_covers(cards, listing_svc.fetch_cover_map(db, [c["listing_id"] for c in cards])),
+        listing_svc.attach_media_metadata(db, cards),
         total,
     )
 

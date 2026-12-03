@@ -13,6 +13,7 @@ Endpoints:
   POST /owner/listings/{id}/archive — archive AVAILABLE -> CLOSED
   POST /owner/listings/{id}/status  — validated AVAILABLE/CLOSED/SOLD/RENTED/LEASED
   POST /owner/listings/{id}/photos — upload a photo for own listing (multipart)
+  POST /owner/listings/{id}/photos/complete — confirm all photos uploaded (readiness gate)
   DELETE /owner/listings/{id}/photos/{media_id} — remove one photo (OWNER)
   DELETE /owner/listings/{id}         — permanently delete own listing (OWNER)
   POST /owner/leads/{id}/messages     — reply to the buyer on own open lead
@@ -23,8 +24,10 @@ No schema changes; all writes use existing property_listings / physical_properti
 from __future__ import annotations
 
 import logging
+import re
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Literal
 
@@ -32,7 +35,7 @@ from .. import schemas
 from ..config import settings
 from ..services.owner_listings import _get_owned_listing_for_update, owner_owns_listing
 from ..db import get_db
-from ..deps import require_poster
+from ..deps import require_owner, require_poster
 from ..services import capabilities
 from ..services import subscriptions as sub_svc
 from ..services import owner_listings as owner_svc
@@ -51,7 +54,7 @@ log = logging.getLogger("restamp.owner")
 def create_listing(
     body: schemas.OwnerListingCreate,
     db: Session = Depends(get_db),
-    owner_id: int = Depends(require_poster),
+    owner_id: int = Depends(require_owner),
 ):
     """Create a new property listing. Lands in PENDING / AVAILABLE state."""
     # Restricted (paid) poster operation: needs the current paid Owner/Dealer
@@ -62,6 +65,12 @@ def create_listing(
     sub_svc._lock_user(db, owner_id)
     sub_svc.ensure_owner_can_create(db, owner_id)
     price_paise = body.price_rupees * 100
+    # City is no longer a user-facing field: derive it from the district
+    # (the chain still needs a city row; existing records are untouched).
+    city = body.city or (body.district or "").strip()
+    if not city:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail="district is required")
     try:
         listing = owner_svc.create_owner_listing(
             db=db,
@@ -69,11 +78,14 @@ def create_listing(
             title=body.title,
             transaction_type=body.transaction_type,
             property_type=body.property_type,
+            property_subtype=body.property_subtype,
             price_paise=price_paise,
             price_period=body.price_period,
             locality=body.locality,
-            city=body.city,
+            city=city,
             district=body.district,
+            state=body.state,
+            state_code=body.state_code,
             pincode=body.pincode,
             address_line=body.address_line,
             sub_locality=body.sub_locality,
@@ -82,6 +94,8 @@ def create_listing(
             landmark=body.landmark,
             latitude=body.latitude,
             longitude=body.longitude,
+            google_place_id=body.google_place_id,
+            formatted_address=body.formatted_address,
             area_value=body.area_value,
             area_unit=body.area_unit,
             bedrooms=body.bedrooms,
@@ -111,11 +125,14 @@ def create_listing(
             property_features=body.property_features,
             other_rooms=body.other_rooms,
             photos=[p.model_dump() for p in body.photos] if body.photos else None,
+            photos_expected=body.photos_expected,
+            has_rera=body.has_rera,
+            rera_number=body.rera_number,
         )
     except ValueError as e:
         # Service-level validation (unknown amenity, unresolvable district,
         # bad media): nothing is committed — router commits only on success.
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     db.commit()
     db.refresh(listing)
 
@@ -211,7 +228,7 @@ def update_my_lead(
         raise e
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     sp.commit()
     db.commit()
     return card
@@ -308,14 +325,20 @@ def add_my_lead_note(
 async def upload_listing_photo(
     listing_id: int,
     request: Request,
+    response: Response,
     file: UploadFile = File(...),
     category: str = Form("Living Room"),
+    client_upload_id: str | None = Form(None),
     db: Session = Depends(get_db),
     owner_id: int = Depends(require_poster),
 ):
     """Upload one photo file for the caller's own listing (multipart/form-data).
 
-    Fields: file (image bytes), category (one of the 7 photo categories).
+    Fields: file (image bytes), category (one of the 7 photo categories),
+    client_upload_id (optional, 1-64 of [A-Za-z0-9_.:-]): a stable key for
+    this one photo. Repeating an upload with the same key (a retry after a
+    lost response) stores nothing new and returns the stored photo with
+    replayed=true and HTTP 200, so retries can never duplicate a photo.
     The listing must belong to the authenticated owner (else 404, same as the
     detail endpoint). First photo on a listing becomes cover (order_index 0);
     later uploads append without touching the existing cover.
@@ -326,23 +349,32 @@ async def upload_listing_photo(
     try:
         canonical_category = schemas.normalize_media_category(category)
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     if canonical_category is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="category is required")
     try:
         extension = storage_svc.validate_image_upload(file.content_type, file.filename)
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
+    upload_key = (client_upload_id or "").strip() or None
+    if upload_key is not None and not _UPLOAD_KEY_RE.fullmatch(upload_key):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail="Invalid client_upload_id")
 
     # Ownership before external side effects: a foreign listing_id fails
     # with 404 before any Cloudinary upload is spent or stored.
     if not owner_svc.owner_owns_listing(db, owner_id, listing_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    # Idempotent retry: this exact photo is already stored -> return it.
+    existing = owner_svc.find_uploaded_photo(db, listing_id, upload_key)
+    if existing is not None:
+        response.status_code = status.HTTP_200_OK
+        return _photo_out(existing, replayed=True)
     # Gallery cap before any storage is spent (re-checked under the row lock
     # in add_listing_photo for concurrent uploads).
     if owner_svc.listing_photo_count(db, listing_id) >= MAX_LISTING_PHOTOS:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"A listing can have at most {MAX_LISTING_PHOTOS} photos")
 
     # Stream with a hard cap (MIME validated above; never trust the filename).
@@ -355,12 +387,12 @@ async def upload_listing_photo(
             break
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=storage_svc.size_exceeded_detail())
         chunks.append(chunk)
     data = b"".join(chunks)
     if not data:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Empty file")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Empty file")
 
     # Real content check (magic bytes), whichever backend stores it: the
     # declared MIME/extension alone never decide what we accept.
@@ -372,7 +404,7 @@ async def upload_listing_photo(
         data = image_metadata.strip_metadata(data, storage_svc.sniff_image_mime(data))
         storage_svc.validate_image_content(data, extension)
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
 
     mime = file.content_type.split(";")[0].strip().lower()
     # RESTAMP_PHOTO_STORAGE selects the backend for NEW photos only; the
@@ -392,7 +424,7 @@ async def upload_listing_photo(
                 listing_id, data, extension, mime
             )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     except OSError:
         log.warning("listing photo storage failed")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload failed")
@@ -402,7 +434,7 @@ async def upload_listing_photo(
             db, owner_id, listing_id,
             url=secure_url,
             category=canonical_category, mime_type=mime, byte_size=byte_size,
-            public_id=public_id,
+            public_id=public_id, client_upload_id=upload_key,
         )
         if media is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -416,13 +448,30 @@ async def upload_listing_photo(
         # Gallery cap reached by a concurrent upload: drop the orphan, 422.
         storage_svc.delete_photo(public_id)
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
+    except IntegrityError:
+        # A concurrent request with the same client_upload_id won the race:
+        # drop our copy and answer with the stored one (never a duplicate).
+        storage_svc.delete_photo(public_id)
+        db.rollback()
+        winner = owner_svc.find_uploaded_photo(db, listing_id, upload_key)
+        if winner is None:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload failed")
+        response.status_code = status.HTTP_200_OK
+        return _photo_out(winner, replayed=True)
     except Exception:
         # DB failure after the upload landed: destroy the orphan, persist nothing.
         storage_svc.delete_photo(public_id)
         db.rollback()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload failed")
 
+    return _photo_out(media)
+
+
+_UPLOAD_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _photo_out(media, replayed: bool = False) -> schemas.PhotoUploadOut:
     return schemas.PhotoUploadOut(
         id=media.id,
         url=media.url,
@@ -431,7 +480,38 @@ async def upload_listing_photo(
         byte_size=media.byte_size,
         order_index=media.order_index,
         is_cover=media.order_index == 0,
+        client_upload_id=media.client_upload_id,
+        replayed=replayed,
     )
+
+
+@router.post("/listings/{listing_id}/photos/complete", response_model=schemas.OwnerListingOut)
+def complete_listing_photos(
+    listing_id: int,
+    db: Session = Depends(get_db),
+    owner_id: int = Depends(require_poster),
+):
+    """Confirm that every photo of the caller's listing has been uploaded.
+
+    Call after the last upload succeeds. The server re-counts the stored
+    photos under the listing row lock and checks each one is accessible
+    (local file present / valid remote URL). Until this succeeds a listing
+    created with ``photos_expected`` is never verified (neither by the
+    automatic worker nor by an admin). 409 PHOTOS_INCOMPLETE (with counts)
+    when photos are missing; 404 when not the caller's listing. Idempotent:
+    repeats keep the first confirmation time. No plan gate: this only
+    finishes a listing that was already created under a plan.
+    """
+    try:
+        listing = owner_svc.complete_listing_photos(db, owner_id, listing_id)
+    except ValueError as e:
+        db.rollback()
+        detail = e.args[0] if e.args and isinstance(e.args[0], dict) else "Photos incomplete"
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+    if listing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    db.commit()
+    return _transition_card_or_500(db, owner_id, listing_id)
 
 
 @router.patch("/listings/{listing_id}", response_model=schemas.OwnerListingOut)
@@ -477,7 +557,7 @@ def update_listing(
         raise
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     # Best-effort storage cleanup for implicitly removed gallery rows, routed
     # by each row's own public_id (local: -> disk, else Cloudinary). The DB
     # commit already succeeded, so a storage failure must never fail the
@@ -517,7 +597,7 @@ def _run_verification_transition(
         raise
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     return _transition_card_or_500(db, owner_id, listing.id)
 
 
@@ -538,7 +618,7 @@ def _run_status_transition(
         raise
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     return _transition_card_or_500(db, owner_id, listing.id)
 
 
@@ -850,14 +930,14 @@ def propose_owner_visit(
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "owner_visit_create", owner_id, request)
     if body.property_listing_id <= 0 or body.buyer_user_id <= 0:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid request")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     try:
         visit = visit_svc.create_owner_visit(
             db, owner_id, body.property_listing_id, body.buyer_user_id,
             body.scheduled_at, body.note,
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     db.commit()
     return visit
 
@@ -914,7 +994,7 @@ def update_my_visit(
         raise e
     except ValueError as e:
         sp.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     sp.commit()
     db.commit()
     return visit
