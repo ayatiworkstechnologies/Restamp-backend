@@ -309,6 +309,17 @@ def owner_listing_count(db: Session, owner_id: int) -> int:
         PropertyListing.user_id == owner_id, PropertyListing.deleted_at.is_(None)).scalar() or 0
 
 
+def free_owner_listing_count(db: Session, owner_id: int) -> int:
+    """Count all listings ever created by a free Owner (including soft-deleted
+    rows) so deleting a listing cannot reset the temporary free allowance."""
+    return (
+        db.query(func.count(PropertyListing.id))
+        .filter(PropertyListing.user_id == owner_id)
+        .scalar()
+        or 0
+    )
+
+
 def owner_listing_count_for_subscription(db: Session, owner_id: int, sub: Subscription | None) -> int:
     """Count non-deleted listings created under `sub`. Uses the cycle baseline
     recorded at activation when present; falls back to lifetime non-deleted
@@ -378,22 +389,36 @@ def ensure_owner_plan_purchase_allowed(db: Session, user_id: int) -> None:
 
 
 def ensure_owner_can_create(db: Session, owner_id: int) -> None:
-    """402 when an Owner on a plan has used its listing limit (NULL/-1 = unlimited).
-    Whether a current paid OWNER plan exists at all is decided first by
-    capabilities.ensure_can_post (POST /owner/listings)."""
+    """402 when an Owner on a plan (or temporary free-Owner testing allowance)
+    has used its listing limit (NULL/-1 = unlimited). Whether posting is allowed
+    at all is decided first by capabilities.ensure_can_post (POST /owner/listings)."""
     cur = current(db, owner_id, "OWNER")
     if cur is None:
-        return
-    sub, plan = cur
-    limit = _limit(plan.listing_limit)
-    if limit is None:
-        return
-    used = owner_listing_count_for_subscription(db, owner_id, sub)
+        limit = capabilities.free_owner_allowance(db, owner_id)
+        if limit <= 0:
+            return
+        used = free_owner_listing_count(db, owner_id)
+        plan_code, label = None, "free Owner allowance"
+    else:
+        sub, plan = cur
+        limit = _limit(plan.listing_limit)
+        if limit is None:
+            return
+        used = owner_listing_count_for_subscription(db, owner_id, sub)
+        plan_code, label = plan.code, plan.name
     if used >= limit:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail={"code": "OWNER_PLAN_LIMIT", "message": f"Your {plan.name} allows {limit} propert{'y' if limit == 1 else 'ies'}. Upgrade your plan to post more.",
-                    "plan_code": plan.code, "listing_limit": limit, "listings_used": used},
+            detail={
+                "code": "OWNER_PLAN_LIMIT",
+                "message": (
+                    f"Your {label} allows {limit} propert{'y' if limit == 1 else 'ies'}. "
+                    "Upgrade your plan to post more."
+                ),
+                "plan_code": plan_code,
+                "listing_limit": limit,
+                "listings_used": used,
+            },
         )
 
 
@@ -434,8 +459,13 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
             pay = db.get(Payment, sub.payment_id)
             entry["subscription"] = _sub_dict(sub, plan, pay)
         if role == "OWNER":
-            limit = _limit(cur[1].listing_limit) if cur else None
-            used = owner_listing_count_for_subscription(db, user_id, cur[0]) if cur else 0
+            if cur is not None:
+                limit = _limit(cur[1].listing_limit)
+                used = owner_listing_count_for_subscription(db, user_id, cur[0])
+            else:
+                free_limit = capabilities.free_owner_allowance(db, user_id)
+                limit = free_limit if free_limit > 0 else None
+                used = free_owner_listing_count(db, user_id) if free_limit > 0 else 0
             entry["usage"] = {"listings_used": used, "listing_limit": limit,
                               "listings_remaining": None if limit is None else max(limit - used, 0)}
         elif role == "BUYER":

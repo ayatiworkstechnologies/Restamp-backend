@@ -316,6 +316,12 @@ class Settings:
     # grant no access — every endpoint keeps its own authentication).
     DOCS_ENABLED: bool = _get("RESTAMP_DOCS_ENABLED", "0") == "1"
 
+    # TEMPORARY testing allowance (default "0" = disabled). When set to a
+    # positive integer (e.g. "2"), free OWNER accounts (poster_type="OWNER"
+    # with no Owner subscription history) may post up to that many properties
+    # without purchasing an Owner plan. Set back to "0" (or unset) after testing.
+    FREE_OWNER_POSTING_LIMIT_RAW: str = _get("RESTAMP_FREE_OWNER_POSTING_LIMIT", "0")
+
     # Email notifications (Phase 3). Provider credentials are read ONLY from
     # the server environment — never hardcoded, never logged, never sent to a
     # client. EMAIL_PROVIDER selects the adapter (app/services/email_providers.py):
@@ -677,6 +683,40 @@ def fixed_otp_permitted() -> bool:
     return otp_display_permitted() or fixed_otp_in_production()
 
 
+_MAX_FREE_OWNER_POSTING_LIMIT = 10
+
+
+def parse_free_owner_posting_limit(raw: str | None) -> int:
+    """Parse RESTAMP_FREE_OWNER_POSTING_LIMIT (0..10); raises ValueError if invalid."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return 0
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"RESTAMP_FREE_OWNER_POSTING_LIMIT must be an integer between 0 and {_MAX_FREE_OWNER_POSTING_LIMIT}."
+        ) from exc
+    if not 0 <= value <= _MAX_FREE_OWNER_POSTING_LIMIT:
+        raise ValueError(
+            f"RESTAMP_FREE_OWNER_POSTING_LIMIT must be between 0 and {_MAX_FREE_OWNER_POSTING_LIMIT}."
+        )
+    return value
+
+
+def free_owner_posting_limit() -> int:
+    """Temporary free-Owner listing allowance (0 = disabled).
+
+    Read per call from the environment so tests never latch. Malformed or
+    out-of-range values fail closed (0) at runtime and fail fast at startup.
+    """
+    raw = os.environ.get("RESTAMP_FREE_OWNER_POSTING_LIMIT", settings.FREE_OWNER_POSTING_LIMIT_RAW)
+    try:
+        return parse_free_owner_posting_limit(raw)
+    except ValueError:
+        return 0
+
+
 def is_jwt_secret_strong(secret: str | None) -> bool:
     """Check length + blocklist without ever logging the value."""
     if not secret or not isinstance(secret, str):
@@ -1034,6 +1074,12 @@ def validate_security_config() -> None:
             "Unsafe configuration: RESTAMP_DEMO_PAYMENT_ENABLED=1 cannot be "
             "combined with RESTAMP_PAYMENT_PROVIDER=razorpay."
         )
+    try:
+        free_owner_limit = parse_free_owner_posting_limit(
+            os.environ.get("RESTAMP_FREE_OWNER_POSTING_LIMIT", settings.FREE_OWNER_POSTING_LIMIT_RAW)
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid configuration: {exc}") from exc
     if env in _DEV_ENVS:
         if not _is_local_database_url(settings.DATABASE_URL):
             raise RuntimeError(
@@ -1182,6 +1228,14 @@ def validate_security_config() -> None:
         _log.warning(
             "RESTAMP_DEMO_PAYMENT_ENABLED=1: controlled server Demo Payment mode "
             "is active for approved tester accounts; Razorpay processing is disabled."
+        )
+    if is_production() and free_owner_limit > 0:
+        _log.warning(
+            "RESTAMP_FREE_OWNER_POSTING_LIMIT=%d: free OWNER accounts may publish up to %d "
+            "propert%s without an Owner plan (temporary testing allowance).",
+            free_owner_limit,
+            free_owner_limit,
+            "y" if free_owner_limit == 1 else "ies",
         )
     if fixed_otp_in_production():
         # Not a refusal (an explicit owner opt-in), but never silent. All the

@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 
 from datetime import datetime, timezone
 
+from ..config import free_owner_posting_limit
 from ..models import (
     AuditLog,
     BrokerPostcodeAccessCurrent,
@@ -136,14 +137,50 @@ def _posting_plan(db: Session, user_id: int, poster_type: str):
     return sub, plan, is_trial(db, sub, plan)
 
 
+def _has_owner_subscription_history(db: Session, user_id: int) -> bool:
+    """True when the account has ever held an OWNER subscription (active or ended)."""
+    return (
+        db.query(Subscription.id)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(
+            Subscription.user_id == user_id,
+            Plan.role == "OWNER",
+        )
+        .first()
+        is not None
+    )
+
+
+def free_owner_allowance(db: Session, user_id: int) -> int:
+    """Temporary free posting limit for an eligible free OWNER account, else 0.
+
+    Only accounts with poster_type='OWNER' and no OWNER subscription history
+    qualify when RESTAMP_FREE_OWNER_POSTING_LIMIT > 0. Buyers, Dealers, and
+    expired paid Owners never qualify.
+    """
+    limit = free_owner_posting_limit()
+    if limit <= 0:
+        return 0
+    if get_poster_type(db, user_id) != "OWNER":
+        return 0
+    if _posting_plan(db, user_id, "OWNER") is not None:
+        return 0
+    if _has_owner_subscription_history(db, user_id):
+        return 0
+    return limit
+
+
 def ensure_can_post(db: Session, user_id: int) -> None:
     """402 POSTER_PLAN_REQUIRED unless the caller is in OWNER mode with an
-    active, non-trial OWNER plan. Only Owners can create/manage posted
-    properties; Dealers and Buyers must hold active Owner access."""
+    active, non-trial OWNER plan (or within the temporary free-Owner testing
+    allowance). Only Owners can create/manage posted properties; Dealers and
+    Buyers must hold active Owner access."""
     mode = users_roles.get_current_role(db, user_id)
     poster_type = get_poster_type(db, user_id)
     found = _posting_plan(db, user_id, "OWNER")
     if mode == "OWNER" and found is not None and not found[2]:
+        return
+    if mode == "OWNER" and free_owner_allowance(db, user_id) > 0:
         return
     has_owner = "OWNER" in users_roles.get_available_roles(db, user_id)
     if found is None:
@@ -304,6 +341,7 @@ def capabilities(db: Session, user_id: int) -> dict:
     eff_poster_type = poster_type or (
         "OWNER" if has_owner else ("BROKER" if has_dealer else None)
     )
+    free_limit = free_owner_allowance(db, user_id)
     return {
         "buyer": True,
         "poster_type": eff_poster_type,
@@ -311,8 +349,9 @@ def capabilities(db: Session, user_id: int) -> dict:
         "dealer": has_dealer,
         "poster_plan_status": poster_status,
         "poster_plan": plan,
-        # Only Owners with an active paid OWNER subscription may post properties.
-        "can_post": owner_plan is not None and not owner_plan[2],
+        # Only Owners with an active paid OWNER subscription (or temporary free
+        # Owner testing allowance) may post properties.
+        "can_post": (owner_plan is not None and not owner_plan[2]) or free_limit > 0,
         "active_mode": active_mode,
         "allowed_modes": ["BUYER", "OWNER", "BROKER"],
         "available_roles": avail,
