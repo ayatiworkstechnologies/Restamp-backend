@@ -113,6 +113,19 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
             {"pins": six_pins},
         ).scalar()
     )
+    # Pre-existing dev listings under 600018 also leave the count when that
+    # PIN's subscription expires below, so the final expectation subtracts them.
+    base_600018 = int(
+        session.execute(
+            text(
+                "SELECT COUNT(DISTINCT pl.id) FROM property_listings pl "
+                "JOIN physical_properties pp ON pp.id = pl.physical_property_id "
+                "JOIN postcodes p ON p.id = pp.postcode_id "
+                "WHERE pl.verification_status = 'VERIFIED' AND pl.listing_status = 'AVAILABLE' "
+                "AND pl.deleted_at IS NULL AND p.pincode = '600018'"
+            )
+        ).scalar()
+    )
 
     # Eligible properties inside Dealer A's 6 PINs (including second locality under 600018):
     _seed_variant_listing(session, pc["600016"], "St Thomas Eligible 1")
@@ -184,7 +197,7 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
     )
     session.flush()
     # Subscription covering 600018 & 600088 only had 600018 left (2 test listings) -> drops 5 -> 3.
-    assert c.get("/broker/dashboard", headers=d_h).json()["available_property_count"] == base_eligible + 3
+    assert c.get("/broker/dashboard", headers=d_h).json()["available_property_count"] == base_eligible - base_600018 + 3
 
 
 def test_dealer_dashboard_isolation_and_role_enforcement(client, razorpay, fake_rzp):

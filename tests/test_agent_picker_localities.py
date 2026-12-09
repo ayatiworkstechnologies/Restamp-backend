@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from app.services import agent_plans as plan_svc
 from app.services import localities as loc_svc
-from tests.conftest import auth_header, register_phone
+from tests.conftest import register_master_groups_for_localities, auth_header, register_phone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "..", "scripts", "agent_picker_localities.txt")
@@ -157,6 +157,7 @@ def test_agent_rules_unchanged_after_loading_the_picker_catalog(client):
     uid = tok["user_id"]
     csv_text, _, _ = _fixture(session, all_names[:15])
     loc_svc.load_master(session, loc_svc.rows_for_names(csv_text, all_names)[0])
+    register_master_groups_for_localities(session, all_names[:15])
     # Keep only localities resolving to exactly 1 postcode slot so 1 locality == 1 slot.
     names = [
         n for n in all_names[:15]

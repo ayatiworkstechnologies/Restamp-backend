@@ -549,3 +549,94 @@ def google_signin_enabled(monkeypatch):
 
     monkeypatch.setattr(_settings, "GOOGLE_ENABLED", True)
 
+
+
+def register_master_group(session, postcode_id: int, name: str | None = None) -> int:
+    """Make an invented test postcode a published, VERIFIED, active Dealer
+    Location Master PIN group (record + group), so the PIN-group grant gate
+    (location_master.resolve_group_ids, also applied to the legacy
+    locality-name path) accepts it. Runs inside the test's rolled-back
+    transaction; returns the agent_location_groups id."""
+    from sqlalchemy import text as _text
+
+    pin, loc_name = session.execute(
+        _text(
+            "SELECT p.pincode, l.name FROM postcodes p JOIN localities l ON l.id = p.locality_id "
+            "WHERE p.id = :p"
+        ),
+        {"p": postcode_id},
+    ).one()
+    name = name or loc_name
+    version = session.execute(
+        _text("SELECT COALESCE(MAX(published_version), 0) FROM location_master_state")
+    ).scalar() or 0
+    if version < 1:
+        session.execute(_text("DELETE FROM location_master_state"))
+        session.execute(_text(
+            "INSERT INTO location_master_state (id, committed_version, published_version) VALUES (1, 1, 1)"))
+        version = 1
+    rec_no = session.execute(
+        _text("SELECT COALESCE(MAX(record_no), 0) + 1 FROM location_master_records")
+    ).scalar()
+    session.execute(
+        _text(
+            "INSERT INTO location_master_records (record_no, raw_name, display_name, pincode, "
+            "source, verification_status, version, is_active) "
+            "VALUES (:n, :nm, :nm, :pin, 'ADMIN', 'VERIFIED', :v, 1)"
+        ),
+        {"n": rec_no, "nm": name, "pin": pin, "v": version},
+    )
+    session.execute(
+        _text(
+            "INSERT INTO agent_location_groups (pincode, postcode_id, primary_name, "
+            "verification_status, is_active, created_version, updated_version) "
+            "VALUES (:pin, :pc, :nm, 'VERIFIED', 1, :v, :v)"
+        ),
+        {"pin": pin, "pc": postcode_id, "nm": name, "v": version},
+    )
+    gid = session.execute(_text("SELECT id FROM agent_location_groups WHERE pincode=:p"), {"p": pin}).scalar()
+    session.flush()
+    return int(gid)
+
+
+TEST_ADMIN_EMAIL_DOMAIN = "@restamp-test.invalid"
+
+
+@pytest.fixture
+def allow_test_admin_emails(monkeypatch):
+    """TEST-ONLY: also accept synthetic staff usernames on the reserved
+    ``.invalid`` domain (RFC 2606, never deliverable), so multi-staff role
+    matrix tests can hold several admins at once. Production keeps the single
+    AUTHORIZED_ADMIN_EMAIL allowlist: this patch lives only for the test that
+    requests it and never touches app code."""
+    from app.services import admin_auth
+
+    real = admin_auth.is_authorized_admin_email
+
+    def _allow(email):
+        e = str(email or "").strip().lower()
+        return real(e) or (e.endswith(TEST_ADMIN_EMAIL_DOMAIN) and len(e) > len(TEST_ADMIN_EMAIL_DOMAIN))
+
+    monkeypatch.setattr(admin_auth, "is_authorized_admin_email", _allow)
+    return _allow
+
+
+def register_master_groups_for_localities(session, names) -> None:
+    """register_master_group for every postcode of each named locality whose
+    PIN has no master group yet (PIN-group grant gate for locality-name tests)."""
+    from sqlalchemy import text as _text
+
+    for name in names:
+        rows = session.execute(
+            _text(
+                "SELECT p.id, p.pincode FROM postcodes p JOIN localities l ON l.id = p.locality_id "
+                "WHERE l.name = :n"
+            ),
+            {"n": name},
+        ).fetchall()
+        for pid, pin in rows:
+            exists = session.execute(
+                _text("SELECT 1 FROM agent_location_groups WHERE pincode = :p"), {"p": pin}
+            ).fetchone()
+            if not exists:
+                register_master_group(session, int(pid), name)

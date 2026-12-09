@@ -49,6 +49,12 @@ def _user(c, role="BUYER"):
     return h, tok["user_id"]
 
 
+@pytest.fixture(autouse=True)
+def _multi_staff(allow_test_admin_emails):
+    """Several staff admins per test (test-only allowlist extension)."""
+    return allow_test_admin_emails
+
+
 def _admin(c, session, admin_role="SUPER_ADMIN"):
     from tests.conftest import mint_admin_headers
 
@@ -56,7 +62,14 @@ def _admin(c, session, admin_role="SUPER_ADMIN"):
     session.execute(text("INSERT INTO admin_accounts (user_id, admin_role) VALUES (:u, :r)"),
                     {"u": uid, "r": admin_role})
     session.flush()
-    return mint_admin_headers(session, uid, admin_role), uid
+    from app.services import admin_auth
+
+    # Unique synthetic staff username only while the test-only
+    # allow_test_admin_emails patch is active (multi-staff tests here);
+    # importers elsewhere keep the single authorized admin email.
+    synthetic = f"staff{uid}@restamp-test.invalid"
+    username = synthetic if admin_auth.is_authorized_admin_email(synthetic) else None
+    return mint_admin_headers(session, uid, admin_role, username=username), uid
 
 
 def _audits(session, action, **after):

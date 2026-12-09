@@ -17,6 +17,7 @@ concurrency test, which needs real commits: it runs only with
 RESTAMP_TEST_REQUIRE_DISPOSABLE=1 (disposable test DB) and deletes what it
 created.
 """
+import re
 import json
 import os
 import threading
@@ -29,13 +30,18 @@ from sqlalchemy import text
 
 from app.services import agent_plans as plan_svc
 from app.services import localities as loc_svc
-from tests.conftest import grant_test_posting_plan, grant_test_posting_plan, auth_header, register_phone, mint_admin_headers
+from tests.conftest import register_master_groups_for_localities, grant_test_posting_plan, grant_test_posting_plan, auth_header, register_phone, mint_admin_headers
 
 _n = {"i": 0}
 
 
 # TEMPORARILY DISABLED — Chennai area seeding paused. The implementation is
 # kept and tested here with the flag switched on for these tests only.
+def _bare(labels):
+    """PIN-group labels ("Name - 600011") -> locality names (final PIN-group contract)."""
+    return [re.sub(r" - \d{6}$", "", str(x)) for x in labels]
+
+
 @pytest.fixture(autouse=True)
 def _area_seeding_on_for_these_tests(monkeypatch):
     from app.config import settings
@@ -98,6 +104,8 @@ def _unique_places(session, n):
     names = [f"Zone {run} {chr(65 + i)}" for i in range(n)]
     loc_svc.load_master(session, [loc_svc.MasterRow(nm, pin) for nm, pin in zip(names, pins)])
     session.flush()
+    # PIN-group contract: grantable localities are published master PIN groups.
+    register_master_groups_for_localities(session, names)
     return names
 
 
@@ -262,7 +270,7 @@ def test_unknown_localities_get_a_clear_error_and_mixed_requests_report_them(cli
     assert unknown.status_code == 422 and unknown.json()["detail"] == plan_svc.NOT_SERVED
     mixed = c.post("/broker/plan/localities", json={"localities": [names[3].upper(), "Atlantis Nagar"]}, headers=h)
     assert mixed.status_code == 200
-    assert mixed.json()["added_localities"] == [names[3]]
+    assert _bare(mixed.json()["added_localities"]) == [names[3]]
     assert mixed.json()["unmatched_localities"] == ["Atlantis Nagar"]
     assert mixed.json()["unavailable_localities"] == []
 
@@ -274,7 +282,7 @@ def test_add_within_allowance_without_payment_and_sixth_refused(client):
     payments = _count(session, "SELECT COUNT(*) FROM payments WHERE user_id=:u", u=uid)
     end = _count(session, "SELECT end_date FROM subscriptions WHERE user_id=:u AND status='ACTIVE'", u=uid)
     r = c.post("/broker/plan/localities", json={"localities": [names[3], names[4].lower()]}, headers=h)
-    assert r.status_code == 200 and sorted(r.json()["added_localities"]) == sorted(names[3:5])
+    assert r.status_code == 200 and sorted(_bare(r.json()["added_localities"])) == sorted(names[3:5])
     assert r.json()["localities_remaining"] == 0
     sixth = c.post("/broker/plan/localities", json={"localities": [names[5]]}, headers=h)
     assert sixth.status_code == 422 and sixth.json()["detail"] == "Dealer Starter Plan covers up to 5 localities."
@@ -308,7 +316,7 @@ def test_disabled_locality_cannot_be_newly_selected_but_existing_coverage_stays(
 
     # Existing assignment and plan expiry are preserved.
     plan = c.get("/broker/plan", headers=h).json()
-    assert names[0] in plan["localities"] and len(plan["localities"]) == 3
+    assert names[0] in _bare(plan["localities"]) and len(_bare(plan["localities"])) == 3
     assert _count(session, "SELECT end_date FROM subscriptions WHERE user_id=:u AND status='ACTIVE'", u=uid) == end
     assert c.get("/broker/locations", headers=h).json()["total"] == 3
 
@@ -316,7 +324,7 @@ def test_disabled_locality_cannot_be_newly_selected_but_existing_coverage_stays(
     r = c.post("/broker/plan/localities", json={"localities": [names[3]]}, headers=h)
     assert r.status_code == 422 and r.json()["detail"] == plan_svc.NOT_AVAILABLE
     r = c.post("/broker/plan/localities", json={"localities": [names[3], names[4]]}, headers=h)
-    assert r.status_code == 200 and r.json()["added_localities"] == [names[4]]
+    assert r.status_code == 200 and _bare(r.json()["added_localities"]) == [names[4]]
     assert r.json()["unavailable_localities"] == [names[3]]
     hb, _ = _user(c)
     r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [names[3]]}, headers=hb)
@@ -364,7 +372,7 @@ def test_admin_locality_management_rejects_non_admins(client):
         assert r.status_code == 403 and r.json()["detail"] == "settings.configure_platform permission required"
     # The refused calls changed nothing.
     assert _count(session, "SELECT agent_enabled FROM localities WHERE id=:i", i=loc) == 1
-    assert c.get("/broker/plan", headers=h_agent).json()["localities"] == sorted(names[:3])
+    assert _bare(c.get("/broker/plan", headers=h_agent).json()["localities"]) == sorted(names[:3])
 
 
 def test_admin_changes_are_audited_and_preserve_plan(client):
@@ -394,10 +402,11 @@ def test_admin_changes_are_audited_and_preserve_plan(client):
 
     # Assign under the plan limit: audited, no payment, same expiry.
     r = c.post(f"/admin/agents/{uid}/localities", json={"localities": [names[3]]}, headers=ha)
-    assert r.status_code == 200 and r.json()["added_localities"] == [names[3]]
+    assert r.status_code == 200 and _bare(r.json()["added_localities"]) == [names[3]]
     assert r.json()["plan"]["localities_remaining"] == 1 and len(r.json()["coverage"]) == 4
     uid_a, before, after = _audits(session, "AGENT_LOCALITY_ASSIGNED")[-1]
-    assert uid_a == admin_id and after == {"agent_user_id": uid, "added": [names[3]], "plan_code": "RESTAMP_AGENT_STARTER"}
+    assert uid_a == admin_id and {**after, "added": _bare(after["added"])} == {
+        "agent_user_id": uid, "added": [names[3]], "plan_code": "RESTAMP_AGENT_STARTER"}
     assert c.post(f"/admin/agents/{uid}/localities", json={"localities": names[4:5] + names[:1]},
                   headers=ha).json()["plan"]["localities_remaining"] == 0
     # Plan full (5/5): admins can't exceed it either; nothing is written.
@@ -405,11 +414,11 @@ def test_admin_changes_are_audited_and_preserve_plan(client):
     assert over.status_code == 422 and over.json()["detail"] == "Dealer Starter Plan covers up to 5 localities."
     # Already-covered names are skipped, never duplicated.
     again = c.post(f"/admin/agents/{uid}/localities", json={"localities": [names[2].upper()]}, headers=ha)
-    assert again.status_code == 200 and again.json()["added_localities"] == []
+    assert again.status_code == 200 and _bare(again.json()["added_localities"]) == []
     assert len(_audits(session, "AGENT_LOCALITY_ASSIGNED")) == 2  # only the two real additions
     # Revoke one: grant gone, history kept as REVOKED, plan untouched, slot freed.
     assert c.delete(f"/admin/agents/{uid}/localities/{loc[names[1]]}", headers=ha).status_code == 204
-    assert names[1] not in c.get("/broker/plan", headers=h).json()["localities"]
+    assert names[1] not in _bare(c.get("/broker/plan", headers=h).json()["localities"])
     assert _count(session, "SELECT COUNT(*) FROM broker_postcode_access_history WHERE broker_user_id=:u "
                            "AND status='REVOKED' AND revoked_by=:a", u=uid, a=admin_id) == 1
     uid_r, before, after = _audits(session, "AGENT_LOCALITY_REVOKED")[-1]
@@ -453,6 +462,8 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
         names = [f"Racepet {run} {chr(65 + i)}" for i in range(6)]
         loc_svc.load_master(setup, [loc_svc.MasterRow(n, p) for n, p in zip(names, pins)])
         created["pins"] = pins
+        # Published master PIN groups (grant gate); removed again in finally.
+        register_master_groups_for_localities(setup, names)
         setup.execute(text("INSERT INTO users (display_name) VALUES ('Race Agent')"))
         uid = setup.execute(text("SELECT LAST_INSERT_ID()")).scalar()
         created["user"] = uid
@@ -514,6 +525,8 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
         if created["pins"]:
             loc_ids = [r[0] for r in setup.execute(
                 text("SELECT locality_id FROM postcodes WHERE pincode IN :p"), {"p": tuple(created["pins"])})]
+            setup.execute(text("DELETE FROM agent_location_groups WHERE pincode IN :p"), {"p": tuple(created["pins"])})
+            setup.execute(text("DELETE FROM location_master_records WHERE pincode IN :p"), {"p": tuple(created["pins"])})
             setup.execute(text("DELETE FROM postcodes WHERE pincode IN :p"), {"p": tuple(created["pins"])})
             if loc_ids:
                 vil = [r[0] for r in setup.execute(text("SELECT village_id FROM localities WHERE id IN :l"),
@@ -663,4 +676,4 @@ def test_approved_pincodes_work_for_loader_owners_and_agents(client):
     names = _unique_places(session, 2)
     h, _ = _starter(c, session, names, chosen=2)
     added = c.post("/broker/plan/localities", json={"localities": [name.lower()]}, headers=h)
-    assert added.status_code == 200 and added.json()["added_localities"] == [name]
+    assert added.status_code == 200 and _bare(added.json()["added_localities"]) == [name]

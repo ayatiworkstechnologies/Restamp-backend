@@ -22,7 +22,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.routers import reva as reva_router
 from app.services import payments as payments_svc
-from tests.conftest import make_postcode
+from tests.conftest import make_postcode, register_master_group
 from tests.test_payments import (  # noqa: F401  (fixtures are used by name)
     _captured_payload,
     _checkout,
@@ -46,6 +46,7 @@ def _payment_count(session, user_id):
 
 def _locality(session, tag):
     pid = make_postcode(session, tag=f"-{tag}{uuid.uuid4().hex[:6]}")
+    register_master_group(session, pid)
     return session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"), {"p": pid}
     ).scalar()

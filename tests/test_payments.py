@@ -26,7 +26,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.services import payments as payments_svc
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import auth_header, make_postcode, register_master_group, register_phone
 
 KEY_ID = "rzp_test_KEYID12345678"
 KEY_SECRET = "test_key_secret_0123456789abcdef"
@@ -242,6 +242,7 @@ def test_checkout_agent_validates_localities_before_the_order(client, razorpay, 
     name = session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
     ), {"p": pid}).scalar()
+    register_master_group(session, pid, name)
     r = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name])
     assert r.status_code == 200, r.text
     body = r.json()
@@ -484,6 +485,7 @@ def test_webhook_alone_activates_an_agent_plan_from_notes(client, razorpay, fake
     name = session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
     ), {"p": pid}).scalar()
+    register_master_group(session, pid, name)
     checkout = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name]).json()
     order_id = checkout["razorpay_order_id"]
     notes = fake_rzp.orders[order_id]["notes"]
@@ -512,6 +514,7 @@ def test_webhook_activation_failure_is_recorded_and_recoverable(client, razorpay
     name = session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
     ), {"p": pid}).scalar()
+    register_master_group(session, pid, name)
     checkout = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name]).json()
     order_id = checkout["razorpay_order_id"]
     notes = fake_rzp.orders[order_id]["notes"]

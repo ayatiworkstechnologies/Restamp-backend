@@ -11,18 +11,25 @@
 - Upgrading to a paid plan replaces the trial and its area limit.
 Rollback-isolated.
 """
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import bindparam, text
 
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import auth_header, make_postcode, register_master_group, register_phone
 from tests.test_owner_leads import owner_header
 
 _n = {"i": 0}
 FUTURE = (datetime.now(timezone.utc) + timedelta(days=3)).replace(microsecond=0).isoformat()
 AREA_CODE = "AGENT_AREA_NOT_IN_PLAN"
 
+
+
+def _bare(labels):
+    """PIN-group labels ("Name - 600204") -> locality names; the PIN-group
+    contract appends the PIN, these tests compare which places are covered."""
+    return [re.sub(r" - \d{6}$", "", str(x)) for x in labels]
 
 def _phone():
     _n["i"] += 1
@@ -34,6 +41,7 @@ def _area(session):
     pid = make_postcode(session, tag=f"TR{uuid.uuid4().hex[:6]}")
     name = session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"), {"p": pid}).scalar()
+    register_master_group(session, pid, name)
     return name, pid
 
 
@@ -89,14 +97,14 @@ def test_trial_starts_with_one_area_and_survives_relogin(client):
     s = _setup(c, session)
     plan = s["start"]
     assert plan["has_plan"] is True and plan["is_trial"] is True and plan["plan_id"] == "agent-trial"
-    assert plan["locality_limit"] == 1 and plan["localities"] == [s["a"]] and plan["valid_until"] is None
+    assert plan["locality_limit"] == 1 and _bare(plan["localities"]) == [s["a"]] and plan["valid_until"] is None
     assert c.get("/users/me/role", headers=s["h"]).json()["role"] == "BROKER"
     pay = session.execute(text("SELECT provider, amount_paise FROM payments WHERE user_id=:u"), {"u": s["uid"]}).fetchall()
     assert [tuple(p) for p in pay] == [("FREE_TRIAL", 0)]  # records the activation; no money
     # A new login for the same account keeps the area (server-saved).
     h2 = auth_header(register_phone(c, s["phone"])["access_token"])
     again = c.get("/broker/plan", headers=h2).json()
-    assert again["is_trial"] is True and again["localities"] == [s["a"]]
+    assert again["is_trial"] is True and _bare(again["localities"]) == [s["a"]]
 
 
 def test_trial_cannot_be_restarted_or_widened(client):
@@ -106,11 +114,11 @@ def test_trial_cannot_be_restarted_or_widened(client):
     assert r.status_code == 409  # no hopping to another area
     r = c.post("/broker/plan/localities", json={"localities": [s["b"]]}, headers=s["h"])
     assert r.status_code == 422 and r.json()["detail"] == "Dealer Free Trial covers up to 1 localities."
-    assert c.get("/broker/plan", headers=s["h"]).json()["localities"] == [s["a"]]
+    assert _bare(c.get("/broker/plan", headers=s["h"]).json()["localities"]) == [s["a"]]
     # Upgrading replaces the trial; the trial can never be started again.
     up = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [s["a"], s["b"]]}, headers=s["h"])
     assert up.status_code == 200 and up.json()["is_trial"] is False
-    assert sorted(up.json()["localities"]) == sorted([s["a"], s["b"]])
+    assert sorted(_bare(up.json()["localities"])) == sorted([s["a"], s["b"]])
     session.execute(text("UPDATE subscriptions SET end_date=:e WHERE user_id=:u AND status='ACTIVE'"),
                     {"e": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1), "u": s["uid"]})
     session.flush()
@@ -249,7 +257,7 @@ def test_area_covers_postcodes_added_to_the_locality_after_the_trial_started(cli
     assert _area_refused(c.get(f"/broker/listings/{s['b_ids'][0]}", headers=s["h"]))
     # The plan still counts ONE locality; the grant rows are unchanged.
     plan = c.get("/broker/plan", headers=s["h"]).json()
-    assert plan["localities"] == [s["a"]] and plan["locality_limit"] == 1
+    assert _bare(plan["localities"]) == [s["a"]] and plan["locality_limit"] == 1
 
 
 def test_bhk_budget_and_search_filters_stay_inside_the_area(client):
@@ -289,7 +297,7 @@ def test_alias_of_the_trial_area_maps_to_the_canonical_locality(client, monkeypa
     monkeypatch.setattr(settings, "AREA_SEEDING_ENABLED", True)  # aliases are paused by default
     h, _, _ = _user(c)
     r = c.post("/broker/trial", json={"locality": alias}, headers=h)
-    assert r.status_code == 200 and r.json()["localities"] == [name]
+    assert r.status_code == 200 and _bare(r.json()["localities"]) == [name]
     assert _ids(c.get("/broker/listings", params={"page_size": 100}, headers=h)) == set(ids)
 
 
@@ -302,6 +310,6 @@ def test_agent_switched_to_buyer_mode_must_return_to_agent_mode_to_browse(client
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=s["h"]).status_code == 200
     r = c.get("/broker/listings", headers=s["h"])
     assert r.status_code == 403 and r.json()["detail"] == "BROKER role required"
-    assert c.get("/broker/plan", headers=s["h"]).json()["localities"] == [s["a"]]  # plan still readable
+    assert _bare(c.get("/broker/plan", headers=s["h"]).json()["localities"]) == [s["a"]]  # plan still readable
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=s["h"]).status_code == 200
     assert _ids(c.get("/broker/listings", params={"page_size": 100}, headers=s["h"])) == set(s["a_ids"])

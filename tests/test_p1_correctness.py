@@ -340,13 +340,11 @@ def test_chain_race_adopts_winner_levels(client):
     taken. Our inserts then fail on the live unique keys. The call must
     always get PAST city/district/taluk/village (their only sane outcome is
     adoption via the savepoint + FOR UPDATE refetch: re-inserting is
-    impossible) and surface the conflict only at the Postcode stage, where
-    the approved strictness re-raises because the winner's postcode row
-    belongs to the winner's — different — locality row.
-
-    Asserting the duplicate-key target ('postcodes.pincode') proves every
-    earlier level was adopted: a non-adopted level would have raised with
-    its own key ('cities.name', 'districts.uk_city_name', ...) instead.
+    impossible). Current Owner rule (Google Maps / pan-India): a NON-master
+    PIN has ONE postcodes row whatever the locality (the owner's real
+    locality is stored on the listing), so the Postcode stage ADOPTS the
+    winner's row too instead of re-raising (the old strict expectation is
+    obsolete; master PINs keep locality-scoped lookups).
     """
     c, session = client
     tag = _tag()
@@ -361,12 +359,16 @@ def test_chain_race_adopts_winner_levels(client):
         b = SessionLocal()
         ids = _b_build_chain(b, city_name, dist_name, loc_name, pin)
 
-        with pytest.raises(Exception) as err:  # noqa: B017 - MySQL dup-key error
-            owner_listings._find_or_create_postcode(
-                session, city_name, dist_name, loc_name, pin
-            )
-        assert not isinstance(err.value, HTTPException), err.value
-        assert "'postcodes.pincode'" in str(err.value), str(err.value)
+        got = owner_listings._find_or_create_postcode(
+            session, city_name, dist_name, loc_name, pin
+        )
+        # Every unique-keyed level and the PIN's postcode row are adopted.
+        assert got == ids["p"]
+        # Read from the competitor session: this session's consistent
+        # snapshot predates the winner's commit.
+        assert b.execute(
+            sql_text("SELECT COUNT(*) FROM postcodes WHERE pincode = :p"), {"p": pin}
+        ).scalar_one() == 1
 
         # The loser's own (uncommitted) locality row exists — the documented
         # residual: locality has no unique key, so it created its own row
@@ -380,8 +382,10 @@ def test_chain_race_adopts_winner_levels(client):
 
 
 def test_chain_race_postcode_cross_locality_keeps_strict(client):
-    """Different-locality postcode race: pincode claimed by another chain
-    re-raises (no global-pincode adoption) — reviewed plan deviation."""
+    """Different-locality postcode race on a NON-master PIN: the PIN's single
+    postcodes row is adopted (Owner pan-India/Google Maps rule: a PIN may be
+    shared by several localities; the listing keeps its own locality text).
+    No orphaned second postcode row is ever created."""
     c, session = client
     tag = _tag()
     pin = _allocate_pincode(session)
@@ -394,12 +398,10 @@ def test_chain_race_postcode_cross_locality_keeps_strict(client):
             b, f"Otherville{tag}", f"OD1{tag}", f"OL1{tag}", pin
         )
 
-        with pytest.raises(Exception) as err:  # noqa: B017 - MySQL dup-key error
-            owner_listings._find_or_create_postcode(
-                session, f"Allenville{tag}", f"AD1{tag}", f"AL1{tag}", pin
-            )
-        assert not isinstance(err.value, HTTPException), err.value
-        assert "'postcodes.pincode'" in str(err.value), str(err.value)
+        got = owner_listings._find_or_create_postcode(
+            session, f"Allenville{tag}", f"AD1{tag}", f"AL1{tag}", pin
+        )
+        assert got == ids["p"]
 
         # Exactly one (the winner's) committed postcode row exists for the
         # pincode; the loser created no orphaned postcode row.

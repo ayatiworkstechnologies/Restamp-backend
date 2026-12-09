@@ -372,14 +372,12 @@ def _master_google_verified_accepts(
     this exact Master `pincode` & state without conflicting with another PIN."""
     if not google_place_id or not entered_key:
         return False
-    if _locality_conflicts_with_other_pin(
-        db,
-        entered_key,
-        pincode,
-        city_name=existing_city_name,
-        state_id=existing_state_id,
-    ):
-        return False
+    # Owner rule: the property's PIN and locality come from Google Maps. A
+    # Google-verified place (postal_code == pincode, locality/sub-locality ==
+    # the entered name, same state/city) is authoritative, so the Dealer Excel
+    # Location Master never vetoes it (no master "conflict" check here). The
+    # master still governs Dealer PIN-group purchases and visibility only.
+    # Unverified (typed) localities on a master PIN stay strict elsewhere.
     verified = places_svc.lookup_verified_place(google_place_id)
     if not verified or verified.get("postal_code") != pincode:
         return False

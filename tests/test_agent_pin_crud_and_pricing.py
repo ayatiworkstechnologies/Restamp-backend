@@ -92,7 +92,8 @@ def test_single_and_multiple_localities_display_format(master):
         "Ambattur Bazaar, Ambattur H O, Ambattur West, Mednambedu, "
         "Orgadam, Prithivipakkam, Vijayalakshmipuram - 600053"
     )
-    assert set(g_multi) == {"id", "pincode", "primary_name", "zone", "localities", "locality_count", "display_name"}
+    # Core PIN-group contract keys (the API may add state/district/coordinates).
+    assert {"id", "pincode", "primary_name", "zone", "localities", "locality_count", "display_name"} <= set(g_multi)
 
 
 # ----------------------------------------------------------- Admin Locality CRUD ---

@@ -24,8 +24,21 @@ from ..services import viewed as viewed_svc
 from ..services import users_roles
 from ..services import agent_plans as agent_plan_svc
 from ..services import rate_limit as rl_svc
+from ..services import brokers as broker_svc
 
 router = APIRouter(prefix="/buyer", tags=["buyer"])
+
+
+def _dealer_scope(db: Session, user_id: int | None) -> list[int] | None:
+    """Postcode ids a caller in Dealer (BROKER) mode may browse, else None.
+
+    Guests and Buyer/Owner-mode accounts keep the unrestricted public catalog
+    (None). A Dealer-mode account sees ONLY postcodes of its active, unexpired
+    purchased PIN groups (brokers.area_postcode_ids, the same server-side rule
+    as /broker/listings); no coverage -> [] -> empty results, never "all"."""
+    if user_id is None or users_roles.get_current_role(db, user_id) != "BROKER":
+        return None
+    return broker_svc.area_postcode_ids(db, user_id)
 
 
 def _agent_area_gate(db: Session, user_id: int, listing_id: int) -> str | None:
@@ -78,13 +91,18 @@ def list_listings(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     count_only: bool = Query(default=False),
+    user_id: int | None = Depends(get_optional_user_id),
 ):
+    """Public catalog for guests and buyers. In Dealer (BROKER) mode the same
+    search is restricted server-side to the dealer's active purchased PIN
+    groups (_dealer_scope), so a direct call cannot widen dealer visibility."""
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     cards, total = listing_svc.search_listings(
         db,
         page=page,
         page_size=0 if count_only else page_size,
+        postcode_ids=_dealer_scope(db, user_id),
         deal=deal,
         property_type=property_type,
         state=state,
@@ -152,11 +170,27 @@ def get_similar(
     listing_id: int,
     db: Session = Depends(get_db),
     limit: int = Query(default=5, ge=1, le=5),
+    user_id: int | None = Depends(get_optional_user_id),
 ):
-    cards = listing_svc.find_similar(db, listing_id, limit=limit)
+    scope = _dealer_scope(db, user_id)
+    cards = listing_svc.find_similar(db, listing_id, limit=limit if scope is None else 100)
     if cards is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    return cards
+    if scope is None:
+        return cards
+    # Dealer mode: only similar listings inside the purchased, active PINs.
+    from ..models import PhysicalProperty, PropertyListing
+
+    allowed = set(scope)
+    ids = [c["listing_id"] for c in cards]
+    in_scope = {
+        int(lid)
+        for lid, pid in db.query(PropertyListing.id, PhysicalProperty.postcode_id)
+        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
+        .filter(PropertyListing.id.in_(ids or [0]))
+        if int(pid) in allowed
+    }
+    return [c for c in cards if c["listing_id"] in in_scope][:limit]
 
 
 @router.post("/listings/{listing_id}/contact", response_model=schemas.ListingContactRevealOut)

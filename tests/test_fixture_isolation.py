@@ -79,13 +79,15 @@ def test_03_make_postcode_distinct_in_range(client):
     assert len(set(pins)) == 3
     for p in pins:
         assert re.fullmatch(r"\d{6}", p), p
-        assert 600001 <= int(p) <= 600118, p
+        # In the Chennai range, or the probed fallback block once the
+        # 112-group Location Master owns the range (conftest._allocate_pincode).
+        assert 600001 <= int(p) <= 600118 or 600201 <= int(p) <= 600999, p
     # Explicit pincode is honored verbatim (caller owns collision
     # responsibility, so probe a free value instead of hardcoding one that
     # history may already occupy).
     wanted = next(
         p
-        for p in (f"{600101 + i}" for i in range(18))
+        for p in [f"{600101 + i}" for i in range(18)] + [str(n) for n in range(600201, 601000)]
         if session.execute(
             text("SELECT id FROM postcodes WHERE pincode=:p"), {"p": p}
         ).fetchone()

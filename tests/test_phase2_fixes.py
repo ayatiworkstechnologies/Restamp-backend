@@ -14,7 +14,7 @@ from tests.conftest import (
     grant_test_posting_plan,
     make_postcode,
 )
-from tests.test_admin import _admin
+from tests.test_admin import _admin, _multi_staff  # noqa: F401  (autouse fixture)
 from tests.test_payments import (  # noqa: F401  (pytest fixtures)
     FakeRazorpay,
     _Resp,

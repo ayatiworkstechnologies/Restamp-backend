@@ -7,15 +7,22 @@ written), already-covered localities are never duplicated, and without an
 active plan the call is refused (the app then uses the purchase flow).
 Rollback-isolated.
 """
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import register_master_group, auth_header, make_postcode, register_phone
 
 _n = {"i": 0}
 
+
+
+def _bare(labels):
+    """PIN-group labels ("Name - 600204") -> locality names; the PIN-group
+    contract appends the PIN, these tests compare which places are covered."""
+    return [re.sub(r" - \d{6}$", "", str(x)) for x in labels]
 
 def _agent(c):
     _n["i"] += 1
@@ -34,6 +41,8 @@ def _places(session, count, names=None):
             text("UPDATE localities SET name=:n WHERE id=(SELECT locality_id FROM postcodes WHERE id=:p)"),
             {"n": name, "p": pid},
         )
+        # PIN-group contract: a grantable locality must be a published master PIN group.
+        register_master_group(session, pid, name)
         out.append((name, pid))
     session.flush()
     return out
@@ -55,7 +64,7 @@ def _starter_with_three(c, session):
     names = [n for n, _ in places]
     r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": names[:3]}, headers=h)
     assert r.status_code == 200, r.text
-    assert r.json()["locality_limit"] == 5 and len(r.json()["localities"]) == 3
+    assert r.json()["locality_limit"] == 5 and len(_bare(r.json()["localities"])) == 3
     return h, uid, names, places
 
 
@@ -64,7 +73,7 @@ def test_status_reports_remaining_allowance(client):
     h, _, names, _ = _starter_with_three(c, session)
     plan = c.get("/broker/plan", headers=h).json()
     assert plan["has_plan"] is True
-    assert sorted(plan["localities"]) == sorted(names[:3])
+    assert sorted(_bare(plan["localities"])) == sorted(names[:3])
     assert plan["localities_remaining"] == 2
 
 
@@ -78,12 +87,12 @@ def test_add_fourth_and_fifth_without_payment(client):
 
     fourth = c.post("/broker/plan/localities", json={"localities": [names[3]]}, headers=h)
     assert fourth.status_code == 200, fourth.text
-    assert fourth.json()["added_localities"] == [names[3]]
-    assert len(fourth.json()["localities"]) == 4 and fourth.json()["localities_remaining"] == 1
+    assert _bare(fourth.json()["added_localities"]) == [names[3]]
+    assert len(_bare(fourth.json()["localities"])) == 4 and fourth.json()["localities_remaining"] == 1
 
     fifth = c.post("/broker/plan/localities", json={"localities": [names[4]]}, headers=h)
     assert fifth.status_code == 200, fifth.text
-    assert sorted(fifth.json()["localities"]) == sorted(names[:5])
+    assert sorted(_bare(fifth.json()["localities"])) == sorted(names[:5])
     assert fifth.json()["localities_remaining"] == 0
     assert fifth.json()["plan_id"] == "agent-starter"
 
@@ -118,7 +127,7 @@ def test_batch_over_the_limit_is_refused_whole(client):
     r = c.post("/broker/plan/localities", json={"localities": names[3:6]}, headers=h)  # 3 + 3 > 5
     assert r.status_code == 422
     assert _count(session, GRANTS, uid) == grants
-    assert len(c.get("/broker/plan", headers=h).json()["localities"]) == 3
+    assert len(_bare(c.get("/broker/plan", headers=h).json()["localities"])) == 3
 
 
 def test_existing_localities_are_kept_and_never_duplicated(client):
@@ -127,13 +136,13 @@ def test_existing_localities_are_kept_and_never_duplicated(client):
     grants, history = _count(session, GRANTS, uid), _count(session, HISTORY, uid)
     # Already covered (any casing): accepted, nothing added, nothing counted.
     again = c.post("/broker/plan/localities", json={"localities": [names[0].upper(), names[1]]}, headers=h)
-    assert again.status_code == 200 and again.json()["added_localities"] == []
+    assert again.status_code == 200 and _bare(again.json()["added_localities"]) == []
     assert _count(session, GRANTS, uid) == grants and _count(session, HISTORY, uid) == history
     assert again.json()["localities_remaining"] == 2
     # Mixed: the covered one is skipped, the new one is added once.
     mixed = c.post("/broker/plan/localities", json={"localities": [names[0], names[3], names[3]]}, headers=h)
-    assert mixed.status_code == 200 and mixed.json()["added_localities"] == [names[3]]
-    assert sorted(mixed.json()["localities"]) == sorted(names[:4])
+    assert mixed.status_code == 200 and _bare(mixed.json()["added_localities"]) == [names[3]]
+    assert sorted(_bare(mixed.json()["localities"])) == sorted(names[:4])
     assert _count(session, GRANTS, uid) == grants + 1
 
 
@@ -177,7 +186,7 @@ def test_agents_are_isolated(client):
     before = _count(session, GRANTS, uid)
     assert c.post("/broker/plan/localities", json={"localities": [other_names[1]]}, headers=other_h).status_code == 200
     assert _count(session, GRANTS, uid) == before
-    assert sorted(c.get("/broker/plan", headers=h).json()["localities"]) == sorted(names[:3])
+    assert sorted(_bare(c.get("/broker/plan", headers=h).json()["localities"])) == sorted(names[:3])
 
 
 def test_spelling_variants_resolve_to_the_same_locality(client):
@@ -186,8 +195,8 @@ def test_spelling_variants_resolve_to_the_same_locality(client):
     run = uuid.uuid4().hex[:5].upper()
     places = _places(session, 1, names=[f"Q{run} Nagar"])
     r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [f"Q{run}. Nagar"]}, headers=h)
-    assert r.status_code == 200 and r.json()["localities"] == [places[0][0]]
+    assert r.status_code == 200 and _bare(r.json()["localities"]) == [places[0][0]]
     # Re-adding it under another spelling is a duplicate, not a new locality.
     again = c.post("/broker/plan/localities", json={"localities": [f"q{run}nagar"]}, headers=h)
-    assert again.status_code == 200 and again.json()["added_localities"] == []
+    assert again.status_code == 200 and _bare(again.json()["added_localities"]) == []
     assert again.json()["localities_remaining"] == 4

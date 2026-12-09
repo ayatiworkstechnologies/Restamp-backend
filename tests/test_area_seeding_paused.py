@@ -11,6 +11,7 @@ production. While paused:
 Still active: the owner-entered-pincode fix and agent add-locations.
 Rollback-isolated.
 """
+import re
 import importlib.util
 import os
 import uuid
@@ -19,7 +20,7 @@ from sqlalchemy import text
 
 from app import config, schemas
 from app.services import localities as loc_svc
-from tests.conftest import grant_test_posting_plan, auth_header, fresh_pincode, register_phone, mint_admin_headers
+from tests.conftest import register_master_groups_for_localities, grant_test_posting_plan, auth_header, fresh_pincode, register_phone, mint_admin_headers
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _n = {"i": 0}
@@ -112,6 +113,9 @@ def test_owner_pincode_fix_and_agent_add_locations_stay_active(client):
     name, pin, other = f"Activepet {run}", fresh_pincode(c), f"Otherpet {run}"
     loc_svc.load_master(session, [loc_svc.MasterRow(name, pin), loc_svc.MasterRow(other, fresh_pincode(c))])
     session.flush()
+    # Both PINs become published master PIN groups (Dealer grant gate); a
+    # typed, non-Google locality on a master PIN stays strict (422 below).
+    register_master_groups_for_localities(session, [name, other])
     body = {"title": "Flat", "transaction_type": "RENT", "property_type": "APARTMENT",
             "price_rupees": 20000, "city": "Chennai"}
     assert c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "locality": other, "pincode": pin}, headers=ho).status_code == 422
@@ -121,4 +125,4 @@ def test_owner_pincode_fix_and_agent_add_locations_stay_active(client):
     ha, _ = _user(c)
     assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [name]}, headers=ha).status_code == 200
     r = c.post("/broker/plan/localities", json={"localities": [other.lower()]}, headers=ha)
-    assert r.status_code == 200 and r.json()["added_localities"] == [other]
+    assert r.status_code == 200 and [re.sub(r" - \d{6}$", "", x) for x in r.json()["added_localities"]] == [other]
