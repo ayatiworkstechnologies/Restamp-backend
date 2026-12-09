@@ -310,6 +310,8 @@ def create_app() -> FastAPI:
             ("/chat", settings.CHAT_MAX_BODY_BYTES),
             ("/transcribe", settings.TRANSCRIBE_MAX_BODY_BYTES),
             ("/payments/webhook", 65_536),
+            ("/payments/cca-avenue/webhook", 65_536),
+            ("/payments/cca-avenue/callback", 65_536),
         )
         for prefix, limit in limits:
             if path == prefix or path.startswith(prefix + "/"):

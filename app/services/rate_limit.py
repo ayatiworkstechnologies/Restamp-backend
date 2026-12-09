@@ -262,6 +262,17 @@ def comm_limit(db: Session, endpoint: str, user_id: int, request: Request) -> No
     _apply_limits(db, "comm", endpoint, COMM_POLICY, user_id, request)
 
 
+def webhook_limit(db: Session, endpoint: str, request: Request, *, rpm: int | None = None) -> None:
+    """Per-IP fixed-window rate limit for public webhook/callback endpoints."""
+    if settings.COMM_RATE_LIMITS_DISABLED and not is_production():
+        return
+    cap = rpm if rpm is not None else settings.CCAVENUE_WEBHOOK_RPM_PER_IP
+    if cap <= 0:
+        return
+    limits = (Limit("ip:1m", cap, 60), Limit("ip:1h", cap * 10, 3600))
+    check_and_hit(db, f"webhook:{endpoint}:ip:{ip_bucket_id(request)}", limits)
+
+
 def _apply_limits(db: Session, prefix: str, endpoint: str, policy: dict, user_id: int, request: Request) -> None:
     if settings.COMM_RATE_LIMITS_DISABLED and not is_production():
         return  # local test suite only; production always enforces the limits

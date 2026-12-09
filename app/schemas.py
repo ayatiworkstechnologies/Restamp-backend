@@ -2366,6 +2366,41 @@ class PaymentCheckoutOut(BaseModel):
     area_ids: list[int] | None = None  # Dealer area checkouts
 
 
+class CCAvenueCheckoutOut(BaseModel):
+    payment_id: int
+    provider: Literal["cca_avenue"]
+    transaction_url: str
+    access_code: str
+    enc_request: str
+    order_id: str
+    amount_paise: int
+    currency: str
+    plan: PaymentCheckoutPlanOut
+    unmatched_localities: list[str] | None = None
+    unavailable_localities: list[str] | None = None
+
+
+class CCAvenueVerifyIn(BaseModel):
+    enc_resp: str = Field(min_length=1, max_length=32768)
+
+
+class CCAvenueCallbackOut(BaseModel):
+    payment_id: int
+    order_id: str
+    status: Literal["INITIATED", "SUCCESS", "FAILED"]
+
+
+class CCAvenueStatusOut(BaseModel):
+    payment_id: int
+    order_id: str
+    status: Literal["INITIATED", "SUCCESS", "FAILED"]
+    activated: bool
+    transaction_id: str | None = None
+    amount_paise: int
+    currency: str
+    plan_code: str | None = None
+
+
 class PaymentVerifyOut(BaseModel):
     """Activation result. The plan-status fields differ between buyer and
     agent plans (services/buyer_plans.status_for, agent_plans.status_for), so

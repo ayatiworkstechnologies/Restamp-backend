@@ -428,6 +428,25 @@ class Settings:
     RAZORPAY_WEBHOOK_SECRET: str = _get("RAZORPAY_WEBHOOK_SECRET", "")
     RAZORPAY_TIMEOUT_SECONDS: int = _get_int("RESTAMP_RAZORPAY_TIMEOUT_SECONDS", 15)
 
+    # Payments (CCAvenue — Phase 1 foundation; independent of Razorpay).
+    # Credentials are read ONLY from the server environment — never hardcoded,
+    # never logged, never returned in API responses. Disabled by default
+    # (CCAVENUE_ENABLED != "1") and sandboxed by default (CCAVENUE_SANDBOX != "0").
+    CCAVENUE_ENABLED: bool = _get("CCAVENUE_ENABLED", "0") == "1"
+    CCAVENUE_SANDBOX: bool = _get("CCAVENUE_SANDBOX", "1").strip() != "0"
+    CCAVENUE_MERCHANT_ID: str = _get("CCAVENUE_MERCHANT_ID", "").strip()
+    CCAVENUE_ACCESS_CODE: str = _get("CCAVENUE_ACCESS_CODE", "").strip()
+    CCAVENUE_WORKING_KEY: str = _get("CCAVENUE_WORKING_KEY", "").strip()
+    CCAVENUE_REDIRECT_URL: str = _get("CCAVENUE_REDIRECT_URL", "").strip()
+    CCAVENUE_CANCEL_URL: str = _get("CCAVENUE_CANCEL_URL", "").strip()
+    CCAVENUE_TRANSACTION_URL: str = _get("CCAVENUE_TRANSACTION_URL", "").strip()
+    CCAVENUE_STATUS_API_URL: str = _get("CCAVENUE_STATUS_API_URL", "").strip()
+    CCAVENUE_API_VERSION: str = _get("CCAVENUE_API_VERSION", "1.2").strip() or "1.2"
+    CCAVENUE_TIMEOUT_SECONDS: int = _get_int("CCAVENUE_TIMEOUT_SECONDS", 15)
+    CCAVENUE_RETURN_ALLOWLIST: str = _get("CCAVENUE_RETURN_ALLOWLIST", "").strip()
+    CCAVENUE_DEFAULT_RETURN_URL: str = _get("CCAVENUE_DEFAULT_RETURN_URL", "").strip()
+    CCAVENUE_WEBHOOK_RPM_PER_IP: int = _get_int("CCAVENUE_WEBHOOK_RPM_PER_IP", 60)
+
 
 settings = Settings()
 
@@ -1201,6 +1220,15 @@ def validate_security_config() -> None:
         _log.warning(
             "RESTAMP_DEV_MEDIA_URL_PREFIXES is set but ignored in production; "
             "listing photo URLs must be approved Cloudinary URLs."
+        )
+    if settings.CCAVENUE_ENABLED and not (
+        (settings.CCAVENUE_MERCHANT_ID or "").strip()
+        and (settings.CCAVENUE_ACCESS_CODE or "").strip()
+        and (settings.CCAVENUE_WORKING_KEY or "").strip()
+    ):
+        _log.warning(
+            "CCAVENUE_ENABLED=1 but CCAVENUE_MERCHANT_ID, CCAVENUE_ACCESS_CODE, "
+            "or CCAVENUE_WORKING_KEY is missing; CCAvenue remains unavailable."
         )
 
 
