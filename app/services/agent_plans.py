@@ -55,6 +55,7 @@ from ..models import (
     AuditLog,
     BrokerPostcodeAccessCurrent,
     BrokerPostcodeAccessHistory,
+    DealerAreaSubscription,
     DealerPinSubscription,
     Locality,
     Payment,
@@ -199,7 +200,11 @@ def _active(db: Session, user_id: int):
     for sub, plan_row in rows:
         if plan_row.code in PIN_PLAN_CODES:
             if has_active_pins is None:
-                has_active_pins = bool(_active_pin_subscriptions_map(db, user_id, now=now))
+                # Legacy per-PIN rows and (q3r4s5t6u7v8) per-area rows both
+                # keep a per-unit Dealer plan active.
+                from . import brokers as _brokers
+
+                has_active_pins = bool(_brokers.active_dealer_pin_subscriptions(db, user_id, now=now))
             if not has_active_pins:
                 continue
         return sub, _from_row(plan_row, sub)
@@ -634,6 +639,17 @@ def _resolve_choice(
         )
     _refuse_when_nothing_usable(ok, unavailable)
     postcode_ids = sorted({pid for r in ok for pid in r.postcode_ids})
+    # p2q3r4s5t6u7: the legacy locality-name path must obey the same
+    # district coverage gate as PIN groups. A PIN is grantable only if it is
+    # a published Agent Location Master group in a LIVE district.
+    from . import location_master as lm_svc
+
+    by_pc = lm_svc.groups_for_postcodes(db, postcode_ids)
+    live_groups, _unknown = lm_svc.resolve_group_ids(db, [int(g.id) for g in by_pc.values()])
+    live_pcs = {int(g.postcode_id) for g in live_groups if g.postcode_id is not None}
+    postcode_ids = [p for p in postcode_ids if p in live_pcs]
+    if not postcode_ids:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
     kept = [p for p in postcode_ids if p in existing]
     extra = set(_slots(db, [p for p in postcode_ids if p not in existing])) - set(_slots(db, kept))
     _check_limit(db, plan, kept, extra, "localities")
@@ -822,8 +838,9 @@ def subscribe_simulated(
     group_ids=None,
     *,
     duration_days: int | None = None,
+    area_ids=None,
 ) -> dict:
-    """Activate an agent plan for the chosen localities. PAYMENT IS SIMULATED.
+    """Activate an agent plan for the chosen PIN-code groups. PAYMENT IS SIMULATED.
     Development environments only: refused (403) in production/staging."""
     from .buyer_plans import require_simulated_purchase_allowed
     from . import agent_pricing
@@ -832,6 +849,11 @@ def subscribe_simulated(
     plan = resolve_pin_plan(key, duration_days)
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if area_ids:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
+        )
 
     pin_groups = None
     if plan.code in PIN_PLAN_CODES:
@@ -902,8 +924,10 @@ def bypass_purchase_pins(
     group_ids,
     *,
     idempotency_key: str | None = None,
+    area_ids=None,
 ) -> dict:
     """TEMPORARY payment bypass for Dealer per-PIN plans (no gateway).
+    Buys PIN-code groups (``group_ids``); ``area_ids`` are deprecated (410 Gone).
 
     The same server rules as a real checkout + verify, minus the money:
     - only while config.payment_bypass_enabled() (never in production);
@@ -923,6 +947,14 @@ def bypass_purchase_pins(
     from . import agent_pricing
     from . import subscriptions as sub_svc
 
+    # Deprecated area payloads (alone or mixed with group_ids) are refused
+    # first, so neither an idempotent replay nor a partial PIN purchase can
+    # slip through a request that still carries area_ids.
+    if area_ids:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
+        )
     provider, source = sub_svc.resolve_demo_or_bypass_mode(db, user_id)
     if duration_days not in (30, 60):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="duration_days must be 30 or 60")
@@ -949,41 +981,45 @@ def bypass_purchase_pins(
     groups = _resolve_pin_groups_strict(db, group_ids)
     ensure_pin_groups_purchasable(db, user_id, groups)
     pin_count = len(groups)
-    unit_price_paise, amount_paise = agent_pricing.calculate_total(db, plan.duration_days, pin_count)
-    row = _plan_row(db, plan)
-    now = _now()
-    demo_pay_id, demo_order_id = (
+    unit_p, total_p = agent_pricing.calculate_total(db, plan.duration_days, pin_count)
+    postcode_ids = _materialize(db, groups)
+    now_p = _now()
+    demo_pay, demo_order = (
         sub_svc.generate_demo_payment_ref() if provider == sub_svc.DEMO_PROVIDER else (None, None)
     )
-    payment = Payment(
-        user_id=user_id,
-        provider=provider,
-        provider_payment_id=demo_pay_id,
-        provider_order_id=demo_order_id,
-        amount_paise=amount_paise,
-        currency="INR",
-        status="INITIATED",
-        plan_id=row.id,
+    pay_p = Payment(
+        user_id=user_id, provider=provider, provider_payment_id=demo_pay, provider_order_id=demo_order,
+        amount_paise=total_p, currency="INR", status="INITIATED", plan_id=_plan_row(db, plan).id,
         idempotency_key=scoped_key or uuid.uuid4().hex,
     )
-    db.add(payment)
+    db.add(pay_p)
     db.flush()
     _activate(
         db,
         user_id,
         plan,
-        _materialize(db, groups),
-        payment.id,
-        now,
+        postcode_ids,
+        pay_p.id,
+        now_p,
         duration_days=plan.duration_days,
         pin_count=pin_count,
-        unit_price_paise=unit_price_paise,
-        total_price_paise=amount_paise,
+        unit_price_paise=unit_p,
+        total_price_paise=total_p,
         source=source,
         pin_groups=groups,
     )
-    sub = db.query(Subscription).filter(Subscription.payment_id == payment.id).one()
-    return _pin_purchase_result(db, user_id, payment, sub, already_active=False)
+    sub_p = db.query(Subscription).filter(Subscription.payment_id == pay_p.id).one()
+    from . import email as email_svc
+
+    email_svc.enqueue_transactional(
+        db,
+        user_id=user_id,
+        template="SUBSCRIPTION_CONFIRMED",
+        dedupe_key=f"sub:{sub_p.id}:confirmed",
+        message=f"Your RESTAMP Dealer plan ({plan.name}) for {pin_count} PIN code(s) is now active.",
+        target_kind="ACCOUNT",
+    )
+    return _pin_purchase_result(db, user_id, pay_p, sub_p, already_active=False)
 
 
 def _pin_purchase_result(db: Session, user_id: int, payment, sub, *, already_active: bool) -> dict:
@@ -996,6 +1032,14 @@ def _pin_purchase_result(db: Session, user_id: int, payment, sub, *, already_act
         .order_by(DealerPinSubscription.pincode)
         .all()
     )
+    area_rows = (
+        db.query(DealerAreaSubscription)
+        .filter(DealerAreaSubscription.subscription_id == sub.id)
+        .order_by(DealerAreaSubscription.area_name)
+        .all()
+    )
+    if area_rows:
+        rows = area_rows
     result = status_for(db, user_id)
     is_demo = payment.provider == sub_svc.DEMO_PROVIDER
     result.update({
@@ -1015,6 +1059,8 @@ def _pin_purchase_result(db: Session, user_id: int, payment, sub, *, already_act
             "expires_at": sub.end_date,
             "group_ids": [int(r.group_id) for r in rows],
             "pincodes": [r.pincode for r in rows],
+            "area_ids": [int(r.record_id) for r in area_rows],
+            "areas": [r.area_name for r in area_rows],
         },
     })
     return result
@@ -1345,17 +1391,26 @@ def admin_coverage(db: Session, agent_id: int) -> dict:
     return {"user_id": agent_id, "plan": plan, "coverage": coverage}
 
 
-def start_trial(db: Session, user_id: int, locality: str, group_id: int | None = None) -> dict:
+def start_trial(
+    db: Session,
+    user_id: int,
+    locality: str,
+    group_id: int | None = None,
+    *,
+    area_id: int | None = None,
+) -> dict:
     """Start the agent free trial with ONE area (no payment, no expiry).
 
     Once per account: refused (409) while any agent plan is active and once a
     trial was ever started, so an agent cannot hop between areas by starting
-    trials again; a second area needs a paid plan. The area must resolve to a
-    served, agent-enabled locality (422 otherwise). The subscription row needs
-    a payment row, so a zero-amount provider="FREE_TRIAL" payment records the
-    activation (no money). Coverage = that area's postcodes, no expiry; the
-    account's role becomes BROKER."""
+    trials again; a second area needs a paid plan. PIN-group trials
+    (group_id) are deprecated (410 Gone); use area_id."""
     name = (locality or "").strip()
+    if area_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Area-based trials are deprecated; choose a PIN group (group_id) or locality instead.",
+        )
     if not name and not group_id:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Choose an area.")
     capabilities.ensure_compatible(db, user_id, "BROKER")
@@ -1370,11 +1425,10 @@ def start_trial(db: Session, user_id: int, locality: str, group_id: int | None =
     if used is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Free trial already used")
     if group_id:
-        # One Agent Location Master PIN group = the trial's one area.
         groups, _labels, _unknown = _group_choice(db, [group_id])
         if not groups:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
-        postcode_ids = _materialize(db, groups)  # one area; a trial has no other limit
+        postcode_ids = _materialize(db, groups)
     else:
         ok, unmatched, unavailable = _split(locality_svc.resolve(db, [name]))
         _refuse_when_nothing_usable(ok, unavailable)

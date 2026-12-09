@@ -53,6 +53,7 @@ PropType = Literal[
     "AGRICULTURAL_LAND",
 ]
 ConstructionStatus = Literal["READY_TO_MOVE", "UNDER_CONSTRUCTION", "NEW_LAUNCH"]
+FurnishingType = Literal["FURNISHED", "SEMI_FURNISHED", "UNFURNISHED"]
 Sort = Literal["relevance", "price_asc", "price_desc", "area_asc", "area_desc"]
 
 
@@ -72,6 +73,7 @@ def list_listings(
     max_price_paise: int | None = Query(default=None, ge=0),
     q: str | None = Query(default=None, max_length=255),
     construction_status: ConstructionStatus | None = Query(default=None),
+    furnishing: FurnishingType | None = Query(default=None),
     sort: Sort = Query(default="relevance"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -96,6 +98,7 @@ def list_listings(
         max_price_paise=max_price_paise,
         query=q,
         construction_status=construction_status,
+        furnishing=furnishing,
         sort=sort,
     )
     if count_only:
@@ -315,10 +318,13 @@ def list_buyer_enquiries(
     db: Session = Depends(get_db),
     buyer_id: int = Depends(require_buyer_or_agent),
     status: Literal["NEW", "CONTACTED", "CLOSED"] | None = Query(default=None),
+    has_messages: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
-    items, total = enquiry_svc.list_enquiries(db, buyer_id, page, page_size, status)
+    # has_messages=true: only threads the buyer actually wrote in (excludes the
+    # empty lead a contact reveal creates for the owner). See list_enquiries.
+    items, total = enquiry_svc.list_enquiries(db, buyer_id, page, page_size, status, has_messages)
     return schemas.EnquiriesResponse(items=items, page=page, page_size=page_size, total=total)
 
 

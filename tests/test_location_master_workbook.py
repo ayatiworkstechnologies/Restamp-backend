@@ -84,7 +84,14 @@ def test_invalid_zones_are_refused(zone):
 
 
 def test_valid_input_is_normalised():
-    assert lm.validate_input("  Ambattur   North ", " 600053 ", "North Chennai") == ("Ambattur North", "600053", "North Chennai")
+    assert lm.validate_input("  Ambattur   North ", " 600053 ", "North Chennai") == (
+        "Ambattur North",
+        "600053",
+        "North Chennai",
+        "Tamil Nadu",
+        "Chennai",
+        "Chennai",
+    )
 
 
 # ---------------------------------------------------------------- workbook ---

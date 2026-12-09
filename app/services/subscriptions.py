@@ -527,6 +527,16 @@ def admin_assign(db: Session, admin_id: int, user_id: int, plan_code: str, reaso
            {"plan_code": before[1].code, "subscription_id": before[0].id} if before else None,
            {"plan_code": plan.code, "subscription_id": sub.id, "ended": ended, "reason": reason[:500],
             "end_date": sub.end_date.isoformat() if sub.end_date else None})
+    from . import email as email_svc
+
+    email_svc.enqueue_transactional(
+        db,
+        user_id=user_id,
+        template="SUBSCRIPTION_CONFIRMED",
+        dedupe_key=f"sub:{sub.id}:confirmed",
+        message=f"Your RESTAMP plan ({plan.name}) is now active on your account.",
+        target_kind="ACCOUNT",
+    )
     return _sub_dict(sub, plan, db.get(Payment, sub.payment_id))
 
 
@@ -659,6 +669,16 @@ def bypass_activate(
         )
         extra["demo_mode"] = provider == DEMO_PROVIDER
         extra["transaction_id"] = pay.provider_payment_id
+        from . import email as email_svc
+
+        email_svc.enqueue_transactional(
+            db,
+            user_id=user_id,
+            template="SUBSCRIPTION_CONFIRMED",
+            dedupe_key=f"sub:{sub.id}:confirmed",
+            message=f"Your RESTAMP plan ({plan.name}) is now active on your account.",
+            target_kind="ACCOUNT",
+        )
         return {**_sub_dict(sub, plan, pay), **extra}
 
     if plan.role == "OWNER":
@@ -680,6 +700,16 @@ def bypass_activate(
         provider_order_id=demo_order_id,
     )
     pay = db.get(Payment, sub.payment_id)
+    from . import email as email_svc
+
+    email_svc.enqueue_transactional(
+        db,
+        user_id=user_id,
+        template="SUBSCRIPTION_CONFIRMED",
+        dedupe_key=f"sub:{sub.id}:confirmed",
+        message=f"Your RESTAMP plan ({plan.name}) is now active on your account.",
+        target_kind="ACCOUNT",
+    )
     return {
         **_sub_dict(sub, plan, pay),
         "already_active": False,

@@ -210,7 +210,13 @@ def test_normal_otp_flow_still_authenticates(client):
         "role",
         "profile_completed",
         "available_roles",
+        # First-login payment prompt timestamps (TokenOut, m9n0o1p2q3r4):
+        # nullable datetimes; a brand-new account has seen neither prompt.
+        "owner_payment_prompt_seen_at",
+        "dealer_payment_prompt_seen_at",
     }
+    assert body["owner_payment_prompt_seen_at"] is None
+    assert body["dealer_payment_prompt_seen_at"] is None
     me = c.get(
         "/auth/me", headers={"Authorization": f"Bearer {body['access_token']}"}
     )

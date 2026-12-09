@@ -91,6 +91,19 @@ def set_my_role(
     return schemas.RoleOut(user_id=user.id, role=role)
 
 
+@router.post("/users/me/first-login-complete", response_model=schemas.MeOut)
+def mark_first_login_complete(
+    body: schemas.FirstLoginCompleteIn,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Record first-time payment-page visibility for OWNER or BROKER (one-way, idempotent)."""
+    updated = users_roles.mark_first_login_complete(db, user.id, body.role)
+    db.commit()
+    db.refresh(updated)
+    return users_roles.build_me_out(db, updated)
+
+
 @router.get("/users/me/capabilities", response_model=schemas.CapabilitiesOut)
 def my_capabilities(db: Session = Depends(get_db), user=Depends(get_current_user)):
     """What this account may do, as the backend enforces it (read-only)."""

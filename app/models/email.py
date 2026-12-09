@@ -39,21 +39,25 @@ class EmailVerificationCode(Base):
     __tablename__ = "email_verification_codes"
     id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True)
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
-                     nullable=False)
+                     nullable=True)
+    purpose = Column(String(16), nullable=False, server_default="VERIFY")
     email = Column(String(254), nullable=False)
     code_hash = Column(String(64), nullable=False)
     attempts = Column(Integer, nullable=False, server_default=text("0"))
     expires_at = Column(DateTime, nullable=False)
     used_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False)
-    __table_args__ = (Index("idx_email_codes_user_created", "user_id", "created_at"),)
+    __table_args__ = (
+        Index("idx_email_codes_user_created", "user_id", "created_at"),
+        Index("idx_email_codes_email_purpose_created", "email", "purpose", "created_at"),
+    )
 
 
 class EmailOutbox(Base):
     __tablename__ = "email_outbox"
     id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True)
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
-                     nullable=False)
+                     nullable=True)
     notification_id = Column(mysql.BIGINT(unsigned=True),
                              ForeignKey("notifications.id", ondelete="SET NULL", onupdate="CASCADE"), nullable=True)
     category = Column(Enum("VERIFICATION", "ENQUIRY", "VISIT", "LISTING", "ACCOUNT"), nullable=False)

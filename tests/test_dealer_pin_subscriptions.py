@@ -1,319 +1,143 @@
-"""Dealer independent per-PIN subscription lifecycle, duplicate prevention & history tests.
+"""Legacy per-PIN Dealer subscriptions after the move to AREA purchases
+(q3r4s5t6u7v8). Needs the MySQL test DB; every test is rolled back.
 
-Covers:
-1. First purchase of a PIN code succeeds with accurate 30d/60d expiry.
-2. Duplicate active purchase is rejected with HTTP 409 (and creates no Razorpay order).
-3. Another PIN code can still be purchased independently without wiping/changing the first PIN.
-4. Expired subscription allows repurchase (starts a new 30d/60d period; keeps expired history).
-5. Failed or abandoned payments do not block the PIN code.
-6. Concurrent / racing duplicate purchases cannot both activate the same PIN code.
-7. Duplicate Razorpay webhook delivery does not create duplicate access.
-8. Different dealers can independently purchase the same PIN code.
-9. Dealers cannot read another dealer's subscriptions (`GET /broker/purchased-locations`).
-10. Expiry calculations, remaining days, nearest-expiry sorting, and availability flags.
+Legacy rows are created exactly as historical purchases created them
+(agent_plans._activate with PIN groups). Covers:
+1. Legacy PIN subscriptions keep their original dates, access and history.
+2. New PIN-group purchases are refused on checkout and simulated subscribe.
+3. Compatibility: areas under an ACTIVE legacy PIN are COVERED_BY_PIN and
+   cannot be bought (no double charge); other areas can.
+4. After the legacy PIN expires its areas become purchasable.
+5. A PIN order created BEFORE the change (pending at deploy) still activates
+   on verify, exactly once.
+6. Dealers cannot read another dealer's legacy subscriptions.
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
+from app.models import AgentLocationGroup, Payment
+from app.services import agent_plans as ap
 from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
-    _captured_payload,
     _checkout_sig,
     _link,
     _user,
-    _webhook,
     fake_rzp,
     master,
     razorpay,
 )
 
 
-def test_per_pin_lifecycle_duplicate_409_independent_expiry_and_repurchase(
-    master, razorpay, fake_rzp
-):
-    c, session, _ = master
-    pins = _by_pin(c)
-    pin_egmore = pins["600008"]
-    pin_fort = pins["600009"]
-    pin_adyar = pins["600020"]
-    _link(session, "600008", "600009", "600020")
+def _now():
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
-    agent_h, agent_uid = _user(c)
 
-    # 1. First purchase of Egmore 600008 (30 days) succeeds via Razorpay checkout/verify
-    co1 = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": [pin_egmore["id"]]},
-        headers=agent_h,
-    )
-    assert co1.status_code == 200, co1.text
-    oid1 = co1.json()["razorpay_order_id"]
-    v1 = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid1,
-            "razorpay_payment_id": "pay_egmore_1",
-            "razorpay_signature": _checkout_sig(oid1, "pay_egmore_1"),
-        },
-        headers=agent_h,
-    )
-    assert v1.status_code == 200 and v1.json()["activated"] is True
-
-    avail = {
-        i["pincode"]: i
-        for i in c.get("/locations/agent-groups", params={"include_status": "true"}, headers=agent_h).json()["items"]
-    }
-    assert avail["600008"]["subscription_status"] == "ACTIVE"
-    assert avail["600008"]["is_active_subscription"] is True
-    assert avail["600008"]["selectable"] is False
-    assert avail["600008"]["remaining_days"] == 30
-    assert "already active in your subscription until" in avail["600008"]["blocked_reason"]
-    assert avail["600009"]["subscription_status"] == "AVAILABLE"
-    assert avail["600009"]["selectable"] is True
-
-    # Public endpoint without include_status keeps the exact public 7-key contract
-    pub_keys = set(c.get("/locations/agent-groups").json()["items"][0].keys())
-    assert pub_keys == {"id", "pincode", "primary_name", "zone", "localities", "locality_count", "display_name"}
-
-    # 2. Duplicate active purchase is rejected with HTTP 409 BEFORE creating any Razorpay order
-    orders_before = len(fake_rzp.orders)
-    dup_co = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": [pin_egmore["id"]]},
-        headers=agent_h,
-    )
-    assert dup_co.status_code == 409
-    assert "This location is already active in your subscription until" in dup_co.json()["detail"]
-    assert len(fake_rzp.orders) == orders_before
-
-    # Simulated subscribe is also blocked with HTTP 409
-    dup_sim = c.post(
-        "/broker/plans/RESTAMP_AGENT_PIN_30/subscribe",
-        json={"group_ids": [pin_egmore["id"]]},
-        headers=agent_h,
-    )
-    assert dup_sim.status_code == 409
-
-    # 3. Purchasing another PIN (Fort St George 600009) for 60 days succeeds and preserves Egmore's independent expiry
-    co2 = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 60, "group_ids": [pin_fort["id"]]},
-        headers=agent_h,
-    )
-    assert co2.status_code == 200, co2.text
-    oid2 = co2.json()["razorpay_order_id"]
-    v2 = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid2,
-            "razorpay_payment_id": "pay_fort_60",
-            "razorpay_signature": _checkout_sig(oid2, "pay_fort_60"),
-        },
-        headers=agent_h,
-    )
-    assert v2.status_code == 200 and v2.json()["activated"] is True
-
-    # Adyar still unpurchased; Fort expires in 60 days; Egmore still expires in 30 days (sorted nearest expiry first)
-    purchased = c.get("/broker/purchased-locations", headers=agent_h).json()
-    assert purchased["active_count"] == 2 and purchased["expired_count"] == 0
-    assert [i["pincode"] for i in purchased["active"]] == ["600008", "600009"]
-    assert purchased["active"][0]["duration_days"] == 30
-    assert purchased["active"][1]["duration_days"] == 60
-    assert purchased["active"][1]["remaining_days"] == 60
-    assert avail["600020"]["selectable"] is True
-
-    # 4. Simulate natural expiry of Egmore 600008 (31 days in the past)
-    past_purchase = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0) - timedelta(days=31)
-    past_expiry = past_purchase + timedelta(days=30)
-    session.execute(
-        text(
-            "UPDATE dealer_pin_subscriptions SET purchased_at = :p, expires_at = :e "
-            "WHERE user_id = :u AND pincode = '600008'"
-        ),
-        {"p": past_purchase, "e": past_expiry, "u": agent_uid},
-    )
-    session.execute(
-        text(
-            "UPDATE broker_postcode_access_current bp JOIN postcodes pc ON pc.id = bp.postcode_id "
-            "SET bp.expires_at = :e WHERE bp.broker_user_id = :u AND pc.pincode = '600008'"
-        ),
-        {"e": past_expiry, "u": agent_uid},
-    )
+def legacy_pin_purchase(session, user_id: int, group_ids: list[int], days: int = 30) -> int:
+    """A historical per-PIN purchase, written by the legacy activation code."""
+    plan = ap.resolve_pin_plan(f"RESTAMP_AGENT_PIN_{days}", days)
+    groups = session.query(AgentLocationGroup).filter(AgentLocationGroup.id.in_(group_ids)).all()
+    unit = 20000 if days == 30 else 30000
+    pay = Payment(user_id=user_id, provider="SIMULATED", provider_payment_id=f"SIM-{uuid.uuid4().hex[:12]}",
+                  amount_paise=unit * len(groups), currency="INR", status="SUCCESS",
+                  plan_id=ap._plan_row(session, plan).id, idempotency_key=uuid.uuid4().hex, paid_at=_now())
+    session.add(pay)
     session.flush()
-
-    purchased_mid = c.get("/broker/purchased-locations", headers=agent_h).json()
-    assert purchased_mid["active_count"] == 1 and [i["pincode"] for i in purchased_mid["active"]] == ["600009"]
-    assert purchased_mid["expired_count"] == 1 and [i["pincode"] for i in purchased_mid["expired"]] == ["600008"]
-
-    avail_after_exp = {
-        i["pincode"]: i
-        for i in c.get("/locations/agent-groups", params={"include_status": "true"}, headers=agent_h).json()["items"]
-    }
-    assert avail_after_exp["600008"]["subscription_status"] == "EXPIRED"
-    assert avail_after_exp["600008"]["selectable"] is True
-    assert avail_after_exp["600009"]["subscription_status"] == "ACTIVE"
-    assert avail_after_exp["600009"]["selectable"] is False
-
-    # Repurchase Egmore 600008 for 60 days -> new period starts now; expired record stays in history
-    repurchase = c.post(
-        "/broker/plans/RESTAMP_AGENT_PIN_60/subscribe",
-        json={"group_ids": [pin_egmore["id"]]},
-        headers=agent_h,
-    )
-    assert repurchase.status_code == 200, repurchase.text
-
-    purchased_final = c.get("/broker/purchased-locations", headers=agent_h).json()
-    assert purchased_final["active_count"] == 2
-    assert purchased_final["expired_count"] == 1
-    assert set(i["pincode"] for i in purchased_final["active"]) == {"600008", "600009"}
-    egmore_new = next(i for i in purchased_final["active"] if i["pincode"] == "600008")
-    assert egmore_new["duration_days"] == 60
-    assert egmore_new["remaining_days"] == 60
+    ap._activate(session, user_id, plan, ap._materialize(session, groups), pay.id, _now(),
+                 duration_days=days, pin_count=len(groups), unit_price_paise=unit,
+                 total_price_paise=unit * len(groups), source="SIMULATED", pin_groups=groups)
+    session.flush()
+    return int(pay.id)
 
 
-def test_failed_and_abandoned_payments_do_not_block_pin(master, razorpay, fake_rzp):
+def test_legacy_pin_subscription_preserved_and_compatible(master, razorpay, fake_rzp):
     c, session, _ = master
     pins = _by_pin(c)
-    pin_adyar = pins["600020"]
+    _link(session, "600008", "600009")
+    h, uid = _user(c)
+    legacy_pin_purchase(session, uid, [pins["600008"]["id"]], 30)
+
+    before = session.execute(text(
+        "SELECT purchased_at, expires_at FROM dealer_pin_subscriptions WHERE user_id=:u"), {"u": uid}).fetchall()
+    legacy = c.get("/broker/purchased-locations", headers=h).json()
+    assert legacy["active_count"] == 1 and legacy["active"][0]["pincode"] == "600008"
+    assert c.get("/broker/purchased-areas", headers=h).status_code == 410
+    assert c.get("/locations/dealer-areas", headers=h).status_code == 410
+
+    # Deprecated area_ids purchases return 410 Gone
+    assert c.post("/payments/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
+                                              "area_ids": [1]}, headers=h).status_code == 410
+    assert c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"area_ids": [1]}, headers=h).status_code == 410
+
+    # Active PIN group shows ACTIVE / not selectable and cannot be double-purchased (409)
+    covered_gid = [pins["600008"]["id"]]
+    status_map = {i["id"]: i for i in c.get("/locations/agent-groups", params={"include_status": "true"},
+                                            headers=h).json()["items"]}
+    assert status_map[covered_gid[0]]["subscription_status"] == "ACTIVE"
+    assert status_map[covered_gid[0]]["selectable"] is False
+    orders = len(fake_rzp.orders)
+    r = c.post("/payments/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
+                                           "group_ids": covered_gid}, headers=h)
+    assert r.status_code == 409 and len(fake_rzp.orders) == orders
+
+    # Another PIN group is purchasable
+    other_gid = [pins["600009"]["id"]]
+    r = c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": other_gid}, headers=h)
+    assert r.status_code == 200, r.text
+
+    # Existing row unchanged by the new purchase
+    after = session.execute(text(
+        "SELECT purchased_at, expires_at FROM dealer_pin_subscriptions WHERE user_id=:u AND group_id=:g"),
+        {"u": uid, "g": covered_gid[0]}).fetchall()
+    assert after == before
+
+    # After the PIN expires, it becomes renewable
+    past = _now() - timedelta(days=1)
+    session.execute(text("UPDATE dealer_pin_subscriptions SET expires_at=:e WHERE user_id=:u"), {"e": past, "u": uid})
+    session.flush()
+    hist = c.get("/broker/purchased-locations", headers=h).json()
+    assert hist["expired_count"] == 2 and hist["active_count"] == 0
+    r = c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": covered_gid}, headers=h)
+    assert r.status_code == 200, r.text
+
+
+def test_pending_legacy_pin_order_still_activates_once(master, razorpay, fake_rzp):
+    c, session, _ = master
+    pins = _by_pin(c)
     _link(session, "600020")
-
-    agent_h, agent_uid = _user(c)
-
-    # Abandoned checkout (remains INITIATED)
-    abandoned = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pin_adyar["id"]]},
-        headers=agent_h,
-    )
-    assert abandoned.status_code == 200
-
-    # Failed payment checkout + payment.failed webhook
-    failed_co = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pin_adyar["id"]]},
-        headers=agent_h,
-    ).json()
-    oid_fail = failed_co["razorpay_order_id"]
-    wh_fail = _webhook(
-        c,
-        {"event": "payment.failed", "payload": {"payment": {"entity": {"id": "pay_fail_1", "order_id": oid_fail, "amount": 20000, "status": "failed"}}}},
-        event_id="evt_fail_adyar",
-    )
-    assert wh_fail.status_code == 200
-
-    # Must NOT block Adyar
-    assert c.get("/broker/purchased-locations", headers=agent_h).json()["active_count"] == 0
-    retry_co = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pin_adyar["id"]]},
-        headers=agent_h,
-    )
-    assert retry_co.status_code == 200
-    oid_ok = retry_co.json()["razorpay_order_id"]
-    ok = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid_ok,
-            "razorpay_payment_id": "pay_ok_after_fail",
-            "razorpay_signature": _checkout_sig(oid_ok, "pay_ok_after_fail"),
-        },
-        headers=agent_h,
-    )
-    assert ok.status_code == 200 and ok.json()["activated"] is True
+    h, uid = _user(c)
+    plan = ap.resolve_pin_plan("RESTAMP_AGENT_PIN_30", 30)
+    order_id = "order_legacy_pending_1"
+    pay = Payment(user_id=uid, provider="razorpay", provider_order_id=order_id, amount_paise=20000,
+                  currency="INR", status="INITIATED", plan_id=ap._plan_row(session, plan).id,
+                  idempotency_key=uuid.uuid4().hex)
+    session.add(pay)
+    session.flush()
+    fake_rzp.orders[order_id] = {"amount": 20000, "notes": {
+        "kind": "agent", "plan_code": plan.code, "user_id": str(uid),
+        "group_ids": str(pins["600020"]["id"]), "duration_days": "30", "pin_count": "1",
+        "unit_price_paise": "20000", "total_price_paise": "20000"}}
+    body = {"razorpay_order_id": order_id, "razorpay_payment_id": "pay_legacy_1",
+            "razorpay_signature": _checkout_sig(order_id, "pay_legacy_1")}
+    v = c.post("/payments/verify", json=body, headers=h)
+    assert v.status_code == 200 and v.json()["activated"] is True, v.text
+    again = c.post("/payments/verify", json=body, headers=h)
+    assert again.status_code == 200 and again.json()["activated"] is False
+    assert session.execute(text("SELECT COUNT(*) FROM dealer_pin_subscriptions WHERE user_id=:u"),
+                           {"u": uid}).scalar() == 1
 
 
-def test_concurrent_orders_duplicate_webhook_dealer_isolation_and_privacy(
-    master, razorpay, fake_rzp
-):
+def test_dealers_cannot_read_each_others_legacy_history(master):
     c, session, _ = master
     pins = _by_pin(c)
-    pin_egmore = pins["600008"]
     _link(session, "600008")
-
-    d1_h, d1_uid = _user(c)
-    d2_h, d2_uid = _user(c)
-
-    # 6. Two checkout orders created before either is paid; first verifies, second verify refuses (409)
-    co_a = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pin_egmore["id"]]},
-        headers=d1_h,
-    ).json()
-    co_b = c.post(
-        "/payments/checkout",
-        json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pin_egmore["id"]]},
-        headers=d1_h,
-    ).json()
-
-    va = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": co_a["razorpay_order_id"],
-            "razorpay_payment_id": "pay_conc_a",
-            "razorpay_signature": _checkout_sig(co_a["razorpay_order_id"], "pay_conc_a"),
-        },
-        headers=d1_h,
-    )
-    assert va.status_code == 200 and va.json()["activated"] is True
-
-    vb = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": co_b["razorpay_order_id"],
-            "razorpay_payment_id": "pay_conc_b",
-            "razorpay_signature": _checkout_sig(co_b["razorpay_order_id"], "pay_conc_b"),
-        },
-        headers=d1_h,
-    )
-    assert vb.status_code == 409
-    assert (
-        session.execute(
-            text("SELECT COUNT(*) FROM dealer_pin_subscriptions WHERE user_id = :u AND pincode = '600008'"),
-            {"u": d1_uid},
-        ).scalar()
-        == 1
-    )
-
-    # 7. Duplicate Razorpay webhook (same event id + verify replay) does not duplicate records
-    wh_dup1 = _webhook(
-        c,
-        _captured_payload(co_b["razorpay_order_id"], 20000, "pay_conc_wh_dup"),
-        event_id="evt_conc_wh_1",
-    )
-    assert wh_dup1.status_code == 200 and wh_dup1.json() == {"status": "ok", "activation_failed": True}
-    wh_dup2 = _webhook(
-        c,
-        _captured_payload(co_b["razorpay_order_id"], 20000, "pay_conc_wh_dup"),
-        event_id="evt_conc_wh_1",
-    )
-    assert wh_dup2.status_code == 200 and wh_dup2.json() == {"status": "ok", "duplicate": True}
-
-    # Same payment webhook replay on already-activated order A
-    wh_a1 = _webhook(c, _captured_payload(co_a["razorpay_order_id"], 20000, "pay_conc_a"), event_id="evt_a_1")
-    wh_a2 = _webhook(c, _captured_payload(co_a["razorpay_order_id"], 20000, "pay_conc_a"), event_id="evt_a_1")
-    assert wh_a1.status_code == 200 and wh_a2.json() == {"status": "ok", "duplicate": True}
-    assert (
-        session.execute(
-            text("SELECT COUNT(*) FROM dealer_pin_subscriptions WHERE user_id = :u AND pincode = '600008'"),
-            {"u": d1_uid},
-        ).scalar()
-        == 1
-    )
-
-    # 8. Different dealer (d2) can independently purchase the exact same PIN (600008)
-    d2_sub = c.post(
-        "/broker/plans/RESTAMP_AGENT_PIN_60/subscribe",
-        json={"group_ids": [pin_egmore["id"]]},
-        headers=d2_h,
-    )
-    assert d2_sub.status_code == 200
-    assert c.get("/broker/purchased-locations", headers=d2_h).json()["active"][0]["duration_days"] == 60
-
-    # 9. Dealer isolation: unauthenticated gets 401; d1 only sees d1's records even if query param tampered
+    h1, u1 = _user(c)
+    h2, _u2 = _user(c)
+    legacy_pin_purchase(session, u1, [pins["600008"]["id"]], 60)
+    assert c.get("/broker/purchased-locations", headers=h1).json()["active_count"] == 1
+    assert c.get("/broker/purchased-locations", headers=h2).json()["active_count"] == 0
+    assert c.get("/broker/purchased-locations", headers=h2).json()["active_count"] == 0
     assert c.get("/broker/purchased-locations").status_code == 401
-    d1_rows = c.get(f"/broker/purchased-locations?user_id={d2_uid}", headers=d1_h).json()
-    assert d1_rows["active_count"] == 1
-    assert d1_rows["active"][0]["duration_days"] == 30

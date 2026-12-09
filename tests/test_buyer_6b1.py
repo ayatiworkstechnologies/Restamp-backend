@@ -404,3 +404,45 @@ def test_four_deals_seed_faithful_rows_visible(client):
         assert all(i["transaction_type"] == deal for i in body["items"]), deal
     hidden = c.get("/buyer/listings", params={"q": "SF4D-HIDDEN", "page_size": 50}).json()
     assert hidden["total"] == 0 and hidden["items"] == []
+
+
+def test_furnishing_and_combined_listing_filters(client):
+    c, session = client
+    pc = make_postcode(session, "-furn")
+    f_lid = seed_listing(session, title="FURN1 Furnished 2BHK", deal="RENT", ptype="APARTMENT", beds=2, price=35000_00, locality_postcode=pc)
+    s_lid = seed_listing(session, title="FURN1 Semi 2BHK", deal="RENT", ptype="APARTMENT", beds=2, price=25000_00, locality_postcode=pc)
+    u_lid = seed_listing(session, title="FURN1 Unfurnished 4BHK", deal="RENT", ptype="HOUSE", beds=4, price=60000_00, locality_postcode=pc)
+    session.execute(
+        text(
+            "UPDATE physical_properties pp JOIN property_listings pl ON pl.physical_property_id = pp.id "
+            "SET pp.furnishing = :f WHERE pl.id = :l"
+        ),
+        {"f": "FURNISHED", "l": f_lid},
+    )
+    session.execute(
+        text(
+            "UPDATE physical_properties pp JOIN property_listings pl ON pl.physical_property_id = pp.id "
+            "SET pp.furnishing = :f WHERE pl.id = :l"
+        ),
+        {"f": "SEMI_FURNISHED", "l": s_lid},
+    )
+    session.execute(
+        text(
+            "UPDATE physical_properties pp JOIN property_listings pl ON pl.physical_property_id = pp.id "
+            "SET pp.furnishing = :f WHERE pl.id = :l"
+        ),
+        {"f": "UNFURNISHED", "l": u_lid},
+    )
+    session.flush()
+
+    r = c.get("/buyer/listings", params={"deal": "RENT", "furnishing": "FURNISHED", "q": "FURN1"})
+    assert r.status_code == 200, r.text
+    assert [i["listing_id"] for i in r.json()["items"]] == [f_lid]
+
+    r2 = c.get("/buyer/listings", params={"deal": "RENT", "furnishing": "SEMI_FURNISHED", "q": "FURN1"})
+    assert r2.status_code == 200, r2.text
+    assert [i["listing_id"] for i in r2.json()["items"]] == [s_lid]
+
+    r3 = c.get("/buyer/listings", params={"deal": "RENT", "bedrooms_min": 4, "property_type": "HOME_VILLA", "q": "FURN1"})
+    assert r3.status_code == 200, r3.text
+    assert [i["listing_id"] for i in r3.json()["items"]] == [u_lid]

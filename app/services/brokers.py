@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session
 from ..models import (
     BrokerPostcodeAccessCurrent,
     City,
+    DealerAreaSubscription,
     DealerPinSubscription,
     District,
     Locality,
@@ -97,9 +98,14 @@ def _active_grants(db: Session, broker_id: int):
 
 
 def active_dealer_pin_subscriptions(
-    db: Session, broker_id: int, *, now: datetime | None = None
+    db: Session, broker_id: int, *, now: datetime | None = None, include_areas: bool = True
 ) -> dict[str, datetime]:
-    """{normalized_pincode: latest_expires_at} for active, unexpired PIN subscriptions."""
+    """{normalized_pincode: latest_expires_at} for active, unexpired PIN subscriptions.
+
+    q3r4s5t6u7v8: area entitlements (dealer_area_subscriptions) grant access
+    at their area's PIN code too, so they are merged in unless
+    ``include_areas=False`` (legacy-PIN-only view used for the overlap rule).
+    The latest expiry of everything covering a PIN wins."""
     check_now = now or _utcnow_naive()
     rows = (
         db.query(DealerPinSubscription.pincode, DealerPinSubscription.expires_at)
@@ -115,10 +121,24 @@ def active_dealer_pin_subscriptions(
         .order_by(DealerPinSubscription.expires_at.desc(), DealerPinSubscription.id.desc())
         .all()
     )
+    if include_areas:
+        rows = list(rows) + (
+            db.query(DealerAreaSubscription.pincode, DealerAreaSubscription.expires_at)
+            .join(Subscription, Subscription.id == DealerAreaSubscription.subscription_id)
+            .filter(
+                DealerAreaSubscription.user_id == broker_id,
+                DealerAreaSubscription.revoked_at.is_(None),
+                DealerAreaSubscription.expires_at > check_now,
+                Subscription.user_id == broker_id,
+                Subscription.status == "ACTIVE",
+                Subscription.suspended_at.is_(None),
+            )
+            .all()
+        )
     out: dict[str, datetime] = {}
     for raw_pin, expires_at in rows:
         pin = normalize_pincode(raw_pin)
-        if pin and pin not in out:
+        if pin and (pin not in out or expires_at > out[pin]):
             out[pin] = expires_at
     return out
 
@@ -131,6 +151,11 @@ def uses_pin_subscriptions(
     has_pin_row = (
         db.query(DealerPinSubscription.id)
         .filter(DealerPinSubscription.user_id == broker_id)
+        .first()
+        is not None
+    ) or (
+        db.query(DealerAreaSubscription.id)
+        .filter(DealerAreaSubscription.user_id == broker_id)
         .first()
         is not None
     )

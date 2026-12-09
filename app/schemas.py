@@ -69,6 +69,12 @@ class RoleOut(BaseModel):
     role: str
 
 
+class FirstLoginCompleteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["OWNER", "BROKER"]
+
+
 class OTPRequest(BaseModel):
     """Indian mobile only (Restamp is India-only): +91 + 10 digits (6-9).
 
@@ -89,6 +95,30 @@ class OTPVerify(BaseModel):
     account_type: Literal["BUYER", "OWNER", "DEALER", "BROKER"] | None = None
 
 
+class EmailOTPRequest(BaseModel):
+    """Email OTP login request: email only; no debug_code or user-supplied OTP."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=3, max_length=254)
+
+
+class EmailOTPRequestOut(BaseModel):
+    """POST /auth/email/otp/request success body. Identical for every address
+    (no account enumeration) and never carries the code or a debug field."""
+
+    message: str
+    expires_in_seconds: int
+
+
+class EmailOTPVerify(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(pattern=r"^\d{6}$")
+    account_type: Literal["BUYER", "OWNER", "DEALER", "BROKER"] | None = None
+
+
 class GoogleAuthIn(BaseModel):
     id_token: str = Field(min_length=1, max_length=4096)
 
@@ -102,12 +132,27 @@ class TokenOut(BaseModel):
     role: str | None
     profile_completed: bool = False
     available_roles: list[str] = Field(default_factory=list)
+    owner_payment_prompt_seen_at: datetime | None = None
+    dealer_payment_prompt_seen_at: datetime | None = None
 
 
 class CompleteRegistrationIn(BaseModel):
     display_name: str = Field(min_length=1, max_length=255)
     email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=20)
     role: Literal["BUYER", "OWNER", "DEALER", "BROKER"]
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().replace(" ", "")
+        if not cleaned:
+            return None
+        if not re.fullmatch(INDIAN_MOBILE_PATTERN, cleaned):
+            raise ValueError("phone must be a valid Indian mobile number (+91 followed by 10 digits)")
+        return cleaned
 
     @field_validator("email")
     @classmethod
@@ -187,6 +232,8 @@ class MeOut(BaseModel):
     profile_completed: bool = False
     available_roles: list[str] = Field(default_factory=list)
     capabilities: CapabilitiesOut | None = None
+    owner_payment_prompt_seen_at: datetime | None = None
+    dealer_payment_prompt_seen_at: datetime | None = None
 
 
 class AdminGrant(BaseModel):
@@ -1890,8 +1937,16 @@ class AdminStaffRoleIn(BaseModel):
 class AdminLoginIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    username: str = Field(min_length=3, max_length=191)
+    email: str | None = Field(default=None, min_length=3, max_length=191)
+    username: str | None = Field(default=None, min_length=3, max_length=191)
     password: str = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _require_identifier(self) -> "AdminLoginIn":
+        ident = (self.email or self.username or "").strip()
+        if len(ident) < 3:
+            raise ValueError("Admin email is required")
+        return self
 
 
 class AdminLoginOut(BaseModel):
@@ -1953,8 +2008,9 @@ class AgentPlanLocalitiesOut(AgentPlanStatusOut):
 
 
 class AgentTrialIn(BaseModel):
-    """One area: a PIN group id (preferred) or a locality name (older apps)."""
+    """One area: an area_id (preferred) or a legacy locality name. PIN group_id is deprecated."""
     locality: str = Field(default="", max_length=255)
+    area_id: int | None = Field(default=None, ge=1)
     group_id: int | None = Field(default=None, ge=1)
 
 
@@ -2129,13 +2185,42 @@ class EmailVerifyIn(BaseModel):
     code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
 
 
+class EmailChangeRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_email: str = Field(min_length=3, max_length=254)
+
+
+class EmailChangeRequestOut(BaseModel):
+    message: str
+    new_email: str
+    expires_in_seconds: int
+    resend_cooldown_seconds: int
+
+
+class EmailChangeVerifyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+
+
+class EmailChangeVerifyOut(BaseModel):
+    message: str
+    email: str | None = None
+    verified: bool
+    verified_at: datetime | None = None
+    delivery_available: bool
+    preferences: EmailPreferences
+
+
 EmailOutboxStatus = Literal["PENDING", "PROCESSING", "SENT", "FAILED"]
 EmailCategory = Literal["VERIFICATION", "ENQUIRY", "VISIT", "LISTING", "ACCOUNT"]
 
 
 class AdminEmailDeliveryOut(BaseModel):
     id: int
-    user_id: int
+    user_id: int | None = None
     recipient: str | None = None  # masked address (a***@example.com)
     category: EmailCategory
     template: str
@@ -2154,6 +2239,18 @@ class AdminEmailDeliveriesResponse(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class AdminEmailTestOut(BaseModel):
+    status: str
+    provider: str
+    host: str
+    port: int
+    security: str
+    authenticated: bool
+    recipient: str | None = None
+    message_id: str | None = None
+    note: str
 
 
 # --- Push notifications (notification system Phase 4) ------------------------------
@@ -2252,6 +2349,7 @@ class PaymentCheckoutPlanOut(BaseModel):
     duration_days: int
     locality_limit: int | None = None  # agent plans only
     pin_count: int | None = None
+    area_count: int | None = None  # Dealer area checkouts
     unit_price_paise: int | None = None
 
 
@@ -2265,6 +2363,7 @@ class PaymentCheckoutOut(BaseModel):
     plan: PaymentCheckoutPlanOut
     unmatched_localities: list[str] | None = None  # agent plans only
     unavailable_localities: list[str] | None = None  # agent plans only
+    area_ids: list[int] | None = None  # Dealer area checkouts
 
 
 class PaymentVerifyOut(BaseModel):
@@ -2772,9 +2871,12 @@ class PincodeOptionsOut(BaseModel):
 
 class DealerPinBypassIn(BaseModel):
     """POST /subscriptions/bypass/dealer-pins. Never carries a price: the
-    amount is computed from the admin PIN pricing on the server."""
+    amount is computed from the admin PIN pricing on the server.
+    q3r4s5t6u7v8: Dealers buy AREAS (area_ids); new PIN group purchases are
+    refused."""
 
-    group_ids: list[int] = Field(min_length=1, max_length=50)
+    group_ids: list[int] = Field(default_factory=list, max_length=50)
+    area_ids: list[int] = Field(default_factory=list, max_length=50)
     duration_days: Literal[30, 60]
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=64)
 
@@ -2789,6 +2891,9 @@ class DealerPinPurchaseOut(BaseModel):
     expires_at: datetime | None = None
     group_ids: list[int] = Field(default_factory=list)
     pincodes: list[str] = Field(default_factory=list)
+    # q3r4s5t6u7v8: Dealer AREA purchases (location_master_records ids / names).
+    area_ids: list[int] = Field(default_factory=list)
+    areas: list[str] = Field(default_factory=list)
 
 
 class DealerPinBypassOut(AgentPlanStatusOut):

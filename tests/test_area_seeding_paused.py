@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from app import config, schemas
 from app.services import localities as loc_svc
-from tests.conftest import grant_test_posting_plan, auth_header, fresh_pincode, register_phone
+from tests.conftest import grant_test_posting_plan, auth_header, fresh_pincode, register_phone, mint_admin_headers
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _n = {"i": 0}
@@ -39,6 +39,8 @@ def _user(c, session=None, admin=False):
         session.execute(text("INSERT INTO admin_accounts (user_id, admin_role) VALUES (:u, 'SUPER_ADMIN')"),
                         {"u": tok["user_id"]})
         session.flush()
+        # /admin/* accepts only admin-scoped JWTs (admin_accounts + admin_credentials).
+        return mint_admin_headers(session, tok["user_id"], "SUPER_ADMIN"), tok["user_id"]
     return auth_header(tok["access_token"]), tok["user_id"]
 
 

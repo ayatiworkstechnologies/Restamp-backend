@@ -930,6 +930,17 @@ def create_owner_listing(
         db.add(ListingAmenity(property_listing_id=listing.id, amenity_id=amenity_id))
 
     db.flush()
+    from . import email as email_svc
+
+    safe_title = (title or "").strip()[:60] or "your property"
+    email_svc.enqueue_transactional(
+        db,
+        user_id=owner_id,
+        template="LISTING_SUBMITTED",
+        dedupe_key=f"listing:{listing.id}:submitted:1",
+        message=f"Your property listing “{safe_title}” has been submitted and is pending verification.",
+        target_kind="OWNER_LISTING",
+    )
     return listing
 
 
@@ -1684,9 +1695,10 @@ def transition_verification(
     checks = {"action": to_status.lower(), "actor": "owner"}
     if reason:
         checks["reason"] = reason[:500]
+    attempt_no = int(last_attempt or 0) + 1
     db.add(Verification(
         property_listing_id=listing_id,
-        attempt_no=int(last_attempt or 0) + 1,
+        attempt_no=attempt_no,
         ruleset_version=_VERIFICATION_RULESET,
         checks_json=checks,
         result="PASS" if to_status in ("VERIFIED", "PENDING") else "FAIL",
@@ -1694,6 +1706,18 @@ def transition_verification(
         triggered_by=owner_id,
     ))
     db.flush()
+    if to_status == "PENDING":
+        from . import email as email_svc
+
+        safe_title = (listing.title or "").strip()[:60] or "your property"
+        email_svc.enqueue_transactional(
+            db,
+            user_id=owner_id,
+            template="LISTING_SUBMITTED",
+            dedupe_key=f"listing:{listing_id}:submitted:{attempt_no}",
+            message=f"Your property listing “{safe_title}” has been resubmitted for verification.",
+            target_kind="OWNER_LISTING",
+        )
     return listing
 
 
@@ -1972,6 +1996,24 @@ def transition_listing_status(
     elif closed_reason is not None:
         listing.closed_reason = closed_reason or None
     db.flush()
+    from . import email as email_svc
+
+    safe_title = (listing.title or "").strip()[:60] or "your property"
+    status_label = {
+        "AVAILABLE": "now live and available",
+        "CLOSED": "closed",
+        "SOLD": "marked as sold",
+        "RENTED": "marked as rented",
+        "LEASED": "marked as leased",
+    }.get(to_status, to_status.lower())
+    email_svc.enqueue_transactional(
+        db,
+        user_id=owner_id,
+        template="LISTING_STATUS_CHANGED",
+        dedupe_key=f"listing:{listing_id}:status:{to_status}:{int(_utcnow_naive().timestamp())}",
+        message=f"Your property listing “{safe_title}” has been {status_label}.",
+        target_kind="OWNER_LISTING",
+    )
     return listing
 
 

@@ -26,6 +26,7 @@ from ..security import (
 from ..services import google as google_svc
 from ..services import capabilities, users_roles
 from ..services import demo_otp as demo_otp_service
+from ..services import email_otp as email_otp_service
 from ..services import otp as otp_service
 from ..services.refresh_tokens import (
     create_refresh_token,
@@ -58,7 +59,7 @@ def _token_for(
     user = users_roles.get_user(db, user_id)
     role = users_roles.get_current_role(db, user_id)
     avail = users_roles.get_available_roles(db, user_id)
-    completed = users_roles.is_profile_completed(user)
+    completed = users_roles.is_profile_completed(user, db)
     token, ttl = create_access_token(user_id, role, amr=amr)
     if refresh_token is None:
         ip, ua = _client_meta(request)
@@ -74,6 +75,8 @@ def _token_for(
         role=role,
         profile_completed=completed,
         available_roles=avail,
+        owner_payment_prompt_seen_at=user.owner_payment_prompt_seen_at,
+        dealer_payment_prompt_seen_at=user.dealer_payment_prompt_seen_at,
     )
 
 
@@ -152,6 +155,38 @@ def otp_verify(body: schemas.OTPVerify, request: Request, db: Session = Depends(
         db,
         user.id,
         amr=amr,
+        request=request,
+    )
+
+
+@router.post("/email/otp/request", response_model=schemas.EmailOTPRequestOut)
+def email_otp_request(
+    body: schemas.EmailOTPRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Request a real 6-digit OTP via email (SMTP outbox). Never exposes OTP codes."""
+    return email_otp_service.request_email_otp(db, body.email, request=request)
+
+
+@router.post("/email/otp/verify", response_model=schemas.TokenOut)
+def email_otp_verify(
+    body: schemas.EmailOTPVerify,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Verify the 6-digit email OTP and authenticate (or bootstrap) the account."""
+    user = email_otp_service.verify_email_otp(
+        db,
+        body.email,
+        body.code,
+        account_type=body.account_type,
+        request=request,
+    )
+    return _token_for(
+        db,
+        user.id,
+        amr="email_otp",
         request=request,
     )
 
@@ -236,6 +271,7 @@ def complete_registration(
         display_name=body.display_name,
         role=body.role,
         email=body.email,
+        phone=body.phone,
     )
     db.commit()
     db.refresh(updated)

@@ -7,7 +7,7 @@ class AuthIdentity(Base):
     __tablename__ = "auth_identities"
     id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True, nullable=False)
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"), nullable=False)
-    provider = Column(Enum("phone","google"), nullable=False)
+    provider = Column(Enum("phone","google","email"), nullable=False)
     provider_identifier = Column(String(500), nullable=False)
     verified_at = Column(DateTime, nullable=True)
     verified_by = Column(String(255), nullable=True)

@@ -74,6 +74,7 @@ from ..services import subscriptions as sub_svc
 from ..services import agent_plans as agent_plan_svc
 from ..services import agent_pricing as agent_pricing_svc
 from ..services import email as email_svc
+from ..services import email_providers as email_prov_svc
 from ..services import localities as locality_svc
 from ..services import push as push_svc
 
@@ -97,7 +98,7 @@ def admin_login(
 ):
     """Dedicated password login for admin accounts (separate from customer OTP/Google)."""
     return admin_auth_svc.authenticate_admin(
-        db, username=body.username, password=body.password, request=request
+        db, username=(body.email or body.username or ""), password=body.password, request=request
     )
 
 
@@ -527,6 +528,39 @@ def admin_email_deliveries(
     return schemas.AdminEmailDeliveriesResponse(items=items, page=page, page_size=page_size, total=total)
 
 
+@router.post("/email-test", response_model=schemas.AdminEmailTestOut)
+def admin_email_test(
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+    db: Session = Depends(get_db),
+):
+    """Protected SMTP live verification: tests TLS/auth and sends one branded
+    test email strictly to the configured RESTAMP_SMTP_TEST_RECIPIENT."""
+    try:
+        out = email_prov_svc.send_test_email()
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except email_prov_svc.EmailSendError as exc:
+        if exc.kind == "config":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="SMTP delivery is not configured or SMTP authentication/configuration failed.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"SMTP relay failed ({exc.kind}). Check server email logs.",
+        )
+    admin_svc.record_audit(
+        db,
+        admin_id,
+        "ADMIN_SMTP_TEST",
+        "email_provider",
+        None,
+        {"status": out["status"], "recipient": out["recipient"], "security": out["security"]},
+    )
+    db.commit()
+    return schemas.AdminEmailTestOut(**out)
+
+
 # --- push delivery (Phase 4) ------------------------------------------------------------
 
 @router.get("/push-deliveries", response_model=schemas.AdminPushDeliveriesResponse)
@@ -730,7 +764,10 @@ from ..services import location_master as location_master_svc  # noqa: E402
 class LocationMasterAddIn(BaseModel):
     locality_name: str = Field(..., max_length=255)
     pincode: str = Field(..., max_length=20)
-    zone: str = Field(..., max_length=40)
+    zone: str | None = Field(default=None, max_length=40)
+    state: str | None = Field(default="Tamil Nadu", max_length=100)
+    district: str | None = Field(default="Chennai", max_length=100)
+    city: str | None = Field(default=None, max_length=100)
 
 
 @router.get("/location-master")
@@ -739,14 +776,24 @@ def admin_list_location_master(
     _admin: int = Depends(require_admin_permission("users.view")),
     q: str | None = Query(default=None, max_length=255),
     zone: Literal["North Chennai", "Central Chennai", "South Chennai"] | None = Query(default=None),
+    district: str | None = Query(default=None, max_length=100),
+    verification_status: Literal["UNVERIFIED", "VERIFIED", "REJECTED"] | None = Query(default=None),
     pincode: str | None = Query(default=None, max_length=6, pattern=r"^\d{1,6}$"),
     include_archived: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
 ):
-    """Individual locality records (Sheet 1), searchable by name, PIN, zone."""
+    """Individual locality records (Sheet 1), searchable by name, PIN, zone, district."""
     return location_master_svc.list_records(
-        db, q=q, zone=zone, pincode=pincode, page=page, page_size=page_size, include_archived=include_archived
+        db,
+        q=q,
+        zone=zone,
+        pincode=pincode,
+        page=page,
+        page_size=page_size,
+        include_archived=include_archived,
+        district=district,
+        verification_status=verification_status,
     )
 
 
@@ -756,10 +803,10 @@ def admin_list_location_groups(
     _admin: int = Depends(require_admin_permission("users.view")),
     q: str | None = Query(default=None, max_length=255),
     zone: Literal["North Chennai", "Central Chennai", "South Chennai"] | None = Query(default=None),
+    district: str | None = Query(default=None, max_length=100),
 ):
-    """The published agent location groups, one per PIN code, INCLUDING
-    inactive ones (with is_active / needs_review) so they can be re-activated."""
-    return location_master_svc.list_groups(db, q=q, zone=zone, admin=True)
+    """All agent location groups (including unverified/inactive) for Admin review."""
+    return location_master_svc.list_groups(db, q=q, zone=zone, district=district, admin=True)
 
 
 @router.get("/location-master/status")
@@ -784,11 +831,102 @@ def admin_add_location(
     after the workbook is published; a replayed Idempotency-Key returns the
     original result (200)."""
     result = location_master_svc.add_locality(
-        db, admin_id, body.locality_name, body.pincode, body.zone, idempotency_key
+        db,
+        admin_id,
+        body.locality_name,
+        body.pincode,
+        body.zone,
+        idempotency_key,
+        state=body.state,
+        district=body.district,
+        city=body.city,
     )
     if result.get("replayed"):
         response.status_code = status.HTTP_200_OK
     return result
+
+
+class LocationImportRowIn(BaseModel):
+    locality_name: str = Field(..., max_length=255)
+    pincode: str = Field(..., max_length=20)
+    district: str = Field(..., max_length=100)
+    city: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default="Tamil Nadu", max_length=100)
+    zone: str | None = Field(default=None, max_length=40)
+    latitude: float | None = None
+    longitude: float | None = None
+
+
+class LocationImportIn(BaseModel):
+    rows: list[LocationImportRowIn] = Field(..., min_length=1, max_length=500)
+
+
+@router.post("/location-master/import-preview")
+def admin_preview_location_import(
+    body: LocationImportIn,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Preview candidate Tamil Nadu locations without writing to DB."""
+    return location_master_svc.preview_import(db, [r.model_dump() for r in body.rows])
+
+
+@router.post("/location-master/import", status_code=status.HTTP_201_CREATED)
+def admin_import_locations(
+    body: LocationImportIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Import valid rows as UNVERIFIED and unpublished for Admin review."""
+    return location_master_svc.import_records(db, admin_id, [r.model_dump() for r in body.rows])
+
+
+class LocationVerifyIn(BaseModel):
+    approved: bool = True
+
+
+@router.post("/location-master/{record_id}/verify")
+def admin_verify_location_record(
+    record_id: int,
+    body: LocationVerifyIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Approve or reject an imported/unverified location record."""
+    return location_master_svc.verify_record(db, admin_id, record_id, approved=body.approved)
+
+
+class LocationGroupCoordinatesIn(BaseModel):
+    latitude: float = Field(..., ge=-90, le=90)
+    longitude: float = Field(..., ge=-180, le=180)
+    coordinate_source: Literal["VERIFIED_ADMIN", "GEOCODED_CENTROID", "APPROXIMATE"] = "VERIFIED_ADMIN"
+
+
+@router.patch("/location-master/groups/{group_id}/coordinates")
+def admin_update_location_group_coordinates(
+    group_id: int,
+    body: LocationGroupCoordinatesIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Add or update verified coordinates on a Dealer PIN group (markers only)."""
+    return location_master_svc.set_group_coordinates(
+        db,
+        admin_id,
+        group_id,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        coordinate_source=body.coordinate_source,
+    )
+
+
+@router.post("/location-master/publish")
+def admin_publish_location_master(
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Publish verified location groups to the live workbook and dealer catalogue."""
+    return location_master_svc.publish_approved(db, admin_id)
 
 
 class LocationMasterUpdateIn(BaseModel):
@@ -892,5 +1030,168 @@ def admin_update_agent_pricing(
     out = agent_pricing_svc.update_price(
         db, admin_id, duration_days, body.price_per_pin_paise, note=body.note
     )
+    db.commit()
+    return out
+
+
+# ------------------------------------------- dealer district coverage ---
+# Admin chooses states and districts ONLY; every verified, published PIN in a
+# live district is included automatically (services/dealer_coverage.py).
+# There is intentionally no endpoint that selects or deselects a PIN.
+from ..services import dealer_coverage as coverage_svc  # noqa: E402
+
+
+class CoverageDistrictIn(BaseModel):
+    state_id: int = Field(ge=1)
+    district: str = Field(min_length=1, max_length=100)
+
+
+class CoverageSelectionIn(BaseModel):
+    state_ids: list[int] = Field(default_factory=list, max_length=100)
+    districts: list[CoverageDistrictIn] = Field(default_factory=list, max_length=coverage_svc.MAX_SELECTION)
+
+
+@router.get("/dealer-coverage")
+def admin_dealer_coverage(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("users.view")),
+):
+    """Selected (draft) and live states/districts with automatic PIN counts."""
+    return coverage_svc.overview(db)
+
+
+@router.get("/dealer-coverage/states")
+def admin_dealer_coverage_states(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("users.view")),
+    q: str | None = Query(default=None, max_length=100),
+):
+    return {"items": coverage_svc.admin_states(db, q)}
+
+
+@router.get("/dealer-coverage/states/{state_id}/districts")
+def admin_dealer_coverage_districts(
+    state_id: int,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("users.view")),
+    q: str | None = Query(default=None, max_length=100),
+):
+    """Districts of ONE state with eligible PIN, verified locality, pending
+    and rejected record counts (all computed from the backend catalogue)."""
+    return coverage_svc.admin_districts(db, state_id, q)
+
+
+@router.get("/dealer-coverage/districts")
+def admin_dealer_coverage_districts_multi(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("users.view")),
+    state_ids: str = Query(min_length=1, max_length=600, pattern=r"^\d+(,\d+)*$"),
+    q: str | None = Query(default=None, max_length=100),
+):
+    """Districts of every selected state in ONE list, each with its parent state."""
+    return coverage_svc.admin_districts_multi(db, [int(x) for x in state_ids.split(",")], q)
+
+
+@router.get("/dealer-coverage/states/{state_id}/areas")
+def admin_dealer_coverage_areas(
+    state_id: int,
+    district: str = Query(min_length=1, max_length=100),
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("users.view")),
+):
+    """Areas of one district: ELIGIBLE, PENDING, REJECTED, UNPUBLISHED, INACTIVE_PIN."""
+    return coverage_svc.admin_areas(db, state_id, district)
+
+
+@router.put("/dealer-coverage/selection")
+def admin_save_dealer_coverage(
+    body: CoverageSelectionIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Save the draft selection (states + districts). Not live until publish."""
+    out = coverage_svc.save_selection(db, admin_id, body.state_ids, [d.model_dump() for d in body.districts])
+    db.commit()
+    return out
+
+
+@router.post("/dealer-coverage/publish")
+def admin_publish_dealer_coverage(
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = coverage_svc.publish(db, admin_id)
+    db.commit()
+    return out
+
+
+@router.post("/dealer-coverage/states/{state_id}/activate")
+def admin_activate_coverage_state(
+    state_id: int, db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = coverage_svc.set_state_active(db, admin_id, state_id, True)
+    db.commit()
+    return out
+
+
+@router.post("/dealer-coverage/states/{state_id}/deactivate")
+def admin_deactivate_coverage_state(
+    state_id: int, db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Immediate: blocks NEW purchases in every district of the state.
+    Existing Dealer subscriptions stay valid until their own expiry."""
+    out = coverage_svc.set_state_active(db, admin_id, state_id, False)
+    db.commit()
+    return out
+
+
+@router.post("/dealer-coverage/districts/{district_id}/activate")
+def admin_activate_coverage_district(
+    district_id: int, db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = coverage_svc.set_district_active(db, admin_id, district_id, True)
+    db.commit()
+    return out
+
+
+@router.post("/dealer-coverage/districts/{district_id}/deactivate")
+def admin_deactivate_coverage_district(
+    district_id: int, db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Immediate: no NEW purchase in this district; bought PINs run to expiry."""
+    out = coverage_svc.set_district_active(db, admin_id, district_id, False)
+    db.commit()
+    return out
+
+
+class DistrictMasterRowIn(BaseModel):
+    state: str = Field(min_length=1, max_length=100)
+    district: str = Field(min_length=1, max_length=100)
+    lgd_code: str | None = Field(default=None, max_length=20)
+
+
+class DistrictMasterImportIn(BaseModel):
+    rows: list[DistrictMasterRowIn] = Field(min_length=1, max_length=1000)
+
+
+@router.post("/dealer-coverage/district-master")
+def admin_import_district_master(
+    body: DistrictMasterImportIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Add districts to the India district master from an authoritative list
+    (additive; existing districts skipped; unknown states reported)."""
+    out = coverage_svc.import_district_master(db, [r.model_dump() for r in body.rows], source="ADMIN")
+    from ..models import AuditLog
+    from datetime import datetime, timezone
+
+    db.add(AuditLog(user_id=admin_id, action="DISTRICT_MASTER_IMPORT", entity="district_master",
+                    before_json=None, after_json={"added": out["added"], "errors": len(out["errors"])},
+                    created_at=datetime.now(timezone.utc).replace(tzinfo=None)))
     db.commit()
     return out

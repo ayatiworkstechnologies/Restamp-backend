@@ -445,9 +445,11 @@ def test_amenity_master_seed_and_link(client):
     for name, kind in rows:
         by_kind.setdefault(kind, []).append(name)
     assert len(by_kind["AMENITY"]) == 16
-    assert len(by_kind["FEATURE"]) == 14
+    assert len(by_kind["FEATURE"]) == 16
     assert len(by_kind["ROOM"]) == 5
     assert "Gym" in by_kind["AMENITY"] and "Vastu Compliant" in by_kind["FEATURE"]
+    assert "RERA Approved" in by_kind["FEATURE"]
+    assert "Brand New Construction" in by_kind["FEATURE"]
     assert "Pooja Room" in by_kind["ROOM"]
     # Re-seed is a no-op: same count, no duplicates.
     before = len(rows)

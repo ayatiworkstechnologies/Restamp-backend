@@ -17,7 +17,22 @@ from app.services import location_master as lm
 from tests.conftest import fixture_admin_headers
 from tests.test_location_master import _add, _by_pin, _groups, _link, _user, master  # noqa: F401  (fixture)
 
-_PUBLIC_ITEM_KEYS = {"id", "pincode", "primary_name", "zone", "localities", "locality_count", "display_name"}
+_PUBLIC_ITEM_KEYS = {
+    "id",
+    "pincode",
+    "primary_name",
+    "zone",
+    "localities",
+    "locality_count",
+    "display_name",
+    "state",
+    "district",
+    "city",
+    "latitude",
+    "longitude",
+    "coordinate_source",
+    "verification_status",
+}
 
 
 def _audits(session, action):
@@ -34,8 +49,9 @@ def _admin_group(c, h, pin):
 def test_public_agent_groups_contract_is_unchanged(master):
     c, _, _ = master
     body = _groups(c)
-    assert set(body) == {"items", "total", "version", "zones"}
-    assert body["zones"] == ["North Chennai", "Central Chennai", "South Chennai"]
+    assert set(body) >= {"items", "total", "version", "districts", "states"}
+    # p2q3r4s5t6u7: the Chennai zone list is retired from the Dealer catalogue.
+    assert "zones" not in body
     assert body["total"] == 112
     for item in body["items"]:
         assert set(item) == _PUBLIC_ITEM_KEYS  # no is_active / needs_review leak

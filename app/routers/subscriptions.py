@@ -8,7 +8,7 @@
                                     caller without payment (provider BYPASS, never paid).
                                     The plan's role must equal the caller's current role
                                     (read from the DB). Idempotent. Off with RESTAMP_PAYMENT_BYPASS=0.
-  POST /subscriptions/bypass/dealer-pins  same bypass for Dealer per-PIN plans (group_ids +
+  POST /subscriptions/bypass/dealer-pins  same bypass for Dealer plans (area_ids +
                                     30/60 days; server-priced; BROKER role; idempotent).
 Users can never change another user's plan here; admin changes live in /admin.
 """
@@ -71,7 +71,8 @@ def bypass_dealer_pins(
     The price is computed server-side; idempotent per idempotency_key."""
     ensure_active_user(db, user_id)
     out = agent_plan_svc.bypass_purchase_pins(
-        db, user_id, body.duration_days, body.group_ids, idempotency_key=body.idempotency_key
+        db, user_id, body.duration_days, body.group_ids, idempotency_key=body.idempotency_key,
+        area_ids=body.area_ids,
     )
     db.commit()
     return out

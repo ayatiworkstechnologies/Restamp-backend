@@ -37,7 +37,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -463,13 +463,29 @@ def create_enquiry(
 
 
 def list_enquiries(
-    db: Session, buyer_id: int, page: int, page_size: int, stat: str | None = None
+    db: Session, buyer_id: int, page: int, page_size: int, stat: str | None = None,
+    has_messages: bool = False,
 ) -> tuple[list[dict], int]:
     """Own enquiries, newest activity first (latest message, else creation;
-    enquiries with no known time last, newest id first)."""
+    enquiries with no known time last, newest id first).
+
+    has_messages=True returns only enquiries the buyer actually wrote in: a
+    non-blank first message or at least one enquiry_messages row. A contact
+    reveal (POST /buyer/listings/{id}/contact) creates a NEW lead with no
+    message so the OWNER sees the lead; that lead shell is not a message the
+    buyer sent, so a "Messages" view must not count it. The filter runs in
+    SQL so `total` is the real count (no client-side trimming). Default False
+    keeps the existing contract (mobile app, all-leads views) unchanged."""
     base = db.query(Enquiry).filter(Enquiry.buyer_user_id == buyer_id)
     if stat is not None:
         base = base.filter(Enquiry.status == stat)
+    if has_messages:
+        base = base.filter(
+            or_(
+                and_(Enquiry.message.isnot(None), func.trim(Enquiry.message) != ""),
+                exists().where(EnquiryMessage.enquiry_id == Enquiry.id),
+            )
+        )
     total = base.with_entities(func.count(Enquiry.id)).scalar() or 0
     last_msg = (
         db.query(EnquiryMessage.enquiry_id.label("enquiry_id"), func.max(EnquiryMessage.created_at).label("last_at"))

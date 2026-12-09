@@ -76,7 +76,7 @@ def _purchase_pins(c, headers, group_ids: list[int], *, duration_days: int = 30,
             "kind": "agent",
             "code": "RESTAMP_AGENT_PIN",
             "duration_days": duration_days,
-            "group_ids": group_ids,
+            "group_ids": [int(g) for g in group_ids],
         },
         headers=headers,
     )
@@ -219,7 +219,7 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_exp_09")
     assert _titles(c.get("/broker/listings", headers=d_h)) == ["Egmore Home", "Fort Home"]
 
-    # 5. Expire ONLY 600008 on dealer_pin_subscriptions (server-side expiry validation)
+    # 5. Expire ONLY the 600008 PIN group (server-side expiry validation)
     past = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
     session.execute(
         text("UPDATE dealer_pin_subscriptions SET expires_at = :e WHERE user_id = :u AND pincode = '600008'"),

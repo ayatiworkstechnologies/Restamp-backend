@@ -41,6 +41,8 @@ class CheckoutIn(BaseModel):
     code: str = Field(min_length=1, max_length=50)
     localities: list[str] = Field(default_factory=list, max_length=50)
     group_ids: list[int] = Field(default_factory=list, max_length=50)
+    # Dealer areas (location_master_records ids) for RESTAMP_AGENT_PIN plans.
+    area_ids: list[int] = Field(default_factory=list, max_length=50)
     duration_days: Literal[30, 60] | None = Field(default=None)
 
 
@@ -74,6 +76,7 @@ async def create_checkout(
         body.localities,
         body.group_ids,
         duration_days=body.duration_days,
+        area_ids=body.area_ids,
     )
     db.commit()
     return result

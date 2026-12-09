@@ -97,3 +97,54 @@ class DealerPinSubscription(Base):
         Index("idx_dps_user_group_exp", "user_id", "group_id", "expires_at"),
         Index("idx_dps_subscription_id", "subscription_id"),
     )
+
+
+class DealerAreaSubscription(Base):
+    """q3r4s5t6u7v8: one paid Dealer entitlement for ONE area (a verified,
+    published Location Master locality record) for one period.
+
+    The area is the purchase unit; its PIN group, state and district are
+    stored as they were at purchase (history stays readable if the catalogue
+    changes). Rows are never updated except ``revoked_at`` and never deleted:
+    expired rows are the purchase history, and a renewal is a NEW row.
+    Access is granted at the area's PIN code (listings carry a postcode, not
+    a locality), see services/brokers.active_dealer_pin_subscriptions."""
+
+    __tablename__ = "dealer_area_subscriptions"
+    id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"), nullable=False)
+    record_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("location_master_records.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    group_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("agent_location_groups.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    area_name = Column(String(255), nullable=False)
+    pincode = Column(String(6), nullable=False)
+    state = Column(String(100), nullable=False)
+    district = Column(String(100), nullable=False)
+    subscription_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("subscriptions.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    payment_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("payments.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    duration_days = Column(Integer, nullable=False)
+    unit_price_paise = Column(BigInteger, nullable=False)
+    purchased_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("payment_id", "record_id", name="uk_das_payment_record"),
+        Index("idx_das_user_record_exp", "user_id", "record_id", "expires_at"),
+        Index("idx_das_user_pin_exp", "user_id", "pincode", "expires_at"),
+        Index("idx_das_subscription", "subscription_id"),
+    )
+
+
+class DealerAreaCheckoutItem(Base):
+    """q3r4s5t6u7v8: the areas of one Dealer area checkout, written with the
+    INITIATED payment. Verify and the webhook activate exactly these rows
+    (the gateway order notes only cross-check count and total), so a large
+    multi-area order never depends on provider note size limits."""
+
+    __tablename__ = "dealer_area_checkout_items"
+    id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    payment_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("payments.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    record_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("location_master_records.id", ondelete="RESTRICT", onupdate="CASCADE"), nullable=False)
+    unit_price_paise = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+    __table_args__ = (UniqueConstraint("payment_id", "record_id", name="uk_daci_payment_record"),)

@@ -23,7 +23,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.services import location_master as lm
-from tests.conftest import auth_header, fixture_admin_headers, register_phone
+from tests.conftest import auth_header, fixture_admin_headers, mint_admin_headers, register_phone
 from tests.test_location_master import _add, _by_pin, _groups, _link, _user, master  # noqa: F401
 from tests.test_payments import (  # noqa: F401
     _captured_payload,
@@ -47,7 +47,9 @@ def _admin_with_role(c, session, role: str) -> dict:
         {"u": tok["user_id"], "r": role},
     )
     session.flush()
-    return auth_header(tok["access_token"])
+    # A real admin-scoped JWT for this role, so the 403s below come from the
+    # role's permission set, not from a customer token being refused outright.
+    return mint_admin_headers(session, tok["user_id"], role)
 
 
 def _seed_listing(session, postcode_id: int, title: str) -> int:

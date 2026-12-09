@@ -57,6 +57,7 @@ router = APIRouter(prefix="/broker", tags=["broker"])
 class AgentPlanSubscribeIn(BaseModel):
     localities: list[str] = Field(default_factory=list, max_length=50)
     group_ids: list[int] = Field(default_factory=list, max_length=50)
+    area_ids: list[int] = Field(default_factory=list, max_length=50)
     duration_days: Literal[30, 60] | None = Field(default=None)
 
 
@@ -81,6 +82,18 @@ def get_dealer_purchased_locations(
     return agent_plan_svc.list_purchased_locations(db, user_id)
 
 
+@router.get("/purchased-areas")
+def get_dealer_purchased_areas(
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    """Deprecated: Area-based dealer subscriptions are retired in favor of PIN-code groups."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Area-based subscriptions are deprecated. Use /broker/purchased-locations.",
+    )
+
+
 @router.post("/plans/{code}/subscribe")
 def subscribe_agent_plan(
     code: str,
@@ -92,7 +105,8 @@ def subscribe_agent_plan(
     no money is charged. Grants coverage and switches the role to BROKER.
     Development environments only: 403 in production (pay via /payments)."""
     result = agent_plan_svc.subscribe_simulated(
-        db, user_id, code, body.localities, body.group_ids, duration_days=body.duration_days
+        db, user_id, code, body.localities, body.group_ids, duration_days=body.duration_days,
+        area_ids=body.area_ids,
     )
     db.commit()
     return result
@@ -106,8 +120,8 @@ def start_agent_trial(
 ):
     """Start the agent free trial with one area: unlimited owner numbers,
     properties in that area only. 409 if a plan is active or the trial was
-    already used; 422 if the area is not served."""
-    result = agent_plan_svc.start_trial(db, user_id, body.locality, body.group_id)
+    already used; 410 if PIN group_id is sent; 422 if the area is not served."""
+    result = agent_plan_svc.start_trial(db, user_id, body.locality, body.group_id, area_id=body.area_id)
     db.commit()
     return result
 

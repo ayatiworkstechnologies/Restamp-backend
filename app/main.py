@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -118,12 +119,51 @@ def _reconcile_location_master() -> None:
         db.close()
 
 
+def _configure_app_logging() -> None:
+    """Ensure `restamp.*` logs (including worker start and email retry warnings)
+    appear in Uvicorn terminal output instead of being filtered at WARNING."""
+    pkg_logger = logging.getLogger("restamp")
+    if pkg_logger.level == logging.NOTSET:
+        pkg_logger.setLevel(logging.INFO)
+    if (
+        "pytest" not in sys.modules
+        and not pkg_logger.handlers
+        and not logging.getLogger().handlers
+    ):
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
+        pkg_logger.addHandler(handler)
+        pkg_logger.propagate = False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Phase 1 hardening: fail fast in production when the JWT secret is
     # missing/weak or dev auth modes are enabled. Messages are
     # non-sensitive (setting names only, never values).
-    from .config import demo_otp_enabled, fixed_otp_in_production, is_production, validate_security_config
+    from .config import (
+        DOTENV_OVERRIDDEN_EMAIL_KEYS,
+        demo_otp_enabled,
+        fixed_otp_in_production,
+        is_production,
+        validate_security_config,
+    )
+    from .services import email_providers
+
+    _configure_app_logging()
+    if DOTENV_OVERRIDDEN_EMAIL_KEYS:
+        log.warning(
+            "Local dev `.env` email configuration replaced conflicting inherited shell variables: %s "
+            "(set RESTAMP_RESPECT_SHELL_EMAIL_ENV=1 to keep shell overrides; never applied in production).",
+            ", ".join(DOTENV_OVERRIDDEN_EMAIL_KEYS),
+        )
+    active_email = email_providers.get_provider()
+    log.info(
+        "Active email provider: configured=%s resolved=%s enabled=%s",
+        (settings.EMAIL_PROVIDER or "disabled").strip().lower(),
+        getattr(active_email, "name", "unknown"),
+        bool(getattr(active_email, "enabled", False)),
+    )
 
     try:
         validate_security_config()

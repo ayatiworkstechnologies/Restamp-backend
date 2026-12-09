@@ -6,9 +6,9 @@
   GET /locations/pincodes?district_id=|state_id=&locality_id=&q=
                                                 PINs of the selected location
 
-  GET /locations/agent-groups?q=&zone=   agent location options: exactly one
-                                         per PIN code, from the published
-                                         Agent Location Master workbook.
+  GET /locations/agent-groups?q=&state=&district=   Dealer PIN options: one
+                                         per PIN code in an Admin-live district,
+                                         from the published Location Master.
 
 Both clients use this one endpoint, so they always show the same options.
 New admin additions appear here as soon as they are published (no app
@@ -16,19 +16,20 @@ release needed).
 """
 from __future__ import annotations
 
-from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import schemas
 from ..db import get_db
 from ..models import City, District, Locality, PhysicalProperty, Postcode, PropertyListing, State, Taluk, Village
-from ..security import get_optional_user_id
+from ..security import ensure_active_user, get_current_user_id, get_optional_user_id
 from ..services import agent_plans as agent_plan_svc
+from ..services import google_places as places_svc
 from ..services import location_master as location_master_svc
 from ..services import location_suggest as suggest_svc
+from ..services import rate_limit as rl_svc
 
 router = APIRouter(prefix="/locations", tags=["locations"])
 
@@ -149,11 +150,90 @@ def buyer_discovery_options(
 def agent_location_groups(
     db: Session = Depends(get_db),
     q: str | None = Query(default=None, max_length=100),
-    zone: Literal["North Chennai", "Central Chennai", "South Chennai"] | None = Query(default=None),
+    district: str | None = Query(default=None, max_length=100),
+    state: str | None = Query(default=None, max_length=100),
     include_status: bool = Query(default=False),
     user_id: int | None = Depends(get_optional_user_id),
 ):
-    data = location_master_svc.list_groups(db, q=q, zone=zone)
+    """THE Dealer PIN catalogue (website and app): one item per purchasable
+    PIN in a district Admin has made live, plus ``states`` (state ->
+    district grouping for filters). The retired Chennai ``zone`` filter is no
+    longer accepted. Purchases are re-checked server-side at checkout and
+    activation (location_master.resolve_group_ids)."""
+    data = location_master_svc.list_groups(db, q=q, district=district, state=state)
     if include_status and user_id is not None:
         data["items"] = agent_plan_svc.attach_location_availability(db, user_id, data["items"])
     return data
+
+
+@router.get("/dealer-areas")
+def dealer_areas(
+    db: Session = Depends(get_db),
+    q: str | None = Query(default=None, max_length=100),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=100),
+    include_status: bool = Query(default=False),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """Deprecated: Area-based dealer purchases are retired in favor of PIN-code groups."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Area-based dealer purchases are deprecated. Use /locations/agent-groups to select PIN-code groups.",
+    )
+
+
+def _places_call(fn, *args):
+    try:
+        return fn(*args)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
+    except places_svc.PlacesUnavailable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Location service unavailable")
+    except places_svc.PlacesUpstreamError:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Location service error")
+
+
+def _active_user(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)) -> int:
+    ensure_active_user(db, user_id)
+    return user_id
+
+
+@router.get("/places/autocomplete", response_model=schemas.PlaceSuggestionsResponse)
+def locations_places_autocomplete(
+    request: Request,
+    q: str = Query(min_length=places_svc.QUERY_MIN, max_length=places_svc.QUERY_MAX),
+    session_token: str | None = Query(default=None, max_length=64),
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    """Authenticated Google Places autocomplete proxy for active users (server key stays private)."""
+    rl_svc.places_limit(db, "places_autocomplete", user_id, request)
+    return {"items": _places_call(places_svc.autocomplete, q, session_token)}
+
+
+@router.get("/places/reverse-geocode", response_model=schemas.PlaceLocationOut)
+def locations_places_reverse_geocode(
+    request: Request,
+    latitude: float = Query(ge=-90, le=90),
+    longitude: float = Query(ge=-180, le=180),
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    rl_svc.places_limit(db, "places_reverse_geocode", user_id, request)
+    return _places_call(places_svc.reverse_geocode, latitude, longitude)
+
+
+@router.get("/places/{place_id}", response_model=schemas.PlaceLocationOut)
+def locations_places_details(
+    place_id: str,
+    request: Request,
+    session_token: str | None = Query(default=None, max_length=64),
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    rl_svc.places_limit(db, "places_details", user_id, request)
+    result = _places_call(places_svc.place_location, place_id, session_token)
+    if result is None:
+        # place_location returns None when Google has no usable coordinates.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    return result

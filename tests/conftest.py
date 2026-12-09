@@ -282,24 +282,60 @@ def _allocate_pincode(session) -> str:
     """Deterministically allocate a free in-range Chennai test pincode.
 
     Cycles 600001–600118 (the application's accepted rule) and returns the
-    first value with no postcode row, so repeated calls — within one test,
-    across tests, and across suite reruns against the same dev database —
+    first value that no location data owns, so repeated calls — within one
+    test, across tests, and across suite reruns against the same database —
     never collide with each other or with pre-existing rows. Probing (not
     randomness) keeps runs reproducible; the whole range is covered before
     giving up. The probe runs on the caller's session, so same-test flushed
     rows and previously committed rows are both skipped.
+
+    "Owned" covers postcodes AND the Dealer Location Master
+    (agent_location_groups, location_master_records): owner listings refuse
+    an invented locality name for a master PIN
+    (owner_listings._is_dealer_master_pincode -> PINCODE_LOCALITY_MISMATCH),
+    so a master PIN is never "free" for a test that invents a locality.
     """
     from sqlalchemy import text as _text
 
     for _ in range(118):
         _postcode_seq["n"] = _postcode_seq["n"] % 118 + 1
         cand = f"{600000 + _postcode_seq['n']}"
-        exists = session.execute(
-            _text("SELECT id FROM postcodes WHERE pincode=:p"), {"p": cand}
+        owned = session.execute(
+            _text(
+                "SELECT 1 FROM postcodes WHERE pincode=:p "
+                "UNION ALL SELECT 1 FROM agent_location_groups WHERE pincode=:p "
+                "UNION ALL SELECT 1 FROM location_master_records WHERE pincode=:p "
+                "LIMIT 1"
+            ),
+            {"p": cand},
         ).fetchone()
-        if not exists:
+        if not owned:
             return cand
-    raise RuntimeError("no free Chennai test pincode in 600001–600118")
+    # The 112-group Dealer Location Master (plus dev postcodes) now owns
+    # nearly every PIN in 600001-600118. Owner listings accept any valid
+    # Indian PIN (schemas.normalize_indian_pincode), so fall back to a probed
+    # out-of-service-area block that the master never uses. Same probe, so a
+    # value that any row already owns is still never returned.
+    for n in range(600201, 601000):
+        cand = str(n)
+        owned = session.execute(
+            _text(
+                "SELECT 1 FROM postcodes WHERE pincode=:p "
+                "UNION ALL SELECT 1 FROM agent_location_groups WHERE pincode=:p "
+                "UNION ALL SELECT 1 FROM location_master_records WHERE pincode=:p "
+                "LIMIT 1"
+            ),
+            {"p": cand},
+        ).fetchone()
+        if not owned:
+            return cand
+    raise RuntimeError(
+        "No free Chennai test pincode in 600001–600118: every PIN in the range is "
+        "already a postcode or part of the Dealer Location Master. This database "
+        "has the location master loaded (scripts/init_location_master.py), which "
+        "exhausts the test PINs; run the suite on a clean disposable database "
+        "without the master seed."
+    )
 
 
 def fresh_pincode(c) -> str:
@@ -333,6 +369,18 @@ def paired_locality(c_or_session, pincode: str, tag: str = "") -> str:
     ).fetchone()
     if row is not None:
         return row[0]
+    # A Dealer Location Master PIN without a postcode row: owner validation
+    # accepts only a published master name for it (location_master.
+    # master_name_keys), so use the group's published primary name.
+    master = session.execute(
+        _text("SELECT g.primary_name FROM agent_location_groups g "
+              "JOIN location_master_state s ON s.id = 1 "
+              "WHERE g.pincode = :p AND g.created_version <= s.published_version "
+              "LIMIT 1"),
+        {"p": pincode},
+    ).fetchone()
+    if master is not None and master[0]:
+        return master[0]
     tag = f"{tag}{pincode}" if tag else f"Pair{pincode}"
     make_postcode(session, tag, pincode=pincode)
     return f"L1{tag}"
@@ -414,12 +462,17 @@ def mint_admin_headers(session, user_id: int, admin_role: str = "SUPER_ADMIN", u
     from app.security import create_admin_access_token
     from app.services import admin_auth
 
+    target_username = (username or admin_auth.AUTHORIZED_ADMIN_EMAIL).strip().lower()
+    session.query(AdminCredential).filter(
+        AdminCredential.username == target_username,
+        AdminCredential.user_id != user_id,
+    ).delete(synchronize_session=False)
     cred = session.get(AdminCredential, user_id)
     if cred is None:
         now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
         cred = AdminCredential(
             user_id=user_id,
-            username=(username or f"test_admin_{user_id}_{os.getpid()}").lower(),
+            username=target_username,
             password_hash=admin_auth.hash_password("TestAdminPass!123"),
             password_updated_at=now,
             failed_attempts=0,

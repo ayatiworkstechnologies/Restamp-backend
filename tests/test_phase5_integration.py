@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import text
 
 from app.db import engine
-from tests.conftest import auth_header, captured_otp_code, make_postcode, register_phone
+from tests.conftest import auth_header, captured_otp_code, make_postcode, mint_admin_headers, register_phone
 from tests.frontend_client import ApiError, FrontendClient, map_error
 
 
@@ -158,6 +158,12 @@ def test_e2e_admin(fx):
     assert e.value.status == 403
     session.execute(text("INSERT INTO admin_accounts (user_id) VALUES (:u)"), {"u": body["user_id"]})
     session.flush()
+    # The customer session stays refused even for an admin account: /admin/*
+    # needs an admin-scoped JWT from admin password login.
+    with pytest.raises(ApiError) as e2:
+        fc.get("/admin/ping")
+    assert e2.value.status == 403
+    fc.token = mint_admin_headers(session, body["user_id"])["Authorization"].removeprefix("Bearer ")
     assert fc.get("/admin/ping")["message"] == "admin ok"
 
 
@@ -276,7 +282,7 @@ def test_regression_foundation_intact(client):
     } - {"alembic_version"}
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(tables) == 63  # + states (h4i5j6k7l8m9); + conversations/messages/conversation_read_states + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
+    assert len(tables) == 64  # + admin_credentials (k7l8m9n0o1p2); + states (h4i5j6k7l8m9); + conversations/messages/conversation_read_states + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "property_visits" in tables
@@ -314,7 +320,7 @@ def test_regression_foundation_intact(client):
 
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(Base.metadata.tables) == 60  # + states (h4i5j6k7l8m9); + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + locality_aliases, notifications, 3 email tables; + rate_limit_windows (o5p6q7r8s9t0), push tables (o5p6q7r8s9t1)
+    assert len(Base.metadata.tables) == 66
 
 
 def test_phase7_e2e_buyer_profile_owner_flow(client):

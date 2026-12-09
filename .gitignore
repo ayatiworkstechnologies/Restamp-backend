@@ -72,3 +72,6 @@ report/
 # Uploaded listing media (local-dev storage; never commit user files)
 /media/
 /media-uploads/
+
+# Local pre-migration database backup (keep on disk, never commit)
+restamp_dev_backup_before_tn_migration.sql

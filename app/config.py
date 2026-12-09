@@ -30,15 +30,30 @@ from sqlalchemy.engine import make_url as _sqlalchemy_make_url
 # - RESTAMP_LOAD_DOTENV=0 disables it entirely.
 # Values are never printed or logged. Same parsing as alembic/env.py.
 _DOTENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+_DEV_ENV_VALUES = {"local", "development", "dev", "test"}
+_LOCAL_EMAIL_KEYS = (
+    "RESTAMP_EMAIL_PROVIDER",
+    "RESTAMP_EMAIL_FROM",
+    "RESTAMP_EMAIL_FROM_NAME",
+    "RESTAMP_EMAIL_SUPPORT",
+    "RESTAMP_APP_BASE_URL",
+    "RESTAMP_RESEND_API_KEY",
+    "RESTAMP_SMTP_HOST",
+    "RESTAMP_SMTP_PORT",
+    "RESTAMP_SMTP_SECURITY",
+    "RESTAMP_SMTP_USERNAME",
+    "RESTAMP_SMTP_PASSWORD",
+    "RESTAMP_SMTP_TEST_RECIPIENT",
+    "RESTAMP_EMAIL_SUBSCRIPTION_REMINDER_DAYS",
+    "RESTAMP_EMAIL_TIMEOUT_SECONDS",
+    "RESTAMP_DISABLE_EMAIL_WORKER",
+)
 
 
-def _load_local_dotenv(path: str = _DOTENV_PATH) -> list[str]:
-    """Fill UNSET environment variables from `path`; returns the names set."""
-    if os.environ.get("RESTAMP_LOAD_DOTENV", "1") == "0" or "pytest" in sys.modules:
-        return []
+def _parse_dotenv_file(path: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
     if not os.path.isfile(path):
-        return []
-    loaded: list[str] = []
+        return parsed
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -49,13 +64,65 @@ def _load_local_dotenv(path: str = _DOTENV_PATH) -> list[str]:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
-                loaded.append(key)
-    return loaded
+            if key:
+                parsed[key] = value
+    return parsed
 
 
-DOTENV_LOADED_KEYS = _load_local_dotenv()
+def _apply_local_dev_email_safeguard(
+    dotenv_values: dict[str, str],
+    environ: dict[str, str] | os._Environ = os.environ,
+) -> tuple[str, ...]:
+    """In explicit local development ONLY, resolve stale inherited shell
+    email variables against backend `.env` so a long-lived IDE terminal cannot
+    silently pin `RESTAMP_EMAIL_PROVIDER=resend` after `.env` switches to SMTP.
+
+    Never runs in production/staging or when RESTAMP_RESPECT_SHELL_EMAIL_ENV=1.
+    Returns names of conflicting shell variables that were reconciled (no values).
+    """
+    if environ.get("RESTAMP_RESPECT_SHELL_EMAIL_ENV", "0") == "1":
+        return ()
+    raw_env = environ["RESTAMP_ENV"] if "RESTAMP_ENV" in environ else dotenv_values.get("RESTAMP_ENV", "")
+    effective_env = raw_env.strip().lower()
+    if effective_env not in _DEV_ENV_VALUES:
+        return ()
+    if "RESTAMP_EMAIL_PROVIDER" not in dotenv_values:
+        return ()
+
+    overridden: list[str] = []
+    for key in _LOCAL_EMAIL_KEYS:
+        if key in dotenv_values:
+            if key in environ and environ[key] != dotenv_values[key]:
+                overridden.append(key)
+            environ[key] = dotenv_values[key]
+        elif (
+            key == "RESTAMP_RESEND_API_KEY"
+            and dotenv_values.get("RESTAMP_EMAIL_PROVIDER", "").strip().lower() != "resend"
+            and key in environ
+        ):
+            overridden.append(key)
+            environ.pop(key, None)
+    return tuple(overridden)
+
+
+def _load_local_dotenv(path: str = _DOTENV_PATH) -> tuple[list[str], tuple[str, ...]]:
+    """Fill UNSET environment variables from `path` and reconcile local-dev
+    email conflicts. Returns (loaded_names, overridden_email_names)."""
+    if os.environ.get("RESTAMP_LOAD_DOTENV", "1") == "0" or "pytest" in sys.modules:
+        return [], ()
+    dotenv_values = _parse_dotenv_file(path)
+    if not dotenv_values:
+        return [], ()
+    loaded: list[str] = []
+    for key, value in dotenv_values.items():
+        if key not in os.environ:
+            os.environ[key] = value
+            loaded.append(key)
+    overridden = _apply_local_dev_email_safeguard(dotenv_values, os.environ)
+    return loaded, overridden
+
+
+DOTENV_LOADED_KEYS, DOTENV_OVERRIDDEN_EMAIL_KEYS = _load_local_dotenv()
 
 
 def _get(name: str, default: str = "") -> str:
@@ -273,6 +340,9 @@ class Settings:
     SMTP_PORT: int = _get_int("RESTAMP_SMTP_PORT", 587)
     SMTP_USERNAME: str = _get("RESTAMP_SMTP_USERNAME", "")
     SMTP_PASSWORD: str = _get("RESTAMP_SMTP_PASSWORD", "")
+    SMTP_SECURITY: str = _get("RESTAMP_SMTP_SECURITY", "auto")
+    SMTP_TEST_RECIPIENT: str = _get("RESTAMP_SMTP_TEST_RECIPIENT", "")
+    EMAIL_SUBSCRIPTION_REMINDER_DAYS: int = _get_int("RESTAMP_EMAIL_SUBSCRIPTION_REMINDER_DAYS", 3)
     EMAIL_TIMEOUT_SECONDS: int = _get_int("RESTAMP_EMAIL_TIMEOUT_SECONDS", 15)
 
     # Google Maps Platform server key for the property-location proxy
@@ -444,6 +514,38 @@ def payment_bypass_enabled() -> bool:
     if is_production():
         return False
     return os.environ.get("RESTAMP_PAYMENT_BYPASS", "1").strip() != "0"
+
+
+def _positive_env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def email_otp_per_email_limit_hour() -> int:
+    """Hourly per-email OTP limit: 50 in local dev (env-tunable), strictly 5 in production."""
+    if is_production():
+        return min(5, _positive_env_int("RESTAMP_EMAIL_OTP_PROD_REQ_PER_EMAIL_HOUR", 5))
+    return _positive_env_int("RESTAMP_EMAIL_OTP_DEV_REQ_PER_EMAIL_HOUR", 50)
+
+
+def email_otp_per_ip_limit_hour() -> int:
+    """Hourly per-IP OTP limit: 50 in local dev (env-tunable), strictly 20 in production."""
+    if is_production():
+        return min(20, _positive_env_int("RESTAMP_EMAIL_OTP_PROD_REQ_PER_IP_HOUR", 20))
+    return _positive_env_int("RESTAMP_EMAIL_OTP_DEV_REQ_PER_IP_HOUR", 50)
+
+
+def email_otp_verify_per_ip_limit_hour() -> int:
+    """Hourly per-IP OTP verification limit: 50 in local dev, 30 in production."""
+    if is_production():
+        return 30
+    return _positive_env_int("RESTAMP_EMAIL_OTP_DEV_VERIFY_PER_IP_HOUR", 50)
 
 
 def demo_otp_enabled() -> bool:

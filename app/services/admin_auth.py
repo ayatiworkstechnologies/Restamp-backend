@@ -44,12 +44,41 @@ _MAX_MEM = 64 * 1024 * 1024
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.@+-]{2,190}$")
 _SPECIAL_RE = re.compile(r"[^A-Za-z0-9\s]")
+AUTHORIZED_ADMIN_EMAIL = "s.roshan0202@gmail.com"
 
 _DUMMY_SALT = b"restamp-admin-dummy-salt"
 
 
+def is_authorized_admin_email(email: str | None) -> bool:
+    """Return True only for the single normalized authorized Admin email."""
+    normalized = str(email or "").strip().lower()
+    return bool(normalized) and hmac.compare_digest(normalized, AUTHORIZED_ADMIN_EMAIL)
+
+
 def _utcnow_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def next_password_updated_at(previous: datetime | None, now: datetime) -> datetime:
+    """The new password_updated_at for a rotation: strictly later than the
+    previous value, in whole seconds (naive UTC).
+
+    Admin JWTs carry pwd_v = password_version_epoch(password_updated_at), and a
+    token is valid only while pwd_v matches. The column (MySQL DATETIME, no
+    fractional seconds) and the epoch are whole seconds, so a rotation in the
+    same second as the previous one (or as a token's issue) would reproduce
+    the same pwd_v and leave old tokens valid. Advancing to at least
+    previous + 1s guarantees every rotation changes pwd_v. Callers hold the
+    credential row lock (SELECT ... FOR UPDATE), so concurrent rotations are
+    serialised and each one advances past the last committed value.
+    """
+    now = now.replace(microsecond=0)
+    if previous is None:
+        return now
+    if previous.tzinfo is not None:
+        previous = previous.astimezone(timezone.utc).replace(tzinfo=None)
+    floor = previous.replace(microsecond=0) + timedelta(seconds=1)
+    return now if now >= floor else floor
 
 
 def password_version_epoch(dt: datetime) -> int:
@@ -183,6 +212,11 @@ def set_admin_credentials(
 ) -> AdminCredential:
     """Create or rotate an admin's dedicated login username + password hash."""
     norm_user = normalize_username(username)
+    if not is_authorized_admin_email(norm_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This email is not authorized for admin access.",
+        )
     validate_password_strength(password)
 
     admin_acct = db.get(AdminAccount, target_user_id)
@@ -193,6 +227,11 @@ def set_admin_credentials(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="User account is not active",
+        )
+    if user.email and not is_authorized_admin_email(user.email):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This email is not authorized for admin access.",
         )
 
     conflict = (
@@ -210,10 +249,15 @@ def set_admin_credentials(
         )
 
     now = _utcnow_naive()
+    # populate_existing(): the row lock must come with the row's CURRENT
+    # values. A caller (change_own_password) may already hold this object in
+    # the session from before the lock; reusing that stale copy could let two
+    # concurrent rotations compute the same password version.
     cred = (
         db.query(AdminCredential)
         .filter(AdminCredential.user_id == target_user_id)
         .with_for_update()
+        .populate_existing()
         .first()
     )
     pw_hash = hash_password(password)
@@ -230,7 +274,7 @@ def set_admin_credentials(
     else:
         cred.username = norm_user
         cred.password_hash = pw_hash
-        cred.password_updated_at = now
+        cred.password_updated_at = next_password_updated_at(cred.password_updated_at, now)
         cred.failed_attempts = 0
         cred.locked_until = None
 
@@ -263,6 +307,14 @@ def authenticate_admin(
         )
 
     _enforce_login_rate_limits(db, raw_user, request)
+
+    if not is_authorized_admin_email(raw_user):
+        _dummy_verify(password)
+        log.warning("Admin login rejected for unauthorized email bucket=%s", _username_bucket_id(raw_user))
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This email is not authorized for admin access.",
+        )
 
     cred = (
         db.query(AdminCredential)
@@ -303,6 +355,12 @@ def authenticate_admin(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account disabled",
+        )
+    if not is_authorized_admin_email(cred.username) or (user.email and not is_authorized_admin_email(user.email)):
+        _dummy_verify(password)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This email is not authorized for admin access.",
         )
 
     if not verify_password(password, cred.password_hash):

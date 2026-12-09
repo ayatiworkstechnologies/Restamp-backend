@@ -186,6 +186,7 @@ def _plan_by_code(db: Session, code: str):
 async def create_checkout(
     db: Session, user_id: int, kind: str, code: str, localities: list[str] | None = None,
     group_ids: list[int] | None = None, duration_days: int | None = None,
+    area_ids: list[int] | None = None,
 ) -> dict:
     """Create a Razorpay order for a plan and record the INITIATED payment.
 
@@ -211,6 +212,11 @@ async def create_checkout(
     charge_amount_paise = int(plan.price_paise)
     result_extra: dict = {}
     plan_extra: dict = {"locality_limit": plan.locality_limit} if kind == "agent" else {}
+    if kind == "agent" and area_ids:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
+        )
     if kind == "agent" and plan.code in agent_plan_svc.PIN_PLAN_CODES:
         groups = agent_plan_svc._resolve_pin_groups_strict(db, group_ids)
         agent_plan_svc.ensure_pin_groups_purchasable(db, user_id, groups)
@@ -448,6 +454,17 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
         )
     result["payment_id"] = locked.id
     result["status"] = locked.status
+    if result.get("activated") and locked.activation_review_status != "PENDING":
+        from . import email as email_svc
+
+        email_svc.enqueue_transactional(
+            db,
+            user_id=locked.user_id,
+            template="PAYMENT_CONFIRMED",
+            dedupe_key=f"payment:{locked.id}:confirmed",
+            message=f"Your payment for RESTAMP {plan_row.name} was confirmed and your plan benefits are now active.",
+            target_kind="ACCOUNT",
+        )
     return result
 
 

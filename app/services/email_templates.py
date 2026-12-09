@@ -83,6 +83,73 @@ _TARGET_PATHS = {
     "ACCOUNT": "/profile",
 }
 
+# Email-only transactional templates (keep `TEMPLATES` strictly 1:1 with
+# `notifications._TYPES` so in-app notification tests stay exact).
+TRANSACTIONAL_TEMPLATES: dict[str, _Template] = {
+    "EMAIL_LOGIN_OTP": _Template(
+        "VERIFICATION",
+        "Your RESTAMP sign-in code",
+        "Sign in to RESTAMP",
+        None,
+    ),
+    "EMAIL_CHANGE_OTP": _Template(
+        "VERIFICATION",
+        "Confirm your new email address for RESTAMP",
+        "Confirm your new email address",
+        None,
+    ),
+    "ACCOUNT_WELCOME": _Template(
+        "ACCOUNT",
+        "Welcome to RESTAMP",
+        "Welcome to RESTAMP",
+        "Open RESTAMP",
+        "Your RESTAMP email address is verified and your account is ready. "
+        "You can now receive important listing, enquiry, visit, and subscription updates here.",
+    ),
+    "LISTING_SUBMITTED": _Template(
+        "LISTING",
+        "Property submitted for review on RESTAMP",
+        "Property submission received",
+        "View listing",
+    ),
+    "LISTING_STATUS_CHANGED": _Template(
+        "LISTING",
+        "Update on your RESTAMP property listing",
+        "Listing status updated",
+        "View listing",
+    ),
+    "SUBSCRIPTION_CONFIRMED": _Template(
+        "ACCOUNT",
+        "Your RESTAMP subscription is active",
+        "Subscription activated",
+        "View plan",
+    ),
+    "PAYMENT_CONFIRMED": _Template(
+        "ACCOUNT",
+        "Payment confirmation from RESTAMP",
+        "Payment confirmed",
+        "View payments",
+    ),
+    "SUBSCRIPTION_EXPIRING": _Template(
+        "ACCOUNT",
+        "Your RESTAMP subscription expires soon",
+        "Subscription expiry reminder",
+        "Renew plan",
+    ),
+    "SMTP_TEST": _Template(
+        "ACCOUNT",
+        "RESTAMP SMTP Delivery Test",
+        "SMTP delivery test succeeded",
+        None,
+        "This automated test message confirms that RESTAMP's SMTP transport "
+        "connected, authenticated, and handed this message to the mail relay.",
+    ),
+}
+
+
+def template_spec(template: str) -> _Template | None:
+    return TEMPLATES.get(template) or TRANSACTIONAL_TEMPLATES.get(template)
+
 
 def _base_url() -> str | None:
     base = (settings.APP_BASE_URL or "").strip().rstrip("/")
@@ -115,38 +182,48 @@ def _support_line() -> str:
 
 def _html(heading: str, paragraphs: list[str], code: str | None, button: str | None, link: str | None) -> str:
     support = _support_line()
+    preheader = escape((paragraphs[0] if paragraphs else heading)[:140])
     body = "".join(
-        f'<p style="margin:0 0 14px;font-size:15px;line-height:22px;color:#334155;">{escape(p)}</p>' for p in paragraphs
+        f'<p style="margin:0 0 14px;font-size:15px;line-height:24px;color:#334155;">{escape(p)}</p>' for p in paragraphs
     )
     code_block = (
-        f'<p style="margin:6px 0 18px;font-size:30px;letter-spacing:8px;font-weight:700;color:#0F172A;">{escape(code)}</p>'
+        '<div style="margin:12px 0 20px;padding:16px 20px;background:#F8FAFC;border:1px solid #E2E8F0;'
+        'border-radius:12px;text-align:center;">'
+        f'<span style="font-size:30px;letter-spacing:8px;font-weight:700;color:#0F172A;font-family:monospace;">{escape(code)}</span>'
+        '</div>'
         if code else ""
     )
     button_block = (
-        f'<p style="margin:8px 0 6px;"><a href="{escape(link, quote=True)}" '
+        f'<p style="margin:18px 0 6px;"><a href="{escape(link, quote=True)}" '
         f'style="display:inline-block;background:#2563EB;color:#FFFFFF;text-decoration:none;'
-        f'font-size:14px;font-weight:600;padding:11px 22px;border-radius:999px;">{escape(button)}</a></p>'
+        f'font-size:14px;font-weight:600;padding:12px 24px;border-radius:999px;">{escape(button)}</a></p>'
         if button and link else ""
     )
     support_block = (
         f'<p style="margin:0 0 6px;">Need help? Contact {escape(support)}.</p>' if support else ""
     )
+    font_stack = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,Helvetica,sans-serif"
     return (
-        '<!doctype html><html><body style="margin:0;padding:0;background:#F6F7F9;">'
-        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F6F7F9;padding:24px 12px;">'
+        '<!doctype html><html lang="en"><head>'
+        '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">'
+        '</head><body style="margin:0;padding:0;background:#F1F5F9;">'
+        f'<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{preheader}</div>'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F1F5F9;padding:24px 12px;">'
         '<tr><td align="center">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-        'style="max-width:520px;background:#FFFFFF;border:1px solid #EEF0F3;border-radius:16px;">'
-        f'<tr><td style="padding:22px 26px 6px;font-family:Arial,Helvetica,sans-serif;font-size:20px;'
-        f'font-weight:800;letter-spacing:4px;color:#0E2773;">{BRAND}</td></tr>'
-        '<tr><td style="padding:10px 26px 24px;font-family:Arial,Helvetica,sans-serif;">'
-        f'<h1 style="margin:8px 0 14px;font-size:20px;line-height:26px;color:#0F172A;">{escape(heading)}</h1>'
+        'style="max-width:560px;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;">'
+        f'<tr><td style="padding:20px 28px;background:#0E2773;font-family:{font_stack};">'
+        f'<span style="font-size:20px;font-weight:800;letter-spacing:4px;color:#FFFFFF;">{BRAND}</span>'
+        '<span style="display:block;margin-top:4px;font-size:12px;color:#BFDBFE;">Verified Real Estate Marketplace</span>'
+        '</td></tr>'
+        f'<tr><td style="padding:26px 28px 24px;font-family:{font_stack};">'
+        f'<h1 style="margin:0 0 14px;font-size:21px;line-height:28px;font-weight:700;color:#0F172A;">{escape(heading)}</h1>'
         f'{body}{code_block}{button_block}'
         '</td></tr>'
-        '<tr><td style="padding:16px 26px 22px;border-top:1px solid #EEF0F3;font-family:Arial,Helvetica,sans-serif;'
+        f'<tr><td style="padding:18px 28px 22px;background:#F8FAFC;border-top:1px solid #E2E8F0;font-family:{font_stack};'
         'font-size:12px;line-height:18px;color:#64748B;">'
         f'{support_block}'
-        f'<p style="margin:0;">This is a service email from {BRAND} about your account or activity.</p>'
+        f'<p style="margin:0;">This is a transactional service email from {BRAND} regarding your account or activity.</p>'
         '</td></tr></table></td></tr></table></body></html>'
     )
 
@@ -162,22 +239,37 @@ def _text(heading: str, paragraphs: list[str], code: str | None, button: str | N
     lines += ["", "--"]
     if support:
         lines.append(f"Need help? Contact {support}.")
-    lines.append(f"This is a service email from {BRAND} about your account or activity.")
+    lines.append(f"This is a transactional service email from {BRAND} regarding your account or activity.")
     return "\n".join(lines)
 
 
 def render(template: str, *, message: str | None = None, target_kind: str | None = None,
            code: str | None = None, code_minutes: int | None = None) -> tuple[str, str, str]:
     """(subject, text, html) for one email. Raises KeyError for an unknown template."""
-    spec = TEMPLATES[template]
-    if template == "VERIFY_EMAIL":
+    spec = template_spec(template)
+    if spec is None:
+        raise KeyError(template)
+    if template in ("VERIFY_EMAIL", "EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP"):
         if not code:
             raise ValueError("verification email needs a code")
-        paragraphs = [
-            f"Enter this code in {BRAND} to confirm that this email address is yours.",
-            f"The code expires in {int(code_minutes or 15)} minutes and can be used once. "
-            "If you did not ask for it, you can ignore this email — nothing will change.",
-        ]
+        if template == "EMAIL_LOGIN_OTP":
+            paragraphs = [
+                f"Enter this 6-digit code in {BRAND} to sign in to your account.",
+                f"The code expires in {int(code_minutes or 10)} minutes and can only be used once. "
+                "If you did not request a sign-in code, you can safely ignore this email.",
+            ]
+        elif template == "EMAIL_CHANGE_OTP":
+            paragraphs = [
+                f"Enter this 6-digit verification code in {BRAND} to confirm changing your account email address.",
+                f"The code expires in {int(code_minutes or 10)} minutes and can only be used once. "
+                "If you did not request an email change, your current email remains unchanged and you can safely ignore this email.",
+            ]
+        else:
+            paragraphs = [
+                f"Enter this code in {BRAND} to confirm that this email address is yours.",
+                f"The code expires in {int(code_minutes or 15)} minutes and can be used once. "
+                "If you did not ask for it, you can ignore this email — nothing will change.",
+            ]
         link = None
     else:
         text = (spec.fixed_message or message or "").strip()

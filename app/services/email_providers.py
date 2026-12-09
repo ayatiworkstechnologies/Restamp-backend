@@ -38,13 +38,25 @@ import smtplib
 import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage as _MimeMessage
-from email.utils import formataddr, make_msgid
+from email.utils import formataddr, formatdate, make_msgid
 
 import httpx
 
 from ..config import is_production, settings
 
 log = logging.getLogger("restamp.email")
+
+_SMTP_SECURITY_MODES = ("auto", "starttls", "ssl", "tls")
+
+
+def _clean_header_email(value: str | None) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or "@" not in cleaned or any(c.isspace() or ord(c) < 33 or ord(c) == 127 for c in cleaned):
+        return ""
+    local, domain = cleaned.rsplit("@", 1)
+    if not local or "." not in domain:
+        return ""
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -154,7 +166,8 @@ class SmtpProvider:
     enabled = True
 
     def __init__(self, host: str, port: int, username: str, password: str,
-                 sender_email: str, sender_name: str, timeout: float) -> None:
+                 sender_email: str, sender_name: str, timeout: float,
+                 security: str = "auto", reply_to: str | None = None) -> None:
         self._host = host
         self._port = port
         self._username = username
@@ -162,45 +175,96 @@ class SmtpProvider:
         self._sender_email = sender_email
         self._sender_name = sender_name
         self._timeout = timeout
+        sec = (security or "auto").strip().lower()
+        if sec not in _SMTP_SECURITY_MODES:
+            sec = "auto"
+        self._security = sec
+        self._reply_to = _clean_header_email(reply_to)
+
+    def _effective_security(self) -> str:
+        if self._security == "auto":
+            return "ssl" if self._port == 465 else "starttls"
+        return "ssl" if self._security in ("ssl", "tls") else "starttls"
+
+    def _connect_and_auth(self):
+        context = ssl.create_default_context()  # certificate + hostname verification always on
+        if self._effective_security() == "ssl":
+            client = smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout, context=context)
+        else:
+            client = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
+        return client, context
+
+    @staticmethod
+    def _map_smtp_error(exc: Exception) -> EmailSendError:
+        if isinstance(exc, EmailSendError):
+            return exc
+        if isinstance(exc, smtplib.SMTPRecipientsRefused):
+            return EmailSendError("recipient")
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            return EmailSendError("config")
+        if isinstance(exc, smtplib.SMTPResponseException):
+            code = int(getattr(exc, "smtp_code", 0) or 0)
+            if code in (421, 450, 451, 452):
+                return EmailSendError("rate_limit" if code in (421, 452) else "retry")
+            if 500 <= code < 600:
+                return EmailSendError("recipient" if code in (550, 551, 553) else "config")
+            return EmailSendError("retry")
+        if isinstance(exc, ssl.SSLError):
+            return EmailSendError("config")
+        if isinstance(exc, (OSError, smtplib.SMTPException)):
+            return EmailSendError("retry")
+        return EmailSendError("retry")
+
+    def check_connection(self) -> dict:
+        """Verify TCP/TLS/STARTTLS handshake and SMTP auth without sending a message."""
+        sec = self._effective_security()
+        try:
+            client, context = self._connect_and_auth()
+            with client:
+                if sec != "ssl":
+                    client.starttls(context=context)
+                if self._username:
+                    client.login(self._username, self._password)
+                if hasattr(client, "noop"):
+                    client.noop()
+        except Exception as exc:
+            raise self._map_smtp_error(exc) from None
+        return {
+            "connected": True,
+            "authenticated": bool(self._username),
+            "security": sec,
+            "host": self._host,
+            "port": self._port,
+        }
 
     def send(self, message: EmailMessage, idempotency_key: str) -> str | None:
+        clean_to = _clean_header_email(message.to)
+        if not clean_to:
+            raise EmailSendError("recipient")
         mime = _MimeMessage()
         mime["From"] = formataddr((self._sender_name, self._sender_email))
-        mime["To"] = message.to
-        mime["Subject"] = message.subject
+        mime["To"] = clean_to
+        if self._reply_to:
+            mime["Reply-To"] = self._reply_to
+        mime["Subject"] = str(message.subject or "").replace("\r", " ").replace("\n", " ").strip()
+        mime["Date"] = formatdate(localtime=False)
         message_id = make_msgid(idstring=idempotency_key[:40], domain=self._sender_email.rsplit("@", 1)[-1])
         mime["Message-ID"] = message_id
         mime.set_content(message.text)
         mime.add_alternative(message.html, subtype="html")
-        context = ssl.create_default_context()  # certificate + hostname verification on
+        sec = self._effective_security()
         try:
-            if self._port == 465:
-                client = smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout, context=context)
-            else:
-                client = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
+            client, context = self._connect_and_auth()
             with client:
-                if self._port != 465:
+                if sec != "ssl":
                     client.starttls(context=context)  # never send credentials in clear text
                 if self._username:
                     client.login(self._username, self._password)
                 refused = client.send_message(mime)
             if refused:
                 raise EmailSendError("recipient")
-        except EmailSendError:
-            raise
-        except smtplib.SMTPRecipientsRefused:
-            raise EmailSendError("recipient") from None
-        except smtplib.SMTPAuthenticationError:
-            raise EmailSendError("config") from None
-        except smtplib.SMTPResponseException as exc:
-            code = int(getattr(exc, "smtp_code", 0) or 0)
-            if code in (421, 450, 451, 452):
-                raise EmailSendError("rate_limit" if code in (421, 452) else "retry") from None
-            if 500 <= code < 600:
-                raise EmailSendError("recipient" if code in (550, 551, 553) else "config") from None
-            raise EmailSendError("retry") from None
-        except (OSError, smtplib.SMTPException):
-            raise EmailSendError("retry") from None
+        except Exception as exc:
+            raise self._map_smtp_error(exc) from None
         return message_id.strip("<>")[:191]
 
 
@@ -241,7 +305,7 @@ def get_provider():
             _warn_once("RESTAMP_EMAIL_PROVIDER=log is development-only; email stays disabled.")
             return DisabledProvider()
         return LogProvider()
-    if choice in ("resend", "smtp") and "@" not in sender_email:
+    if choice in ("resend", "smtp") and not _clean_header_email(sender_email):
         _warn_once("Email provider selected but RESTAMP_EMAIL_FROM is not set; email stays disabled.")
         return DisabledProvider()
     if choice == "resend":
@@ -250,9 +314,73 @@ def get_provider():
             return DisabledProvider()
         return ResendProvider(settings.RESEND_API_KEY, _sender(), timeout)
     if choice == "smtp":
-        if not settings.SMTP_HOST:
+        host = (settings.SMTP_HOST or "").strip()
+        if not host:
             _warn_once("RESTAMP_SMTP_HOST is not set; email stays disabled.")
             return DisabledProvider()
-        return SmtpProvider(settings.SMTP_HOST, int(settings.SMTP_PORT or 587), settings.SMTP_USERNAME,
-                            settings.SMTP_PASSWORD, sender_email, (settings.EMAIL_FROM_NAME or "").strip(), timeout)
+        port = int(settings.SMTP_PORT or 587)
+        if not (1 <= port <= 65535):
+            _warn_once("RESTAMP_SMTP_PORT must be between 1 and 65535; email stays disabled.")
+            return DisabledProvider()
+        security = (getattr(settings, "SMTP_SECURITY", "auto") or "auto").strip().lower()
+        if security not in _SMTP_SECURITY_MODES:
+            _warn_once("RESTAMP_SMTP_SECURITY must be auto, starttls, ssl, or tls; email stays disabled.")
+            return DisabledProvider()
+        username = (settings.SMTP_USERNAME or "").strip()
+        password = settings.SMTP_PASSWORD or ""
+        if bool(username) != bool(password):
+            _warn_once("RESTAMP_SMTP_USERNAME and RESTAMP_SMTP_PASSWORD must both be set; email stays disabled.")
+            return DisabledProvider()
+        return SmtpProvider(
+            host,
+            port,
+            username,
+            password,
+            sender_email,
+            (settings.EMAIL_FROM_NAME or "").strip(),
+            timeout,
+            security=security,
+            reply_to=(settings.EMAIL_SUPPORT or "").strip() or None,
+        )
     return DisabledProvider()
+
+
+def send_test_email(to_email: str | None = None) -> dict:
+    """Verify live SMTP connection/auth and send ONE branded test email to the
+    explicitly configured RESTAMP_SMTP_TEST_RECIPIENT address.
+
+    Never accepts arbitrary recipients when SMTP_TEST_RECIPIENT is missing or
+    mismatched, and never returns or logs SMTP credentials.
+    """
+    from . import email as email_svc
+    from . import email_templates
+
+    configured_target = (getattr(settings, "SMTP_TEST_RECIPIENT", "") or "").strip()
+    if not configured_target:
+        raise ValueError("RESTAMP_SMTP_TEST_RECIPIENT is not configured.")
+    normalized_configured = email_svc.normalize_email(configured_target)
+    if to_email is not None and email_svc.normalize_email(to_email) != normalized_configured:
+        raise ValueError("Test emails may only be sent to RESTAMP_SMTP_TEST_RECIPIENT.")
+
+    provider = get_provider()
+    if not getattr(provider, "enabled", False) or getattr(provider, "name", "") != "smtp":
+        raise EmailSendError("config")
+
+    conn_info = provider.check_connection()
+    subject, text_body, html_body = email_templates.render("SMTP_TEST")
+    message_id = provider.send(
+        EmailMessage(to=normalized_configured, subject=subject, text=text_body, html=html_body),
+        f"restamp-smtp-test-{normalized_configured}",
+    )
+    log.info("SMTP test email handed to relay (host=%s port=%s)", conn_info["host"], conn_info["port"])
+    return {
+        "status": "accepted_by_smtp",
+        "provider": "smtp",
+        "host": conn_info["host"],
+        "port": conn_info["port"],
+        "security": conn_info["security"],
+        "authenticated": conn_info["authenticated"],
+        "recipient": email_svc.mask_email(normalized_configured),
+        "message_id": message_id,
+        "note": "SMTP relay accepted the message; verify recipient inbox/spam and provider delivery logs to confirm inbox delivery.",
+    }

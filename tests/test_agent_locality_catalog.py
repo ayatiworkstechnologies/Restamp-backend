@@ -29,7 +29,7 @@ from sqlalchemy import text
 
 from app.services import agent_plans as plan_svc
 from app.services import localities as loc_svc
-from tests.conftest import grant_test_posting_plan, grant_test_posting_plan, auth_header, register_phone
+from tests.conftest import grant_test_posting_plan, grant_test_posting_plan, auth_header, register_phone, mint_admin_headers
 
 _n = {"i": 0}
 
@@ -55,10 +55,13 @@ def _user(c, role="BUYER"):
 
 
 def _admin(c, session, admin_role="SUPER_ADMIN"):
-    h, uid = _user(c)
+    # /admin/* accepts only admin-scoped JWTs backed by admin_accounts +
+    # admin_credentials (deps._verify_admin_claims); a customer token is
+    # refused even for an admin user, so mint a real admin token.
+    _h, uid = _user(c)
     session.execute(text("INSERT INTO admin_accounts (user_id, admin_role) VALUES (:u, :r)"), {"u": uid, "r": admin_role})
     session.flush()
-    return h, uid
+    return mint_admin_headers(session, uid, admin_role), uid
 
 
 def _free_pins(session, n):

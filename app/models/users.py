@@ -15,6 +15,8 @@ class User(Base):
     # Exclusive poster capability (NULL = Buyer only). Never set by a mode
     # switch; see services/capabilities.py and migration r8s9t0u1v2w3.
     poster_type = Column(Enum("OWNER","BROKER"), nullable=True)
+    owner_payment_prompt_seen_at = Column(DateTime, nullable=True)
+    dealer_payment_prompt_seen_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
     updated_at = Column(mysql.TIMESTAMP(), server_default=text('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'), nullable=False)
     

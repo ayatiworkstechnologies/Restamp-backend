@@ -34,6 +34,8 @@ def master(client, tmp_path, monkeypatch):
     # rolled-back test transaction so tests always seed from a clean slate.
     for tbl in (
         "dealer_pin_subscriptions",
+        "dealer_coverage_districts",
+        "dealer_coverage_states",
         "location_publish_log",
         "agent_location_groups",
         "location_master_records",
@@ -125,11 +127,13 @@ def test_agent_search_by_pin_primary_and_locality(master, q, pin):
     assert pin in {g["pincode"] for g in _groups(c, q=q)["items"]}
 
 
-def test_zone_filter(master):
+def test_zone_filter_is_retired(master):
+    """p2q3r4s5t6u7: Dealers no longer filter by Chennai zone; the old query
+    parameter is ignored (state/district filters replace it)."""
     c, _, _ = master
-    items = _groups(c, zone="South Chennai")["items"]
-    assert items and {g["zone"] for g in items} == {"South Chennai"}
-    assert c.get("/locations/agent-groups", params={"zone": "West Chennai"}).status_code == 422
+    assert _groups(c, zone="South Chennai")["total"] == _groups(c)["total"] == 112
+    assert c.get("/locations/agent-groups", params={"zone": "West Chennai"}).status_code == 200
+    assert _groups(c, district="Chennai", state="Tamil Nadu")["total"] == 112
 
 
 # --------------------------------------------------------- admin additions ---
@@ -214,10 +218,11 @@ def test_admin_authorization(master):
     assert c.get("/admin/location-master", headers=h).status_code == 403
 
 
-def test_no_bulk_import_endpoint(master):
+def test_admin_import_endpoints_present(master):
     c, _, _ = master
     paths = c.get("/openapi.json").json()["paths"] if c.get("/openapi.json").status_code == 200 else {}
-    assert not [p for p in paths if "location" in p and ("import" in p or "bulk" in p or "upload" in p)]
+    import_paths = sorted(p for p in paths if "location" in p and ("import" in p or "bulk" in p or "upload" in p))
+    assert import_paths == ["/admin/location-master/import", "/admin/location-master/import-preview"]
 
 
 def test_admin_list_and_search(master):

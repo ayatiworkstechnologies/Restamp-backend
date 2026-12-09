@@ -18,7 +18,7 @@ code commits its attempt counter, so guesses are limited.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from ..config import is_development
 from ..db import get_db
 from ..security import get_current_user
 from ..services import email as email_svc
+from ..services import email_change as email_change_svc
 
 router = APIRouter(prefix="/users/me/email", tags=["email"])
 
@@ -94,3 +95,32 @@ def remove_my_email(db: Session = Depends(get_db), user=Depends(get_current_user
     email_svc.remove_email(db, int(user.id))
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/change/request", response_model=schemas.EmailChangeRequestOut)
+def request_email_change(
+    body: schemas.EmailChangeRequestIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Send a 6-digit SMTP OTP to `new_email` without changing the current email yet.
+    Never returns any OTP or development code in the response."""
+    return email_change_svc.request_email_change(db, int(user.id), body.new_email, request=request)
+
+
+@router.post("/change/verify", response_model=schemas.EmailChangeVerifyOut)
+def verify_email_change(
+    body: schemas.EmailChangeVerifyIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Verify the 6-digit OTP and atomically update the caller's email identity."""
+    return email_change_svc.verify_email_change(
+        db,
+        int(user.id),
+        body.new_email,
+        body.code,
+        request=request,
+    )

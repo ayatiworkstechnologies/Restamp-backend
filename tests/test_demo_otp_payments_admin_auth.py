@@ -67,9 +67,13 @@ def _set_prod(monkeypatch, **overrides):
         monkeypatch.setattr(s, k, v)
 
 
-def _create_admin_with_creds(c, session, *, phone=ADMIN_PHONE, username="ops.admin@restamp.in", password=ADMIN_PASS, role="SUPER_ADMIN"):
+def _create_admin_with_creds(c, session, *, phone=ADMIN_PHONE, username=admin_auth_svc.AUTHORIZED_ADMIN_EMAIL, password=ADMIN_PASS, role="SUPER_ADMIN"):
     tok = register_phone(c, phone)
     uid = tok["user_id"]
+    session.execute(
+        text("DELETE FROM admin_credentials WHERE username = :un AND user_id != :u"),
+        {"un": username.strip().lower(), "u": uid},
+    )
     session.execute(
         text("INSERT INTO admin_accounts (user_id, admin_role) VALUES (:u, :r)"),
         {"u": uid, "r": role},
@@ -457,10 +461,10 @@ def test_customer_jwts_rejected_on_admin_routes_every_env(client, monkeypatch, e
 
 def test_admin_login_success_lockout_audit_and_password_rotation(client, monkeypatch):
     c, session = client
-    uid, _ = _create_admin_with_creds(c, session, username="Ops.Chief@restamp.in", password=ADMIN_PASS)
+    uid, _ = _create_admin_with_creds(c, session, username="S.Roshan0202@GMAIL.COM", password=ADMIN_PASS)
 
     # Admin login succeeds
-    ok = c.post("/admin/auth/login", json={"username": "ops.chief@restamp.in", "password": ADMIN_PASS})
+    ok = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": ADMIN_PASS})
     assert ok.status_code == 200, ok.text
     body = ok.json()
     assert body["user_id"] == uid and body["admin_role"] == "SUPER_ADMIN"
@@ -484,12 +488,12 @@ def test_admin_login_success_lockout_audit_and_password_rotation(client, monkeyp
     # Wrong attempts trigger DB lockout + audit logs
     monkeypatch.setattr(config_module.settings, "ADMIN_LOGIN_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(config_module.settings, "ADMIN_LOGIN_LOCKOUT_SECONDS", 300)
-    r1 = c.post("/admin/auth/login", json={"username": "ops.chief@restamp.in", "password": "WrongPassword!1"})
+    r1 = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": "WrongPassword!1"})
     assert r1.status_code == 401
-    r2 = c.post("/admin/auth/login", json={"username": "ops.chief@restamp.in", "password": "WrongPassword!1"})
+    r2 = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": "WrongPassword!1"})
     assert r2.status_code == 429 and int(r2.headers["Retry-After"]) >= 60
     # Even right password blocked while locked
-    r3 = c.post("/admin/auth/login", json={"username": "ops.chief@restamp.in", "password": new_pw})
+    r3 = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": new_pw})
     assert r3.status_code == 429
 
     actions = [
@@ -503,10 +507,55 @@ def test_admin_login_success_lockout_audit_and_password_rotation(client, monkeyp
     assert "ADMIN_LOGIN_LOCKED" in actions
 
 
+def test_admin_password_rotation_in_same_second_invalidates_old_token(client, monkeypatch):
+    """Regression: pwd_v is whole-second, so a password change in the SAME
+    second as the token's issue used to leave the old admin token valid.
+    The clock is pinned so credentials, login and rotation share one second."""
+    c, session = client
+    frozen = datetime(2031, 6, 1, 9, 30, 15)
+    monkeypatch.setattr(admin_auth_svc, "_utcnow_naive", lambda: frozen)
+    uid, _ = _create_admin_with_creds(
+        c, session, phone="+919811100077", username="s.roshan0202@gmail.com", password=ADMIN_PASS
+    )
+    login = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": ADMIN_PASS})
+    assert login.status_code == 200, login.text
+    old_hdr = auth_header(login.json()["access_token"])
+    assert c.get("/admin/me", headers=old_hdr).status_code == 200
+
+    new_pw = "SameSecondAdm1n!2031"
+    ch = c.post(
+        "/admin/auth/change-password",
+        json={"current_password": ADMIN_PASS, "new_password": new_pw},
+        headers=old_hdr,
+    )
+    assert ch.status_code == 204
+    cred = session.get(AdminCredential, uid)
+    session.refresh(cred)
+    # Same wall-clock second, yet the stored version advanced.
+    assert cred.password_updated_at == frozen + timedelta(seconds=1)
+    assert c.get("/admin/me", headers=old_hdr).status_code == 401
+
+    relogin = c.post("/admin/auth/login", json={"username": "s.roshan0202@gmail.com", "password": new_pw})
+    assert relogin.status_code == 200, relogin.text
+    assert c.get("/admin/me", headers=auth_header(relogin.json()["access_token"])).status_code == 200
+
+    # A second rotation in the same second advances again (monotonic).
+    ch2 = c.post(
+        "/admin/auth/change-password",
+        json={"current_password": new_pw, "new_password": "ThirdAdm1nPass!2031"},
+        headers=auth_header(relogin.json()["access_token"]),
+    )
+    assert ch2.status_code == 204
+    session.refresh(cred)
+    assert cred.password_updated_at == frozen + timedelta(seconds=2)
+    assert c.get("/admin/me", headers=auth_header(relogin.json()["access_token"])).status_code == 401
+
+
 def test_production_bootstrap_requires_allow_flag_and_creates_credentials(monkeypatch):
     conn = engine.connect()
     trans = conn.begin()
     try:
+        conn.execute(delete(AdminCredential))
         conn.execute(delete(AdminAccount))
         session_maker = lambda: db_module.sessionmaker(bind=conn, join_transaction_mode="create_savepoint")()
         prod_url = "mysql+pymysql://u:p@db.example.com/restamp_prod"
@@ -515,10 +564,10 @@ def test_production_bootstrap_requires_allow_flag_and_creates_credentials(monkey
         monkeypatch.delenv("RESTAMP_ALLOW_PROD_BOOTSTRAP", raising=False)
         out1 = []
         rc1 = bootstrap.main(
-            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "chief@restamp.in"],
+            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "s.roshan0202@gmail.com"],
             database_url=prod_url,
             session_factory=session_maker,
-            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:chief@restamp.in",
+            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:s.roshan0202@gmail.com",
             password_fn=lambda _: "StrongBootstrap!2026",
             stdin_is_tty=lambda: True,
             out=out1.append,
@@ -529,10 +578,10 @@ def test_production_bootstrap_requires_allow_flag_and_creates_credentials(monkey
         monkeypatch.setenv("RESTAMP_ALLOW_PROD_BOOTSTRAP", "1")
         out2 = []
         rc2 = bootstrap.main(
-            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "chief@restamp.in"],
+            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "s.roshan0202@gmail.com"],
             database_url=prod_url,
             session_factory=session_maker,
-            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:chief@restamp.in",
+            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:s.roshan0202@gmail.com",
             password_fn=lambda _: "weak",
             stdin_is_tty=lambda: True,
             out=out2.append,
@@ -543,10 +592,10 @@ def test_production_bootstrap_requires_allow_flag_and_creates_credentials(monkey
         # Valid one-time production bootstrap succeeds atomically
         out3 = []
         rc3 = bootstrap.main(
-            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "chief@restamp.in"],
+            ["--allow-production", "--create-user", "--display-name", "Prod Chief", "--username", "s.roshan0202@gmail.com"],
             database_url=prod_url,
             session_factory=session_maker,
-            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:chief@restamp.in",
+            input_fn=lambda _: "GRANT SUPER_ADMIN TO NEW:s.roshan0202@gmail.com",
             password_fn=lambda _: "StrongBootstrap!2026",
             stdin_is_tty=lambda: True,
             out=out3.append,

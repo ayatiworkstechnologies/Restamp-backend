@@ -139,6 +139,8 @@ async def _worker_loop(stop_event: asyncio.Event) -> None:
 # rows of a worker that died are picked up again after the lease. The blocking
 # provider call runs in a thread so the event loop keeps serving requests.
 EMAIL_INTERVAL_SECONDS = 15
+_email_wake_loop: asyncio.AbstractEventLoop | None = None
+_email_wake_event: asyncio.Event | None = None
 
 
 def _email_worker_disabled() -> bool:
@@ -146,19 +148,50 @@ def _email_worker_disabled() -> bool:
     return os.environ.get("RESTAMP_DISABLE_EMAIL_WORKER", "0") == "1"
 
 
+def wake_email_worker() -> None:
+    """Wake the running email outbox loop immediately after queuing urgent OTP mail."""
+    if _email_worker_disabled():
+        return
+    loop = _email_wake_loop
+    evt = _email_wake_event
+    if loop is not None and evt is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(evt.set)
+        except Exception:
+            pass
+
+
 async def _email_loop(stop_event: asyncio.Event) -> None:
+    global _email_wake_loop, _email_wake_event
     from .services import email as email_svc
 
+    wake_event = asyncio.Event()
+    _email_wake_loop = asyncio.get_running_loop()
+    _email_wake_event = wake_event
     log.info("Email outbox worker started (interval=%ds)", EMAIL_INTERVAL_SECONDS)
-    while not stop_event.is_set():
-        try:
-            await asyncio.to_thread(email_svc.process_outbox)
-        except Exception as exc:
-            log.error("Email outbox iteration failed: %s", type(exc).__name__)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=EMAIL_INTERVAL_SECONDS)
-        except asyncio.TimeoutError:
-            pass
+    try:
+        while not stop_event.is_set():
+            wake_event.clear()
+            try:
+                await asyncio.to_thread(email_svc.process_outbox)
+            except Exception as exc:
+                log.error("Email outbox iteration failed: %s", type(exc).__name__)
+            stop_task = asyncio.create_task(stop_event.wait())
+            wake_task = asyncio.create_task(wake_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=EMAIL_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+            except Exception:
+                stop_task.cancel()
+                wake_task.cancel()
+    finally:
+        _email_wake_loop = None
+        _email_wake_event = None
     log.info("Email outbox worker stopped")
 
 

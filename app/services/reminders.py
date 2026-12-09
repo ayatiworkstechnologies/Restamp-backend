@@ -45,7 +45,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
-from ..models import Enquiry, EnquiryMessage, PropertyVisit, User
+from ..config import settings
+from ..models import Enquiry, EnquiryMessage, Plan, PropertyVisit, Subscription, User
 from .notifications import notify_safely
 
 log = logging.getLogger("restamp.reminders")
@@ -229,13 +230,74 @@ def run_lead_scan(db: Session, now: datetime) -> int:
     return queued
 
 
+def subscription_expiry_drop_reason(db: Session, facts: dict, now: datetime) -> str | None:
+    """Re-check at email send time whether a queued subscription expiry reminder is still valid."""
+    facts = facts or {}
+    sub_id = int(facts.get("subscription_id") or 0)
+    stored_end = str(facts.get("end_date") or "")
+    if not sub_id or not stored_end:
+        return "stale"
+    sub = db.get(Subscription, sub_id)
+    if sub is None:
+        return "gone"
+    if sub.status != "ACTIVE" or sub.suspended_at is not None:
+        return "superseded"
+    if sub.end_date is None or _iso(sub.end_date) != stored_end:
+        return "superseded"
+    if sub.end_date <= now:
+        return "past"
+    if not _active(db, sub.user_id):
+        return "account_inactive"
+    return None
+
+
+def run_subscription_expiry_scan(db: Session, now: datetime) -> int:
+    """Queue email reminders for active expiring paid subscriptions within the configured window."""
+    from . import email as email_svc
+
+    days = max(1, min(30, int(getattr(settings, "EMAIL_SUBSCRIPTION_REMINDER_DAYS", 3) or 3)))
+    horizon = now + timedelta(days=days)
+    rows = (
+        db.query(Subscription, Plan)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(
+            Subscription.status == "ACTIVE",
+            Subscription.suspended_at.is_(None),
+            Subscription.end_date.is_not(None),
+            Subscription.end_date > now,
+            Subscription.end_date <= horizon,
+            Plan.price_paise > 0,
+        )
+        .order_by(Subscription.id)
+        .limit(SCAN_BATCH_VISITS)
+        .all()
+    )
+    queued = 0
+    for sub, plan in rows:
+        end_iso = _iso(sub.end_date)
+        date_tag = sub.end_date.date().isoformat()
+        expiry_label = sub.end_date.strftime("%d %b %Y")
+        ok = email_svc.enqueue_transactional(
+            db,
+            user_id=int(sub.user_id),
+            template="SUBSCRIPTION_EXPIRING",
+            dedupe_key=f"sub:{int(sub.id)}:expiring:{date_tag}",
+            message=f"Your RESTAMP plan ({plan.name}) expires on {expiry_label}. Renew in the app to keep uninterrupted access.",
+            target_kind="ACCOUNT",
+            facts={"subscription_id": int(sub.id), "end_date": end_iso},
+        )
+        if ok:
+            queued += 1
+    return queued
+
+
 def run_scan(session_factory=None) -> dict:
-    """One worker pass: both scans, each in its own transaction so a failure
+    """One worker pass: all scans, each in its own transaction so a failure
     in one never blocks the other. Does not touch any provider (twins are
     queued inside notify_safely and delivered by the email/push workers)."""
     if session_factory is None:
         from ..db import SessionLocal as session_factory  # lazy: tests swap the factory
-    counts = {"visit_reminders": 0, "lead_reminders": 0}
+    counts = {"visit_reminders": 0, "lead_reminders": 0, "subscription_reminders": 0}
     db: Session = session_factory()
     try:
         now = _utcnow_naive()
@@ -251,6 +313,12 @@ def run_scan(session_factory=None) -> dict:
         except Exception as exc:
             db.rollback()
             log.error("Lead reminder scan failed: %s", type(exc).__name__)
+        try:
+            counts["subscription_reminders"] = run_subscription_expiry_scan(db, now)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            log.error("Subscription expiry scan failed: %s", type(exc).__name__)
         return counts
     finally:
         db.close()

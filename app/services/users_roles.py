@@ -13,6 +13,8 @@ Business rules enforced here (never in the frontend):
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -30,14 +32,29 @@ from ..models import (
 
 USER_ROLES = ("BUYER", "OWNER", "BROKER")
 BUYER_FREE_PLAN_CODE = "RESTAMP_BUYER_FREE"
+PHONE_ALREADY_REGISTERED_CODE = "PHONE_ALREADY_REGISTERED"
+PHONE_ALREADY_REGISTERED_MESSAGE = (
+    "This phone number is already associated with an account. Please log in using your existing account."
+)
 
 
-def is_profile_completed(user: User | None) -> bool:
-    """True once the user has saved a real name (not the provisional phone string)."""
+def is_profile_completed(user: User | None, db: Session | None = None) -> bool:
+    """True once the user has saved a real name and (for email logins) a phone identity."""
     if user is None:
         return False
     name = (user.display_name or "").strip()
-    return bool(name) and not name.startswith("+")
+    if not name or name.startswith("+"):
+        return False
+    if db is not None:
+        identities = {
+            r[0]
+            for r in db.query(AuthIdentity.provider)
+            .filter(AuthIdentity.user_id == user.id)
+            .all()
+        }
+        if "email" in identities and "phone" not in identities:
+            return False
+    return True
 
 
 def normalize_registration_role(role: str | None) -> str:
@@ -128,9 +145,10 @@ def complete_registration(
     display_name: str,
     role: str,
     email: str | None = None,
+    phone: str | None = None,
 ) -> User:
-    """Complete first-time onboarding atomically: required name, optional email,
-    and the single initial role (BUYER, OWNER, or BROKER/DEALER).
+    """Complete first-time onboarding atomically: required name, role, optional email
+    (on phone login) or mandatory phone (on email login).
 
     Replaces provisional OTP-bootstrap role_history when no plan purchases exist
     so a new Owner or Dealer is not forced to hold BUYER access unless they buy
@@ -139,11 +157,36 @@ def complete_registration(
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if is_profile_completed(user):
+    if is_profile_completed(user, db):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Registration is already completed",
         )
+    identities = db.query(AuthIdentity).filter(AuthIdentity.user_id == user_id).all()
+    has_phone = any(i.provider == "phone" for i in identities)
+    email_ident = next((i for i in identities if i.provider == "email"), None)
+
+    cleaned_phone = phone.strip().replace(" ", "") if phone else ""
+    if email_ident is not None and not has_phone:
+        if not cleaned_phone:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Phone number is required",
+            )
+        existing_phone = (
+            db.query(AuthIdentity)
+            .filter(AuthIdentity.provider == "phone", AuthIdentity.provider_identifier == cleaned_phone)
+            .first()
+        )
+        if existing_phone is not None and existing_phone.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": PHONE_ALREADY_REGISTERED_CODE,
+                    "message": PHONE_ALREADY_REGISTERED_MESSAGE,
+                },
+            )
+
     cleaned_name = (display_name or "").strip()
     if not cleaned_name:
         raise HTTPException(
@@ -157,13 +200,29 @@ def complete_registration(
         )
     norm_role = normalize_registration_role(role)
     user.display_name = cleaned_name
-    if email is not None:
+    if email_ident is not None:
+        user.email = email_ident.provider_identifier
+    elif email is not None:
         cleaned_email = email.strip()
         user.email = cleaned_email if cleaned_email else None
     if norm_role in ("OWNER", "BROKER"):
         user.poster_type = norm_role
     else:
         user.poster_type = None
+
+    if not has_phone and cleaned_phone:
+        try:
+            link_identity(db, user.id, "phone", cleaned_phone, verified_by="onboarding")
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_409_CONFLICT:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": PHONE_ALREADY_REGISTERED_CODE,
+                        "message": PHONE_ALREADY_REGISTERED_MESSAGE,
+                    },
+                )
+            raise
 
     current = db.get(UserCurrentRole, user_id)
     if current is None:
@@ -187,6 +246,19 @@ def complete_registration(
         )
     db.add(RoleHistory(user_id=user_id, role=norm_role))
     db.flush()
+    if user.email:
+        from . import email as email_svc
+
+        if email_svc.delivery_available():
+            try:
+                with db.begin_nested():
+                    existing_email = email_svc._row(db, int(user.id))
+                    if existing_email is None:
+                        email_svc.set_email(db, int(user.id), user.email)
+                    elif existing_email.verified_at is not None and existing_email.email == email_svc.normalize_email(user.email):
+                        email_svc.enqueue_welcome_email(db, int(user.id))
+            except Exception:
+                pass
     return user
 
 
@@ -251,10 +323,43 @@ def build_me_out(db: Session, user: User):
         role=get_current_role(db, user.id),
         providers=providers,
         is_admin=is_admin(db, user.id),
-        profile_completed=is_profile_completed(user),
+        profile_completed=is_profile_completed(user, db),
         available_roles=get_available_roles(db, user.id),
         capabilities=capabilities.capabilities(db, user.id),
+        owner_payment_prompt_seen_at=user.owner_payment_prompt_seen_at,
+        dealer_payment_prompt_seen_at=user.dealer_payment_prompt_seen_at,
     )
+
+
+def mark_first_login_complete(db: Session, user_id: int, role: str) -> User:
+    """Record persistent one-way first-time payment-page visibility for OWNER or BROKER.
+
+    Idempotent: sets the timestamp only when NULL; never resets an existing
+    timestamp and never alters the other role's marker, RoleHistory, or payments.
+    Verifies the user holds authorization for `role` in `get_available_roles`.
+    """
+    if role not in ("OWNER", "BROKER"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="role must be OWNER or BROKER",
+        )
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    avail = get_available_roles(db, user_id)
+    if role not in avail:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Not authorized for {role} role",
+        )
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    if role == "OWNER":
+        if user.owner_payment_prompt_seen_at is None:
+            user.owner_payment_prompt_seen_at = now
+    elif user.dealer_payment_prompt_seen_at is None:
+        user.dealer_payment_prompt_seen_at = now
+    db.flush()
+    return user
 
 
 def get_current_role(db: Session, user_id: int) -> str | None:

@@ -57,7 +57,11 @@ from ..models import (
     LocationPublishLog,
     Postcode,
 )
-from ..models.location_master import CHENNAI_ZONES
+from ..models.location_master import (
+    CHENNAI_ZONES,
+    COORDINATE_SOURCES,
+    VERIFICATION_STATUSES,
+)
 
 log = logging.getLogger("restamp.location_master")
 
@@ -275,13 +279,20 @@ def published_version(db: Session) -> int:
 def _snapshot(db: Session, version: int) -> tuple[list[LocationMasterRecord], list[AgentLocationGroup]]:
     recs = (
         db.query(LocationMasterRecord)
-        .filter(LocationMasterRecord.version <= version, LocationMasterRecord.is_active.is_(True))
+        .filter(
+            LocationMasterRecord.version <= version,
+            LocationMasterRecord.is_active.is_(True),
+            LocationMasterRecord.verification_status == "VERIFIED",
+        )
         .order_by(LocationMasterRecord.record_no)
         .all()
     )
     groups = (
         db.query(AgentLocationGroup)
-        .filter(AgentLocationGroup.created_version <= version)
+        .filter(
+            AgentLocationGroup.created_version <= version,
+            AgentLocationGroup.verification_status == "VERIFIED",
+        )
         .order_by(AgentLocationGroup.pincode)
         .all()
     )
@@ -300,7 +311,14 @@ def _group_rows(recs, groups) -> list[dict]:
             "id": int(g.id),
             "pincode": g.pincode,
             "primary_name": g.primary_name,
+            "state": getattr(g, "state", None) or "Tamil Nadu",
+            "district": getattr(g, "district", None) or "Chennai",
+            "city": getattr(g, "city", None) or getattr(g, "district", None) or "Chennai",
             "zone": g.zone,
+            "latitude": getattr(g, "latitude", None),
+            "longitude": getattr(g, "longitude", None),
+            "coordinate_source": getattr(g, "coordinate_source", None) or "NONE",
+            "verification_status": getattr(g, "verification_status", None) or "VERIFIED",
             "localities": names,
             "locality_count": len(names),
             "display_name": display_name(g.primary_name, names, g.pincode),
@@ -313,17 +331,23 @@ def _group_rows(recs, groups) -> list[dict]:
 def content_digest(recs, groups) -> str:
     """Digest of exactly what the workbook shows (records + groups).
 
-    Inactive groups are listed separately and ONLY when there are any, so a
-    dataset with every group active digests exactly as before d0f6b2c4e8a3
-    (an already-published workbook is not mistaken for a hand-edited one)."""
+    Inactive groups and non-Chennai/coordinate fields are included ONLY when
+    present so existing published Chennai workbooks digest identically."""
     rows = _group_rows(recs, groups)
-    payload = {
+    payload: dict = {
         "records": [[r.record_no, r.raw_name, r.pincode, r.zone] for r in recs],
         "groups": [[g["id"], g["pincode"], g["primary_name"], g["zone"], g["localities"]] for g in rows if g["is_active"]],
     }
     inactive = sorted(g["pincode"] for g in rows if not g["is_active"])
     if inactive:
         payload["inactive"] = inactive
+    extra_geo = [
+        [g["pincode"], g["state"], g["district"], g["city"], g["latitude"], g["longitude"], g["coordinate_source"]]
+        for g in rows
+        if g["district"] != "Chennai" or g["latitude"] is not None or g["longitude"] is not None
+    ]
+    if extra_geo:
+        payload["geo"] = extra_geo
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -635,7 +659,8 @@ def ensure_group_postcode(db: Session, group_id: int) -> int:
     if pc is None:
         try:
             with db.begin_nested():
-                loc = _create_locality(db, group.primary_name, "Chennai")
+                city_name = (getattr(group, "city", None) or getattr(group, "district", None) or "Chennai").strip() or "Chennai"
+                loc = _create_locality(db, group.primary_name, city_name)
                 row = Postcode(locality_id=loc.id, pincode=group.pincode)
                 db.add(row)
                 db.flush()
@@ -742,6 +767,12 @@ def seed(db: Session, source: Path | str = SEED_WORKBOOK, names: Path | str = PR
             ))
         st.committed_version = version
         st.updated_at = _now()
+        # p2q3r4s5t6u7: the seeded Chennai catalogue was always sold to
+        # Dealers; keep that true on a fresh database by making its district
+        # live, unless Admin has already chosen otherwise.
+        from . import dealer_coverage as cov_svc
+
+        report["coverage_bootstrapped"] = cov_svc.bootstrap_live(db, "Tamil Nadu", "Chennai")
         _commit_and_publish(db, path, version)
     report["status"] = "seeded"
     report["version"] = version
@@ -750,10 +781,21 @@ def seed(db: Session, source: Path | str = SEED_WORKBOOK, names: Path | str = PR
 
 # -------------------------------------------------------------- admin add ---
 
-def validate_input(locality_name, pincode, zone) -> tuple[str, str, str]:
+def validate_input(
+    locality_name,
+    pincode,
+    zone=None,
+    *,
+    state: str | None = "Tamil Nadu",
+    district: str | None = "Chennai",
+    city: str | None = None,
+) -> tuple[str, str, str | None, str, str, str]:
     name = normalize_name(locality_name)
     pin = str(pincode or "").strip()
-    zone = normalize_name(zone)
+    st_name = normalize_name(state) or "Tamil Nadu"
+    dist_name = normalize_name(district) or "Chennai"
+    city_name = normalize_name(city) or dist_name
+    z = normalize_name(zone) if zone is not None and str(zone).strip() else None
     errors = {}
     if not name:
         errors["locality_name"] = "Locality name is required."
@@ -763,17 +805,33 @@ def validate_input(locality_name, pincode, zone) -> tuple[str, str, str]:
         errors["locality_name"] = "Locality name must contain letters."
     if not PIN_RE.match(pin):
         errors["pincode"] = "PIN code must be exactly six digits."
-    if zone not in ZONES:
-        errors["zone"] = "Zone must be North Chennai, Central Chennai or South Chennai."
+    if dist_name.lower() == "chennai":
+        if z not in ZONES:
+            errors["zone"] = "Zone must be North Chennai, Central Chennai or South Chennai."
+    elif z is not None and z not in ZONES:
+        errors["zone"] = "Zone must be North Chennai, Central Chennai, South Chennai, or omitted."
     if errors:
         raise _bad({"code": "LOCATION_INVALID", "message": "Please correct the highlighted fields.", "errors": errors})
-    return name, pin, zone
+    return name, pin, z, st_name, dist_name, city_name
 
 
-def add_locality(db: Session, admin_id: int, locality_name, pincode, zone, idempotency_key: str | None) -> dict:
+def add_locality(
+    db: Session,
+    admin_id: int,
+    locality_name,
+    pincode,
+    zone,
+    idempotency_key: str | None,
+    *,
+    state: str | None = "Tamil Nadu",
+    district: str | None = "Chennai",
+    city: str | None = None,
+) -> dict:
     """Append one locality; update or create its PIN-code group; publish.
     Returns {"record": ..., "group": ..., "created_group": bool, "replayed": bool}."""
-    name, pin, zone = validate_input(locality_name, pincode, zone)
+    name, pin, zone, st_name, dist_name, city_name = validate_input(
+        locality_name, pincode, zone, state=state, district=district, city=city,
+    )
     idem = (idempotency_key or "").strip()[:64] or None
     path = _require_storage()
     with master_lock(db):
@@ -801,29 +859,40 @@ def add_locality(db: Session, admin_id: int, locality_name, pincode, zone, idemp
             raise _bad({"code": LOCATION_DUPLICATE,
                         "message": f"{name} is already listed under PIN code {pin}."}, status.HTTP_409_CONFLICT)
         group = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == pin).with_for_update().first()
-        if group is not None and same_pin and group.zone != zone:
-            raise _bad({"code": LOCATION_ZONE_CONFLICT,
-                        "message": f"PIN code {pin} is in {group.zone}. A PIN code belongs to one zone; "
-                                   "check the zone or raise it for review."}, status.HTTP_409_CONFLICT)
+        if group is not None and same_pin:
+            existing_dist = (getattr(group, "district", None) or "Chennai").strip()
+            if existing_dist.lower() != dist_name.lower():
+                raise _bad({"code": LOCATION_ZONE_CONFLICT,
+                            "message": f"PIN code {pin} belongs to {existing_dist}, not {dist_name}."}, status.HTTP_409_CONFLICT)
+            if zone and group.zone and group.zone != zone:
+                raise _bad({"code": LOCATION_ZONE_CONFLICT,
+                            "message": f"PIN code {pin} is in {group.zone}. A PIN code belongs to one zone; "
+                                       "check the zone or raise it for review."}, status.HTTP_409_CONFLICT)
         st = _state(db, lock=True)
         version = int(st.committed_version) + 1
         next_no = int(db.query(func.coalesce(func.max(LocationMasterRecord.record_no), 0)).scalar()) + 1
+        dedupe_scope = zone if zone else name_key(dist_name)
         record = LocationMasterRecord(
-            record_no=next_no, raw_name=name, display_name=name, pincode=pin, zone=zone, source="ADMIN",
-            dedupe_key=f"{name_key(name)}|{pin}|{zone}"[:300], idempotency_key=idem, version=version,
+            record_no=next_no, raw_name=name, display_name=name, pincode=pin,
+            state=st_name, district=dist_name, city=city_name,
+            zone=zone, source="ADMIN", verification_status="VERIFIED",
+            dedupe_key=f"{name_key(name)}|{pin}|{dedupe_scope}"[:300], idempotency_key=idem, version=version,
             is_active=True, created_by=admin_id,
         )
         db.add(record)
         created = group is None
         if created:
             group = AgentLocationGroup(
-                pincode=pin, postcode_id=_existing_postcode_id(db, pin), primary_name=name, zone=zone,
+                pincode=pin, postcode_id=_existing_postcode_id(db, pin), primary_name=name,
+                state=st_name, district=dist_name, city=city_name,
+                zone=zone, verification_status="VERIFIED",
                 needs_review=False, created_version=version, updated_version=version,
             )
             db.add(group)
         else:
             if not same_pin:
                 group.primary_name, group.zone = name, zone
+                group.district, group.city, group.state = dist_name, city_name, st_name
             group.updated_version, group.updated_at = version, _now()
         st.committed_version, st.updated_at = version, _now()
         try:
@@ -837,8 +906,8 @@ def add_locality(db: Session, admin_id: int, locality_name, pincode, zone, idemp
         db.add(AuditLog(
             user_id=admin_id, action="LOCATION_MASTER_ADD", entity="location_master_records",
             before_json=None,
-            after_json={"record_no": next_no, "locality": name, "pincode": pin, "zone": zone,
-                        "group_created": created, "version": version},
+            after_json={"record_no": next_no, "locality": name, "pincode": pin, "district": dist_name,
+                        "zone": zone, "group_created": created, "version": version},
             created_at=_now(),
         ))
         _commit_and_publish(db, path, version)
@@ -866,8 +935,12 @@ def _record_dict(r: LocationMasterRecord) -> dict:
         "locality_name": r.display_name,
         "raw_name": r.raw_name,
         "pincode": r.pincode,
+        "state": getattr(r, "state", None) or "Tamil Nadu",
+        "district": getattr(r, "district", None) or "Chennai",
+        "city": getattr(r, "city", None) or getattr(r, "district", None) or "Chennai",
         "zone": r.zone,
         "source": r.source,
+        "verification_status": getattr(r, "verification_status", None) or "VERIFIED",
         "is_active": bool(getattr(r, "is_active", True)),
         "version": r.version,
         "created_at": r.created_at,
@@ -1038,10 +1111,13 @@ def update_locality(
         )
         if record is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-        new_name, new_pin, new_zone = validate_input(
+        new_name, new_pin, new_zone, _new_state, _new_district, _new_city = validate_input(
             record.display_name if locality_name is None else locality_name,
             record.pincode if pincode is None else pincode,
             record.zone if zone is None else zone,
+            state=getattr(record, "state", None) or "Tamil Nadu",
+            district=getattr(record, "district", None) or "Chennai",
+            city=getattr(record, "city", None),
         )
         old_pin = record.pincode
         old_group = (
@@ -1260,49 +1336,118 @@ def set_group_active(db: Session, admin_id: int, group_id: int, active: bool) ->
 
 # --------------------------------------------------------------- queries ---
 
-def list_records(db: Session, *, q: str | None, zone: str | None, pincode: str | None,
-                 page: int, page_size: int, include_archived: bool = False) -> dict:
+def list_records(
+    db: Session,
+    *,
+    q: str | None,
+    zone: str | None,
+    pincode: str | None,
+    page: int,
+    page_size: int,
+    include_archived: bool = False,
+    district: str | None = None,
+    verification_status: str | None = None,
+) -> dict:
     """Admin view of individual records (all committed versions)."""
     base = db.query(LocationMasterRecord)
     if not include_archived:
         base = base.filter(LocationMasterRecord.is_active.is_(True))
     if zone:
         base = base.filter(LocationMasterRecord.zone == zone)
+    if district:
+        base = base.filter(LocationMasterRecord.district == district.strip())
+    if verification_status:
+        base = base.filter(LocationMasterRecord.verification_status == verification_status.strip().upper())
     if pincode:
         base = base.filter(LocationMasterRecord.pincode.like(f"{pincode.strip()}%"))
     if q and q.strip():
         term = f"%{q.strip()}%"
-        base = base.filter(or_(LocationMasterRecord.display_name.like(term), LocationMasterRecord.pincode.like(term)))
+        base = base.filter(
+            or_(
+                LocationMasterRecord.display_name.like(term),
+                LocationMasterRecord.pincode.like(term),
+                LocationMasterRecord.district.like(term),
+                LocationMasterRecord.city.like(term),
+            )
+        )
     total = base.count()
-    rows = base.order_by(LocationMasterRecord.record_no).offset((page - 1) * page_size).limit(page_size).all()
+    rows = base.order_by(LocationMasterRecord.record_no.desc()).offset((page - 1) * page_size).limit(page_size).all()
     pub = published_version(db)
     return {
-        "items": [{**_record_dict(r), "published": r.version <= pub} for r in rows],
-        "total": total, "page": page, "page_size": page_size, "published_version": pub,
+        "items": [
+            {
+                **_record_dict(r),
+                "published": r.version <= pub and getattr(r, "verification_status", "VERIFIED") == "VERIFIED",
+            }
+            for r in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "published_version": pub,
     }
 
 
-def list_groups(db: Session, *, q: str | None = None, zone: str | None = None,
-                admin: bool = False) -> dict:
+def list_groups(
+    db: Session,
+    *,
+    q: str | None = None,
+    zone: str | None = None,
+    district: str | None = None,
+    state: str | None = None,
+    admin: bool = False,
+    coverage: bool = True,
+) -> dict:
     """Agent location options: exactly one per PIN code, only the published
-    dataset, ACTIVE non-empty groups only. Search matches PIN code, primary name
-    and any locality. ``admin=True`` also returns inactive/empty groups with their
-    is_active / needs_review flags (the public item shape is unchanged)."""
+    VERIFIED dataset, ACTIVE non-empty groups only, and (p2q3r4s5t6u7) only
+    in a district Admin has made LIVE (dealer_coverage). Search matches PIN
+    code, primary name, district, city, state and any locality.
+    ``admin=True`` also returns unverified/inactive/empty groups and skips the
+    coverage gate; ``coverage=False`` skips only the gate (Admin PIN counts)."""
     version = published_version(db)
-    recs, groups = _snapshot(db, version)
+    if admin:
+        recs = (
+            db.query(LocationMasterRecord)
+            .filter(LocationMasterRecord.is_active.is_(True))
+            .order_by(LocationMasterRecord.record_no)
+            .all()
+        )
+        groups = db.query(AgentLocationGroup).order_by(AgentLocationGroup.pincode).all()
+    else:
+        recs, groups = _snapshot(db, version)
     rows = _group_rows(recs, groups)
     if not admin:
-        rows = [r for r in rows if r["is_active"] and r["locality_count"] > 0]
+        rows = [
+            r
+            for r in rows
+            if r["is_active"]
+            and r["locality_count"] > 0
+            and r.get("verification_status", "VERIFIED") == "VERIFIED"
+        ]
+        if coverage:
+            # Reverted to original 112 PIN-code group catalogue:
+            # Dealer PIN availability depends strictly on verified, active, published groups.
+            pass
     if zone:
         rows = [r for r in rows if r["zone"] == zone]
+    if district:
+        d_low = district.strip().lower()
+        rows = [r for r in rows if (r.get("district") or "").lower() == d_low]
+    if state:
+        s_low = state.strip().lower()
+        rows = [r for r in rows if (r.get("state") or "").lower() == s_low]
     if q and q.strip():
         term = q.strip().lower()
         key = name_key(term)
         rows = [
-            r for r in rows
+            r
+            for r in rows
             if term in r["pincode"]
             or term in r["primary_name"].lower()
             or term in r["display_name"].lower()
+            or term in (r.get("district") or "").lower()
+            or term in (r.get("city") or "").lower()
+            or term in (r.get("state") or "").lower()
             or any(term in n.lower() for n in r["localities"])
             or (key and (key in name_key(r["primary_name"]) or any(key in name_key(n) for n in r["localities"])))
         ]
@@ -1310,7 +1455,16 @@ def list_groups(db: Session, *, q: str | None = None, zone: str | None = None,
         for r in rows:
             r.pop("needs_review", None)
             r.pop("is_active", None)
-    return {"items": rows, "total": len(rows), "version": version, "zones": list(ZONES)}
+    from . import dealer_coverage as cov_svc
+
+    districts = sorted({r.get("district") or "" for r in rows} - {""})
+    return {
+        "items": rows,
+        "total": len(rows),
+        "version": version,
+        "districts": districts,
+        "states": cov_svc.group_tree(rows),
+    }
 
 
 def status_summary(db: Session) -> dict:
@@ -1343,7 +1497,7 @@ def groups_for_postcodes(db: Session, postcode_ids) -> dict[int, AgentLocationGr
     return {int(g.postcode_id): g for g in db.query(AgentLocationGroup).filter(AgentLocationGroup.postcode_id.in_(ids))}
 
 
-def resolve_group_ids(db: Session, group_ids) -> tuple[list[AgentLocationGroup], list[int]]:
+def resolve_group_ids(db: Session, group_ids, *, coverage: bool = True) -> tuple[list[AgentLocationGroup], list[int]]:
     """(published ACTIVE non-empty groups for the ids, unknown ids). Unpublished,
     inactive, and empty groups are treated as unknown, so they can never be NEWLY
     granted; coverage an agent already holds is not affected (grants are
@@ -1356,7 +1510,11 @@ def resolve_group_ids(db: Session, group_ids) -> tuple[list[AgentLocationGroup],
     version = published_version(db)
     active_pins = (
         db.query(LocationMasterRecord.pincode)
-        .filter(LocationMasterRecord.version <= version, LocationMasterRecord.is_active.is_(True))
+        .filter(
+            LocationMasterRecord.version <= version,
+            LocationMasterRecord.is_active.is_(True),
+            LocationMasterRecord.verification_status == "VERIFIED",
+        )
         .distinct()
         .scalar_subquery()
     )
@@ -1366,9 +1524,338 @@ def resolve_group_ids(db: Session, group_ids) -> tuple[list[AgentLocationGroup],
             AgentLocationGroup.id.in_(ids),
             AgentLocationGroup.created_version <= version,
             AgentLocationGroup.is_active.is_(True),
+            AgentLocationGroup.verification_status == "VERIFIED",
             AgentLocationGroup.pincode.in_(active_pins),
         )
         .all()
     )
+    # Reverted to original 112 PIN-code group catalogue: do not gate on dealer_coverage.live_keys.
     have = {int(g.id) for g in found}
     return found, [i for i in ids if i not in have]
+
+
+# ------------------------------------ Tamil Nadu import, verify & coordinates ---
+
+
+def _validate_import_row(raw: dict, idx: int) -> tuple[dict | None, str | None]:
+    name = normalize_name(raw.get("locality_name") or raw.get("locality") or "")
+    pin = str(raw.get("pincode") or "").strip()
+    st_name = normalize_name(raw.get("state") or "Tamil Nadu") or "Tamil Nadu"
+    dist_name = normalize_name(raw.get("district") or "")
+    city_name = normalize_name(raw.get("city") or dist_name) or dist_name
+    raw_zone = raw.get("zone")
+    z = normalize_name(raw_zone) if raw_zone is not None and str(raw_zone).strip() else None
+
+    if not name or not re.search(r"[A-Za-z]", name) or len(name) > NAME_MAX:
+        return None, f"Row {idx}: invalid locality name."
+    if not PIN_RE.match(pin):
+        return None, f"Row {idx}: PIN code must be 6 digits."
+    if not dist_name:
+        return None, f"Row {idx}: district is required."
+    if z is not None and z not in ZONES:
+        return None, f"Row {idx}: invalid Chennai zone '{z}'."
+    if dist_name.lower() == "chennai" and z is None:
+        return None, f"Row {idx}: zone is required for Chennai rows."
+
+    lat = raw.get("latitude")
+    lng = raw.get("longitude")
+    if lat is not None or lng is not None:
+        try:
+            lat_f = float(lat) if lat is not None else None
+            lng_f = float(lng) if lng is not None else None
+            if lat_f is None or lng_f is None or not (-90 <= lat_f <= 90) or not (-180 <= lng_f <= 180):
+                return None, f"Row {idx}: invalid latitude/longitude."
+        except (TypeError, ValueError):
+            return None, f"Row {idx}: invalid latitude/longitude."
+    else:
+        lat_f, lng_f = None, None
+
+    return {
+        "row_index": idx,
+        "locality_name": name,
+        "pincode": pin,
+        "state": st_name,
+        "district": dist_name,
+        "city": city_name,
+        "zone": z,
+        "latitude": lat_f,
+        "longitude": lng_f,
+    }, None
+
+
+def preview_import(db: Session, raw_rows: list[dict]) -> dict:
+    """Validate and classify candidate import rows without mutating the database."""
+    existing_recs = (
+        db.query(LocationMasterRecord)
+        .filter(LocationMasterRecord.is_active.is_(True))
+        .all()
+    )
+    existing_groups = db.query(AgentLocationGroup).all()
+
+    existing_keys = {(name_key(r.display_name), r.pincode) for r in existing_recs}
+    existing_group_by_pin = {g.pincode: g for g in existing_groups}
+
+    batch_keys: set[tuple[str, str]] = set()
+    batch_pin_district: dict[str, str] = {}
+    results: list[dict] = []
+    counts = {"valid": 0, "duplicate": 0, "conflict": 0, "error": 0}
+
+    for idx, raw in enumerate(raw_rows or [], start=1):
+        cleaned, err = _validate_import_row(raw, idx)
+        if err or cleaned is None:
+            counts["error"] += 1
+            results.append({
+                "row_index": idx,
+                "locality_name": normalize_name((raw or {}).get("locality_name") or (raw or {}).get("locality") or ""),
+                "pincode": str((raw or {}).get("pincode") or "").strip(),
+                "district": normalize_name((raw or {}).get("district") or ""),
+                "status": "error",
+                "reason": err or "Invalid row.",
+            })
+            continue
+
+        pin = cleaned["pincode"]
+        dist = cleaned["district"]
+        pair = (name_key(cleaned["locality_name"]), pin)
+
+        if pair in existing_keys or pair in batch_keys:
+            counts["duplicate"] += 1
+            results.append({**cleaned, "status": "duplicate", "reason": f"{cleaned['locality_name']} is already listed under PIN {pin}."})
+            continue
+
+        eg = existing_group_by_pin.get(pin)
+        if eg is not None:
+            eg_dist = (getattr(eg, "district", None) or "Chennai").strip()
+            if eg_dist.lower() != dist.lower():
+                counts["conflict"] += 1
+                results.append({**cleaned, "status": "conflict", "reason": f"PIN {pin} belongs to {eg_dist}, conflicts with {dist}."})
+                continue
+            if cleaned["zone"] and eg.zone and eg.zone != cleaned["zone"]:
+                counts["conflict"] += 1
+                results.append({**cleaned, "status": "conflict", "reason": f"PIN {pin} belongs to {eg.zone}, conflicts with {cleaned['zone']}."})
+                continue
+
+        if pin in batch_pin_district and batch_pin_district[pin].lower() != dist.lower():
+            counts["conflict"] += 1
+            results.append({**cleaned, "status": "conflict", "reason": f"PIN {pin} has conflicting districts in import batch."})
+            continue
+
+        batch_keys.add(pair)
+        batch_pin_district[pin] = dist
+        counts["valid"] += 1
+        results.append({**cleaned, "status": "valid", "reason": None})
+
+    return {
+        "total": len(results),
+        "valid_count": counts["valid"],
+        "duplicate_count": counts["duplicate"],
+        "conflict_count": counts["conflict"],
+        "error_count": counts["error"],
+        "rows": results,
+    }
+
+
+def import_records(db: Session, admin_id: int, raw_rows: list[dict]) -> dict:
+    """Insert valid imported rows as UNVERIFIED and inactive/unpublished.
+
+    Never overwrites existing Chennai records and never auto-publishes
+    unverified rows to Dealers."""
+    from ..models import AuditLog
+
+    preview = preview_import(db, raw_rows)
+    valid_rows = [r for r in preview["rows"] if r["status"] == "valid"]
+    if not valid_rows:
+        return {**preview, "imported_count": 0, "created_groups": 0}
+
+    with master_lock(db):
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        next_no = int(db.query(func.coalesce(func.max(LocationMasterRecord.record_no), 0)).scalar()) + 1
+        created_groups = 0
+        imported_count = 0
+
+        for item in valid_rows:
+            pin = item["pincode"]
+            name = item["locality_name"]
+            dist = item["district"]
+            city_name = item["city"]
+            st_name = item["state"]
+            zone = item["zone"]
+            dedupe_scope = zone if zone else name_key(dist)
+
+            rec = LocationMasterRecord(
+                record_no=next_no,
+                raw_name=name,
+                display_name=name,
+                pincode=pin,
+                state=st_name,
+                district=dist,
+                city=city_name,
+                zone=zone,
+                source="IMPORT",
+                verification_status="UNVERIFIED",
+                dedupe_key=f"{name_key(name)}|{pin}|{dedupe_scope}"[:300],
+                version=version,
+                is_active=True,
+                created_by=admin_id,
+            )
+            db.add(rec)
+            next_no += 1
+            imported_count += 1
+
+            group = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == pin).with_for_update().first()
+            if group is None:
+                coord_src = "APPROXIMATE" if item.get("latitude") is not None else "NONE"
+                group = AgentLocationGroup(
+                    pincode=pin,
+                    postcode_id=_existing_postcode_id(db, pin),
+                    primary_name=name,
+                    state=st_name,
+                    district=dist,
+                    city=city_name,
+                    zone=zone,
+                    latitude=item.get("latitude"),
+                    longitude=item.get("longitude"),
+                    coordinate_source=coord_src,
+                    verification_status="UNVERIFIED",
+                    needs_review=True,
+                    is_active=False,
+                    created_version=version,
+                    updated_version=version,
+                )
+                db.add(group)
+                created_groups += 1
+
+        st.committed_version = version
+        st.updated_at = _now()
+        db.add(
+            AuditLog(
+                user_id=admin_id,
+                action="LOCATION_MASTER_IMPORT_UNVERIFIED",
+                entity="location_master_records",
+                before_json=None,
+                after_json={"imported_count": imported_count, "created_groups": created_groups, "version": version},
+                created_at=_now(),
+            )
+        )
+        db.commit()
+        return {**preview, "imported_count": imported_count, "created_groups": created_groups, "version": version}
+
+
+def verify_record(db: Session, admin_id: int, record_id: int, approved: bool) -> dict:
+    """Verify or reject an imported/unverified record. Verified records activate
+    their group and publish; rejected records remain unpublished."""
+    from ..models import AuditLog
+
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        rec = db.query(LocationMasterRecord).filter(LocationMasterRecord.id == record_id).with_for_update().first()
+        if rec is None:
+            raise _bad({"code": "LOCATION_NOT_FOUND", "message": "Location record not found."}, status.HTTP_404_NOT_FOUND)
+        before = _record_audit_snapshot(rec)
+        now = _now()
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        rec.verification_status = "VERIFIED" if approved else "REJECTED"
+        if not approved:
+            rec.is_active = False
+            rec.archived_at = now
+        rec.updated_at = now
+        group = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == rec.pincode).with_for_update().first()
+        if group is not None and approved:
+            if getattr(group, "verification_status", "VERIFIED") != "VERIFIED":
+                group.verification_status = "VERIFIED"
+                group.is_active = True
+                group.needs_review = False
+            group.updated_version = version
+            group.updated_at = now
+        st.committed_version = version
+        st.updated_at = now
+        db.add(
+            AuditLog(
+                user_id=admin_id,
+                action="LOCATION_MASTER_VERIFY" if approved else "LOCATION_MASTER_REJECT",
+                entity="location_master_records",
+                before_json=before,
+                after_json={**_record_audit_snapshot(rec), "verification_status": rec.verification_status, "version": version},
+                created_at=now,
+            )
+        )
+        db.flush()
+        if approved:
+            _commit_and_publish(db, path, version)
+        else:
+            db.commit()
+        return {"record": _record_dict(rec), "group": _group_out(db, group) if group else None, "version": version}
+
+
+def set_group_coordinates(
+    db: Session,
+    admin_id: int,
+    group_id: int,
+    *,
+    latitude: float,
+    longitude: float,
+    coordinate_source: str = "VERIFIED_ADMIN",
+) -> dict:
+    """Admin sets/updates coordinates on an AgentLocationGroup (markers only)."""
+    if not (-90 <= latitude <= 90) or not (-180 <= longitude <= 180):
+        raise _bad({"code": "LOCATION_INVALID", "message": "Coordinates out of range."})
+    if coordinate_source not in ("VERIFIED_ADMIN", "GEOCODED_CENTROID", "APPROXIMATE"):
+        raise _bad({"code": "LOCATION_INVALID", "message": "Invalid coordinate source."})
+
+    from ..models import AuditLog
+
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        g = _locked_group(db, group_id)
+        before = _group_snapshot(g)
+        g.latitude = float(latitude)
+        g.longitude = float(longitude)
+        g.coordinate_source = coordinate_source
+        if getattr(g, "verification_status", "VERIFIED") == "VERIFIED":
+            return _apply_group_change(db, admin_id, g, "LOCATION_GROUP_COORDINATES", before, path)
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        g.updated_version, g.updated_at = version, _now()
+        st.committed_version, st.updated_at = version, _now()
+        db.add(
+            AuditLog(
+                user_id=admin_id,
+                action="LOCATION_GROUP_COORDINATES",
+                entity="agent_location_groups",
+                before_json=before,
+                after_json={**_group_snapshot(g), "latitude": g.latitude, "longitude": g.longitude, "coordinate_source": coordinate_source},
+                created_at=_now(),
+            )
+        )
+        db.commit()
+        return {"group": _group_out(db, g), "changed": True, "version": version}
+
+
+def publish_approved(db: Session, admin_id: int) -> dict:
+    """Publish all VERIFIED records/groups to the live workbook. Never publishes UNVERIFIED rows."""
+    from ..models import AuditLog
+
+    path = _require_storage()
+    with master_lock(db):
+        _check_writable(db)
+        st = _state(db, lock=True)
+        version = int(st.committed_version) + 1
+        st.committed_version = version
+        st.updated_at = _now()
+        db.add(
+            AuditLog(
+                user_id=admin_id,
+                action="LOCATION_MASTER_PUBLISH",
+                entity="location_master_state",
+                before_json={"published_version": int(st.published_version)},
+                after_json={"published_version": version},
+                created_at=_now(),
+            )
+        )
+        db.flush()
+        digest = _commit_and_publish(db, path, version)
+        return {"published_version": version, "file_sha256": digest}

@@ -63,6 +63,7 @@ def test_single_and_multi_pin_purchase_30_and_60_days(master):
 
     # Purchased locations list all three with their own expiry
     loc = c.get("/broker/purchased-locations", headers=h).json()
+    assert loc["active_count"] == 3
     text_dump = str(loc)
     for pin in ("600008", "600009", "600020"):
         assert pin in text_dump
@@ -71,10 +72,11 @@ def test_single_and_multi_pin_purchase_30_and_60_days(master):
                            {"u": uid}).scalar() == 3
     rows = session.execute(text("SELECT provider, status FROM payments WHERE user_id=:u"), {"u": uid}).fetchall()
     assert rows and all(tuple(r) == ("BYPASS", "INITIATED") for r in rows)
-    # Availability flags show ACTIVE
-    avail = {i["pincode"]: i for i in c.get("/locations/agent-groups", params={"include_status": "true"},
-                                            headers=h).json()["items"]}
-    assert avail["600008"]["subscription_status"] == "ACTIVE" and avail["600008"]["selectable"] is False
+    # Availability flags show ACTIVE for the bought PIN group
+    bought = b["purchase"]["group_ids"][0]
+    avail = {i["id"]: i for i in c.get("/locations/agent-groups", params={"include_status": "true"},
+                                       headers=h).json()["items"]}
+    assert avail[bought]["subscription_status"] == "ACTIVE" and avail[bought]["selectable"] is False
 
 
 def test_idempotency_and_duplicate_prevention(master):
@@ -128,6 +130,16 @@ def test_bypass_disabled_keeps_gateway_flow(master, razorpay, fake_rzp, monkeypa
     assert co.status_code == 200, co.text
     monkeypatch.delenv("RESTAMP_PAYMENT_BYPASS")
     assert c.get("/payments/config", headers=h).json()["bypass_enabled"] is True
+
+
+def test_area_purchase_is_deprecated_410(master):
+    c, session, _ = master
+    pins = _by_pin(c)
+    _link(session, "600008")
+    h, _uid = _dealer(c)
+    # area_ids alone and mixed area_ids + group_ids both return 410 Gone
+    assert c.post(URL, json={"area_ids": [1], "duration_days": 30}, headers=h).status_code == 410
+    assert c.post(URL, json={"area_ids": [1], "group_ids": [pins["600008"]["id"]], "duration_days": 30}, headers=h).status_code == 410
 
 
 def test_bypass_never_available_in_production(master, monkeypatch):

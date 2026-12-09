@@ -21,7 +21,7 @@ def test_table_count_is_29():
     # Email (n4o5p6q7r8s9): + user_emails, email_verification_codes, email_outbox.
     # Rate limiting (o5p6q7r8s9t0): + rate_limit_windows.
     # Push notifications (o5p6q7r8s9t1): + push_devices, push_outbox, push_preferences.
-    assert len(MD.tables) == 60  # + states (h4i5j6k7l8m9); + dealer_pin_subscriptions (g3h4i5j6k7l8); + agent_pin_pricing (e1f2a3b4c5d6); + location_master_records, agent_location_groups, location_master_state, location_publish_log (b8d4f0a2c6e1); + refresh_tokens (f4445dd86627, previously uncounted); + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2)
+    assert len(MD.tables) == 66  # 61 + dealer_coverage_states, dealer_coverage_districts (p2q3r4s5t6u7), district_master, dealer_area_subscriptions, dealer_area_checkout_items (q3r4s5t6u7v8)
     assert "notifications" in MD.tables
     assert "rate_limit_windows" in MD.tables
     assert "enquiry_messages" in MD.tables and "lead_notes" in MD.tables
@@ -107,7 +107,7 @@ def test_price_index_and_fk_counts():
     idx = [i.name for i in MD.tables["property_listings"].indexes]
     assert "idx_property_listings_price_paise" in idx
     total_fk = sum(len(list(c.foreign_keys)) for t in MD.tables.values() for c in t.columns)
-    assert total_fk == 92  # + 1 cities.state_id FK (h4i5j6k7l8m9); + 4 dealer_pin_subscriptions FKs (g3h4i5j6k7l8); + 1 agent_pin_pricing FK (e1f2a3b4c5d6); + 2 location-master FKs (b8d4f0a2c6e1: records.created_by, groups.postcode_id); + 1 refresh_tokens FK (f4445dd86627, previously uncounted); + 7 contact-credit FKs (u1v2w3x4y5z6: accounts 1, unlocks 3, ledger 3); + 4 payment_refunds FKs (t0u1v2w3x4y5); + 1 plan_versions FK (q7r8s9t0u1v2); + 2 push_deliveries FKs (p6q7r8s9t0u1); + 4 email FKs (n4o5p6q7r8s9); 49 existing + 3 property_visits + 2 viewed_properties + 2 enquiry_messages + 2 lead_notes + 1 locality_aliases + 2 notifications FKs; + 4 push FKs (o5p6q7r8s9t1) — rate_limit_windows (o5p6q7r8s9t0) has none
+    assert total_fk == 105  # 93 + dealer_coverage FKs (p2q3r4s5t6u7) + district_master/dealer_area FKs (q3r4s5t6u7v8)
 
 
 def test_forbidden_schema_absent():
@@ -119,7 +119,7 @@ def test_forbidden_schema_absent():
     # approved RENT design (Task 7); only a bare `phone` column stays forbidden.
     col_names = {c.name for tbl in MD.tables.values() for c in tbl.columns}
     assert "phone" not in col_names
-    assert "saved_properties" in MD.tables and len(MD.tables) == 60  # + states (h4i5j6k7l8m9); + dealer_pin_subscriptions (g3h4i5j6k7l8); + agent_pin_pricing (e1f2a3b4c5d6); + 4 location-master tables (b8d4f0a2c6e1); + refresh_tokens (f4445dd86627); + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + notifications (m4n5o6p7q8r9), 3 email tables (n4o5p6q7r8s9); + rate_limit_windows (o5p6q7r8s9t0), push tables (o5p6q7r8s9t1)
+    assert "saved_properties" in MD.tables and len(MD.tables) == 66
     for tbl in MD.tables.values():
         for c in tbl.columns:
             assert type(c.type).__name__ != "Numeric"  # no DECIMAL money

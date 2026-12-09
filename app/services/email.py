@@ -63,7 +63,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError, PendingRollbackErro
 from sqlalchemy.orm import Session
 
 from ..config import is_development, settings
-from ..models import EmailOutbox, EmailVerificationCode, Notification, User, UserEmail
+from ..models import AuthIdentity, EmailOutbox, EmailVerificationCode, Notification, User, UserEmail
 from . import email_providers, email_templates
 from .email_providers import EmailMessage, EmailSendError
 
@@ -77,6 +77,9 @@ SEND_MAX_PER_HOUR = 5
 MAX_ATTEMPTS = 6
 # Delay before attempt N+1 after N failed attempts (exponential-style backoff).
 BACKOFF_SECONDS = (60, 300, 900, 3600, 10800)
+# Short retry cadence for time-critical OTP codes (10m/15m TTL) so transient
+# network/SMTP glitches retry before the OTP expires.
+OTP_BACKOFF_SECONDS = (10, 20, 40, 60, 120)
 LEASE_SECONDS = 600
 BATCH_SIZE = 20
 
@@ -174,7 +177,11 @@ def get_status(db: Session, user_id: int) -> dict:
 def _invalidate_codes(db: Session, user_id: int, now: datetime) -> None:
     db.execute(
         update(EmailVerificationCode)
-        .where(EmailVerificationCode.user_id == int(user_id), EmailVerificationCode.used_at.is_(None))
+        .where(
+            EmailVerificationCode.user_id == int(user_id),
+            EmailVerificationCode.purpose == "VERIFY",
+            EmailVerificationCode.used_at.is_(None),
+        )
         .values(used_at=now)
     )
 
@@ -190,8 +197,11 @@ def _issue_code(db: Session, user_id: int, email: str) -> str | None:
     now = _utcnow_naive()
     recent = (
         db.query(EmailVerificationCode.created_at)
-        .filter(EmailVerificationCode.user_id == int(user_id),
-                EmailVerificationCode.created_at >= now - timedelta(hours=1))
+        .filter(
+            EmailVerificationCode.user_id == int(user_id),
+            EmailVerificationCode.purpose == "VERIFY",
+            EmailVerificationCode.created_at >= now - timedelta(hours=1),
+        )
         .order_by(EmailVerificationCode.created_at.desc())
         .all()
     )
@@ -205,7 +215,7 @@ def _issue_code(db: Session, user_id: int, email: str) -> str | None:
     _invalidate_codes(db, user_id, now)
     code = f"{secrets.randbelow(10 ** 6):06d}"
     record = EmailVerificationCode(
-        user_id=int(user_id), email=email, code_hash=_code_hash(user_id, email, code),
+        user_id=int(user_id), purpose="VERIFY", email=email, code_hash=_code_hash(user_id, email, code),
         attempts=0, expires_at=now + timedelta(minutes=CODE_TTL_MINUTES), created_at=now,
     )
     db.add(record)
@@ -270,6 +280,7 @@ def verify_code(db: Session, user_id: int, code: str) -> bool:
     record = (
         db.query(EmailVerificationCode)
         .filter(EmailVerificationCode.user_id == int(user_id),
+                EmailVerificationCode.purpose == "VERIFY",
                 EmailVerificationCode.email == row.email,
                 EmailVerificationCode.used_at.is_(None))
         .order_by(EmailVerificationCode.id.desc())
@@ -343,14 +354,15 @@ def _mysql_code(exc: Exception) -> int | None:
     return args[0] if args and isinstance(args[0], int) else None
 
 
-def _enqueue(db: Session, *, user_id: int, category: str, template: str, to_email: str,
+def _enqueue(db: Session, *, user_id: int | None, category: str, template: str, to_email: str,
              payload: dict, dedupe_key: str, notification_id: int | None) -> bool:
     """Insert one outbox row in a savepoint. True when a new row was queued;
     False for a duplicate key or an isolated failure. Never commits."""
     try:
         with db.begin_nested():
             db.add(EmailOutbox(
-                user_id=int(user_id), notification_id=notification_id, category=category, template=template,
+                user_id=int(user_id) if user_id is not None else None,
+                notification_id=notification_id, category=category, template=template,
                 to_email=to_email, payload=payload, dedupe_key=dedupe_key[:191], status="PENDING",
                 attempts=0, next_attempt_at=_utcnow_naive(), created_at=_utcnow_naive(),
             ))
@@ -430,6 +442,63 @@ def enqueue_account_suspended(db: Session, user_id: int, event_key: str) -> bool
     )
 
 
+def enqueue_transactional(
+    db: Session,
+    *,
+    user_id: int,
+    template: str,
+    dedupe_key: str,
+    message: str | None = None,
+    target_kind: str | None = None,
+    facts: dict | None = None,
+) -> bool:
+    """Queue a standalone transactional email (submission, subscription, payment,
+    expiry reminder, welcome) using the verified UserEmail + savepoint-isolated
+    outbox. Never fails or rolls back the caller's business transaction."""
+    try:
+        spec = email_templates.template_spec(template)
+        if spec is None or not delivery_available():
+            return False
+        address = _deliverable_address(db, user_id, spec.category)
+        if address is None:
+            return False
+        payload: dict = {}
+        if message:
+            payload["message"] = str(message)[:600]
+        if target_kind:
+            payload["target"] = target_kind
+        if facts:
+            payload["facts"] = dict(facts)
+    except (PendingRollbackError, OperationalError):
+        raise
+    except Exception as exc:
+        if not db.is_active:
+            raise
+        log.error("Email %s not queued: %s", template, type(exc).__name__)
+        return False
+    return _enqueue(
+        db,
+        user_id=user_id,
+        category=spec.category,
+        template=template,
+        to_email=address,
+        payload=payload,
+        dedupe_key=dedupe_key,
+        notification_id=None,
+    )
+
+
+def enqueue_welcome_email(db: Session, user_id: int) -> bool:
+    """Queue one idempotent welcome email for a user with a verified email address."""
+    return enqueue_transactional(
+        db,
+        user_id=int(user_id),
+        template="ACCOUNT_WELCOME",
+        dedupe_key=f"account:{int(user_id)}:welcome",
+        target_kind="ACCOUNT",
+    )
+
+
 # --- delivery (worker; own sessions) ---------------------------------------------
 
 def _claim(db: Session, limit: int) -> list[tuple[int, int]]:
@@ -472,10 +541,66 @@ def _finish(db: Session, outbox_id: int, attempts: int, values: dict) -> None:
 
 def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | None]:
     """(message, None) when the row may be sent now, else (None, reason)."""
+    payload = row.payload or {}
+    if row.template == "EMAIL_LOGIN_OTP":
+        if row.user_id is not None:
+            existing_user = db.get(User, int(row.user_id))
+            if existing_user is None or existing_user.status == "closed":
+                return None, "account_closed"
+        record = db.get(EmailVerificationCode, int(payload.get("code_id") or 0))
+        if (
+            record is None
+            or record.purpose != "LOGIN"
+            or record.email != row.to_email
+            or record.used_at is not None
+        ):
+            return None, "superseded"
+        if record.expires_at <= _utcnow_naive():
+            return None, "expired"
+        try:
+            code = _fernet().decrypt(str(payload.get("code_enc") or "").encode("ascii")).decode("ascii")
+        except (InvalidToken, ValueError):
+            return None, "unreadable"
+        subject, text, html = email_templates.render("EMAIL_LOGIN_OTP", code=code, code_minutes=10)
+        return EmailMessage(row.to_email, subject, text, html), None
+
+    if row.user_id is None:
+        return None, "account_closed"
     user = db.get(User, int(row.user_id))
     if user is None or user.status == "closed":
         return None, "account_closed"
-    payload = row.payload or {}
+    if row.template == "EMAIL_CHANGE_OTP":
+        if user.status != "active":
+            return None, "account_inactive"
+        record = db.get(EmailVerificationCode, int(payload.get("code_id") or 0))
+        if (
+            record is None
+            or record.user_id != int(row.user_id)
+            or record.purpose != "EMAIL_CHANGE"
+            or record.email != row.to_email
+            or record.used_at is not None
+        ):
+            return None, "superseded"
+        if record.expires_at <= _utcnow_naive():
+            return None, "expired"
+        taken = (
+            db.query(AuthIdentity.id)
+            .filter(
+                AuthIdentity.provider == "email",
+                AuthIdentity.provider_identifier == row.to_email,
+                AuthIdentity.user_id != int(row.user_id),
+            )
+            .first()
+            is not None
+        )
+        if taken:
+            return None, "superseded"
+        try:
+            code = _fernet().decrypt(str(payload.get("code_enc") or "").encode("ascii")).decode("ascii")
+        except (InvalidToken, ValueError):
+            return None, "unreadable"
+        subject, text, html = email_templates.render("EMAIL_CHANGE_OTP", code=code, code_minutes=10)
+        return EmailMessage(row.to_email, subject, text, html), None
     current = _row(db, row.user_id)
     if row.category == "VERIFICATION":
         if current is None or current.email != row.to_email:
@@ -507,6 +632,11 @@ def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | 
         # inactive party since the scan, is dropped. No facts -> dropped.
         from . import reminders  # lazy: reminders imports notifications
         reason = reminders.reminder_drop_reason(db, row.template, payload.get("facts") or {}, _utcnow_naive())
+        if reason:
+            return None, reason
+    if row.template == "SUBSCRIPTION_EXPIRING":
+        from . import reminders
+        reason = reminders.subscription_expiry_drop_reason(db, payload.get("facts") or {}, _utcnow_naive())
         if reason:
             return None, reason
     subject, text, html = email_templates.render(
@@ -551,7 +681,20 @@ def _deliver(db: Session, outbox_id: int, attempts: int, provider) -> str:
         })
         log.error("Email %s failed permanently (%s)", category, kind)
         return "failed"
-    delay = BACKOFF_SECONDS[min(attempts - 1, len(BACKOFF_SECONDS) - 1)]
+    schedule = (
+        OTP_BACKOFF_SECONDS
+        if row.template in ("EMAIL_LOGIN_OTP", "VERIFY_EMAIL", "EMAIL_CHANGE_OTP")
+        else BACKOFF_SECONDS
+    )
+    delay = schedule[min(attempts - 1, len(schedule) - 1)]
+    log.warning(
+        "Email %s attempt %d failed (provider=%s error=%s); retrying in %ds",
+        row.template,
+        attempts,
+        provider.name[:30],
+        kind,
+        delay,
+    )
     _finish(db, outbox_id, attempts, {
         "status": "PENDING", "next_attempt_at": _utcnow_naive() + timedelta(seconds=delay),
         "provider": provider.name[:30], "last_error": kind,
@@ -605,7 +748,8 @@ def admin_list(db: Session, page: int, page_size: int, *, status_filter: str | N
 
     return [
         {
-            "id": int(r.id), "user_id": int(r.user_id), "recipient": mask_email(r.to_email),
+            "id": int(r.id), "user_id": int(r.user_id) if r.user_id is not None else None,
+            "recipient": mask_email(r.to_email),
             "category": r.category, "template": r.template, "status": r.status,
             "attempts": int(r.attempts or 0), "failure": r.last_error if r.status in ("FAILED", "PENDING") else None,
             "provider": r.provider, "created_at": _utc(r.created_at), "sent_at": _utc(r.sent_at),

@@ -83,6 +83,7 @@ def apply_listing_filters(
     max_price_paise: int | None = None,
     query: str | None = None,
     construction_status: str | None = None,
+    furnishing: str | None = None,
 ):
     effective_loc = _effective_locality_expr()
     if deal is not None:
@@ -95,6 +96,8 @@ def apply_listing_filters(
             q = q.filter(PropertyListing.property_type == norm_pt)
     if construction_status is not None:
         q = q.filter(PropertyListing.construction_status == construction_status)
+    if furnishing is not None:
+        q = q.filter(PhysicalProperty.furnishing == furnishing)
     if state is not None and state.strip():
         st = state.strip()
         like_state = f"%{escape_like_term(st)}%"
