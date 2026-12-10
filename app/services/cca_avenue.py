@@ -734,10 +734,15 @@ def _confirm_and_activate(
         plan_obj, kind = buyer_plan_svc._from_row(plan_row), "buyer"
     elif plan_row.code == credit_svc.PACK_CODE and plan_row.role is None:
         plan_obj, kind = plan_row, "credits"
+    elif plan_row.role == "BROKER":
+        plan_obj, kind = agent_plan_svc._from_row(plan_row), "agent"
     else:
         plan_obj, kind = payments_svc._plan_by_code(db, plan_row.code)
 
     def _review_result() -> dict:
+        from . import invoices as invoices_svc
+
+        invoices_svc.ensure_invoice_for_payment(db, locked)
         return {
             "payment_id": locked.id,
             "status": locked.status,
@@ -770,6 +775,9 @@ def _confirm_and_activate(
             db, locked, plan_obj, localities, group_ids, order_notes=notes
         )
 
+    from . import invoices as invoices_svc
+
+    invoices_svc.ensure_invoice_for_payment(db, locked)
     result["payment_id"] = locked.id
     result["status"] = locked.status
     if result.get("activated") and locked.activation_review_status != "PENDING":

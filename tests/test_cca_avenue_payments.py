@@ -478,7 +478,9 @@ def test_oversized_webhook_and_malformed_content_type_rejected(client, ccavenue_
 
 
 def test_webhook_rate_limiting(client, ccavenue_cfg, fake_ccav, monkeypatch):
-    c, _ = client
+    c, session = client
+    session.execute(text("DELETE FROM rate_limit_windows WHERE bucket_key LIKE 'webhook:%'"))
+    session.commit()
     monkeypatch.setattr(settings, "COMM_RATE_LIMITS_DISABLED", False)
     monkeypatch.setattr(settings, "CCAVENUE_WEBHOOK_RPM_PER_IP", 2)
 
