@@ -212,7 +212,9 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     empty_resp = c.get("/broker/listings", headers=d_h)
     assert empty_resp.status_code == 200 and empty_resp.json()["items"] == [] and empty_resp.json()["total"] == 0
     assert c.get("/broker/locations", headers=d_h).json() == {"items": [], "total": 0}
-    assert c.get("/broker/plan", headers=d_h).json() == {"has_plan": False}
+    empty_plan = c.get("/broker/plan", headers=d_h).json()
+    assert empty_plan["has_plan"] is False
+    assert set(empty_plan) <= {"has_plan", "free_slots_total", "free_slots_used", "free_slots_remaining"}
 
     # Purchase 600008 (30d) and 600009 (60d)
     _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_exp_08")
@@ -241,7 +243,9 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     session.flush()
     assert _titles(c.get("/broker/listings", headers=d_h)) == []
     assert c.get("/broker/locations", headers=d_h).json()["total"] == 0
-    assert c.get("/broker/plan", headers=d_h).json() == {"has_plan": False}
+    empty_plan = c.get("/broker/plan", headers=d_h).json()
+    assert empty_plan["has_plan"] is False
+    assert set(empty_plan) <= {"has_plan", "free_slots_total", "free_slots_used", "free_slots_remaining"}
     assert c.get(f"/broker/listings/{lid_09}", headers=d_h).status_code == 402
 
     # 6. Renew 600008 via verified payment -> restores 600008 access and preserves expired history

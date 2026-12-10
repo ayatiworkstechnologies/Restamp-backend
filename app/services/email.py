@@ -65,7 +65,7 @@ from sqlalchemy.orm import Session
 from ..config import is_development, settings
 from ..models import AuthIdentity, EmailOutbox, EmailVerificationCode, Notification, User, UserEmail
 from . import email_providers, email_templates
-from .email_providers import EmailMessage, EmailSendError
+from .email_providers import EmailAttachment, EmailMessage, EmailSendError
 
 log = logging.getLogger("restamp.email")
 
@@ -531,11 +531,17 @@ def _claim(db: Session, limit: int) -> list[tuple[int, int]]:
 def _finish(db: Session, outbox_id: int, attempts: int, values: dict) -> None:
     """Write the outcome only if this worker still owns the claim (same
     attempt number, still PROCESSING) — a reclaimed row is left to its new owner."""
-    db.execute(
+    res = db.execute(
         update(EmailOutbox)
         .where(EmailOutbox.id == outbox_id, EmailOutbox.status == "PROCESSING", EmailOutbox.attempts == attempts)
         .values(locked_at=None, **values)
     )
+    if res.rowcount:
+        from . import admin_notifications as admin_notif_svc
+        from . import invoices as invoices_svc
+
+        invoices_svc.sync_invoice_delivery_from_outbox(db, outbox_id, values)
+        admin_notif_svc.sync_from_email_outbox(db, outbox_id, values)
     db.commit()
 
 
@@ -600,6 +606,40 @@ def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | 
         except (InvalidToken, ValueError):
             return None, "unreadable"
         subject, text, html = email_templates.render("EMAIL_CHANGE_OTP", code=code, code_minutes=10)
+        return EmailMessage(row.to_email, subject, text, html), None
+    if row.template == "INVOICE_DELIVERY":
+        invoice_id = payload.get("invoice_id")
+        if not invoice_id:
+            return None, "missing_invoice"
+        from . import invoices as invoices_svc
+
+        try:
+            filename, pdf_bytes = invoices_svc.render_invoice_pdf_bytes(db, int(invoice_id))
+        except Exception:
+            return None, "invoice_not_found"
+        subject, text, html = email_templates.render(
+            "INVOICE_DELIVERY",
+            message=payload.get("message") or "Please find attached your RESTAMP invoice.",
+            target_kind=payload.get("target") or "ACCOUNT",
+        )
+        return (
+            EmailMessage(
+                row.to_email,
+                subject,
+                text,
+                html,
+                attachments=(EmailAttachment(filename=filename, content_type="application/pdf", data=pdf_bytes),),
+            ),
+            None,
+        )
+    if row.template == "ADMIN_BROADCAST":
+        if user.status != "active":
+            return None, "account_inactive"
+        subject, text, html = email_templates.render_admin_broadcast(
+            str(payload.get("title") or "RESTAMP Update"),
+            str(payload.get("message") or ""),
+            payload.get("link"),
+        )
         return EmailMessage(row.to_email, subject, text, html), None
     current = _row(db, row.user_id)
     if row.category == "VERIFICATION":

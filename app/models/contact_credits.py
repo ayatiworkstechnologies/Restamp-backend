@@ -18,7 +18,7 @@ class ContactCreditAccount(Base):
     updated_at = Column(DateTime, nullable=False)
     __table_args__ = (
         CheckConstraint("credit_balance >= 0", name="ck_contact_credit_balance_nonneg"),
-        CheckConstraint("free_unlocks_used >= 0 AND free_unlocks_used <= 3", name="ck_contact_free_used_range"),
+        CheckConstraint("free_unlocks_used >= 0", name="ck_contact_free_used_nonneg"),
     )
 
 

@@ -245,7 +245,7 @@ def test_schema_regression_29_tables(client):
                   "WHERE TABLE_SCHEMA = DATABASE()")
         ).fetchall()
     } - {"alembic_version"}
-    assert len(tables) == 69  # + dealer_coverage_states, dealer_coverage_districts (p2q3r4s5t6u7); + dealer_area_subscriptions, dealer_area_checkout_items, district_master (q3r4s5t6u7v8); + admin_credentials (k7l8m9n0o1p2); + states (h4i5j6k7l8m9); + conversations/messages/conversation_read_states + dealer_pin_subscriptions + agent_pin_pricing + 4 location-master + refresh_tokens + contact_credit_accounts, property_contact_unlocks, contact_credit_ledger (u1v2w3x4y5z6); + payment_refunds (t0u1v2w3x4y5); + plan_versions (q7r8s9t0u1v2); + push_deliveries (p6q7r8s9t0u1); + 3 email tables (n4o5p6q7r8s9); + enquiry_messages, lead_notes (j0k1l2m3n4o5), locality_aliases (k1l2m3n4o5p6), notifications (m4n5o6p7q8r9); + rate_limit_windows (o5p6q7r8s9t0), push_devices/push_outbox/push_preferences (o5p6q7r8s9t1)
+    assert len(tables) == 76  # 69 + free_plan_allowances, dealer_free_pin_grants (t6u7v8w9x0y1) + invoice_templates, invoices, invoice_deliveries (u7v8w9x0y1z2) + admin_notification_campaigns, admin_notification_deliveries (v8w9x0y1z2a3)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "rent_terms" in tables

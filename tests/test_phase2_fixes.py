@@ -136,6 +136,8 @@ def test_other_apis_cannot_set_verification(client):
 
 def test_drafts_without_plan_private_and_publish_gated(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
+    session.flush()
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")  # no plan
     r = c.post("/owner/drafts", headers=h, json={"title": "My flat", "current_step": 2, "form_data": {"bedrooms": 2}})

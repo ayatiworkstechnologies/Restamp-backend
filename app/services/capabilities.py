@@ -51,7 +51,7 @@ from ..models import (
     User,
     UserCurrentRole,
 )
-from . import users_roles
+from . import free_allowances, users_roles
 
 POSTER_TYPES = ("OWNER", "BROKER")
 POSTER_TYPE_CONFLICT = "POSTER_TYPE_CONFLICT"
@@ -152,22 +152,19 @@ def _has_owner_subscription_history(db: Session, user_id: int) -> bool:
 
 
 def free_owner_allowance(db: Session, user_id: int) -> int:
-    """Temporary free posting limit for an eligible free OWNER account, else 0.
+    """Admin-configured free posting limit for an eligible OWNER account, else 0.
 
-    Only accounts with poster_type='OWNER' and no OWNER subscription history
-    qualify when RESTAMP_FREE_OWNER_POSTING_LIMIT > 0. Buyers, Dealers, and
-    expired paid Owners never qualify.
+    Applies to existing and new accounts with poster_type='OWNER' that do NOT
+    currently hold an active non-trial paid OWNER subscription. Owners with
+    expired/cancelled subscriptions regain eligibility up to the configured
+    allowance minus their previously consumed free posts.
     """
-    limit = free_owner_posting_limit()
-    if limit <= 0:
-        return 0
     if get_poster_type(db, user_id) != "OWNER":
         return 0
-    if _posting_plan(db, user_id, "OWNER") is not None:
+    found = _posting_plan(db, user_id, "OWNER")
+    if found is not None and not found[2]:
         return 0
-    if _has_owner_subscription_history(db, user_id):
-        return 0
-    return limit
+    return free_allowances.get_allowance(db, "OWNER")
 
 
 def ensure_can_post(db: Session, user_id: int) -> None:

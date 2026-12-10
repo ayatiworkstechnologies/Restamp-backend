@@ -91,7 +91,9 @@ def _plan_required(r, status_=None):
 
 
 def test_owner_posting_without_a_plan(client):
-    c, _s = client
+    c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
+    session.flush()
     h, _uid = _register(c, "OWNER")
     _plan_required(_post(c, h), "INACTIVE")
     assert c.get("/owner/listings", headers=h).status_code == 200  # reading is never paid
@@ -115,6 +117,7 @@ def test_owner_posting_with_active_plan_and_limit(client):
 
 def test_owner_expired_plan_blocks_paid_ops_keeps_everything_else(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=5)).status_code == 200
@@ -148,6 +151,7 @@ def test_owner_expired_plan_blocks_paid_ops_keeps_everything_else(client):
 
 def test_renewal_and_upgrade_same_account(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")
     basic = _plan(c, ah, "OWNER", listing_limit=1)
@@ -175,6 +179,7 @@ def test_renewal_and_upgrade_same_account(client):
 
 def test_payment_bypass_grants_posting(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c, "OWNER")
@@ -353,6 +358,7 @@ def _owner_checkout(c, h, code):
 
 def test_razorpay_owner_plan_verify_duplicate_and_bad_signature(client, razorpay, fake_rzp):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c, "OWNER")

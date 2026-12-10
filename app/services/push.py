@@ -370,11 +370,15 @@ def _claim(db: Session, limit: int) -> list[tuple[int, int]]:
 def _finish(db: Session, outbox_id: int, attempts: int, values: dict) -> None:
     """Write the outcome only if this worker still owns the claim (same
     attempt number, still PROCESSING) — a reclaimed row is left to its new owner."""
-    db.execute(
+    res = db.execute(
         update(PushOutbox)
         .where(PushOutbox.id == outbox_id, PushOutbox.status == "PROCESSING", PushOutbox.attempts == attempts)
         .values(locked_at=None, **values)
     )
+    if res.rowcount:
+        from . import admin_notifications as admin_notif_svc
+
+        admin_notif_svc.sync_from_push_outbox(db, outbox_id, values)
     db.commit()
 
 
@@ -710,6 +714,8 @@ def poll_receipts(limit: int = RECEIPT_BATCH, session_factory=None) -> dict:
             elif receipt.get("status") == "ok":
                 db.execute(update(PushDelivery).where(cond).values(
                     locked_at=None, status="DELIVERED", delivered_at=stamp, receipt_due_at=None, last_error=None))
+                from . import admin_notifications as admin_notif_svc
+                admin_notif_svc.sync_push_receipt_outcome(db, outbox_id, "DELIVERED", stamp=stamp)
                 counts["delivered"] += 1
             else:
                 kind = receipt.get("error") or "retry"
@@ -725,6 +731,19 @@ def poll_receipts(limit: int = RECEIPT_BATCH, session_factory=None) -> dict:
                         locked_at=None, status="FAILED", failed_at=stamp, receipt_due_at=None,
                         last_error=f"receipt_{kind}"[:60]))
                     counts["failed"] += 1
+                    remaining = (
+                        db.query(PushDelivery.id)
+                        .filter(
+                            PushDelivery.outbox_id == outbox_id,
+                            PushDelivery.status.in_(("PENDING", "PROCESSING", "SENT", "DELIVERED")),
+                        )
+                        .first()
+                    )
+                    if remaining is None:
+                        from . import admin_notifications as admin_notif_svc
+                        admin_notif_svc.sync_push_receipt_outcome(
+                            db, outbox_id, "FAILED", error=f"receipt_{kind}", stamp=stamp
+                        )
                     if kind == "recipient":
                         db.commit()
                         _invalidate_device(db, device_id, "DeviceNotRegistered")

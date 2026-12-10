@@ -1,7 +1,7 @@
 """RESTAMP Phase 3 — buyer property-contact unlocks and contact credits.
 
 Finalized rules (approved; not reinterpreted here):
-- Every account has exactly FREE_LIFETIME = 3 free property-contact unlocks
+- Every account gets admin-configurable (default 3) free property-contact unlocks
   over its whole lifetime. They never reset or renew (no 30-day window, not
   touched by subscriptions, mode switches, logout or device).
 - An unlock is PERMANENT for (user, listing): reopening, refreshing, another
@@ -54,7 +54,13 @@ from ..models import (
     PropertyContactUnlock,
 )
 
+from . import free_allowances
+
 FREE_LIFETIME = 3
+
+
+def free_limit(db: Session) -> int:
+    return free_allowances.get_allowance(db, "BUYER")
 PACK_CODE = "RESTAMP_CONTACT_CREDITS_25"
 PACK_CREDITS = 25
 # Kept for client compatibility: the 402 the apps already handle.
@@ -153,10 +159,11 @@ def summary(db: Session, user_id: int) -> dict:
     created here)."""
     from . import buyer_plans
 
+    limit = free_limit(db)
     acct = db.get(ContactCreditAccount, user_id)
     used = acct.free_unlocks_used if acct else 0
     credit_balance = acct.credit_balance if acct else 0
-    free_remaining = max(FREE_LIFETIME - used, 0)
+    free_remaining = max(limit - used, 0)
     unlocked = db.query(PropertyContactUnlock).filter(PropertyContactUnlock.user_id == user_id).count()
     delta_rows = (
         db.query(ContactCreditLedger.credits_delta)
@@ -175,14 +182,14 @@ def summary(db: Session, user_id: int) -> dict:
                   "leads_remaining": None if plan.lead_limit is None else max(plan.lead_limit - legacy_used, 0),
                   "valid_until": sub.end_date}
     return {
-        "free_unlocks_total": FREE_LIFETIME,
+        "free_unlocks_total": limit,
         "free_unlocks_used": used,
         "free_unlocks_remaining": free_remaining,
         "credit_balance": credit_balance,
         "purchased_credits_total": purchased_total,
         "purchased_credits_used": purchased_used,
         "purchased_credits_remaining": credit_balance,
-        "total_credits_granted": FREE_LIFETIME + purchased_total,
+        "total_credits_granted": limit + purchased_total,
         "total_credits_used": used + purchased_used,
         "total_credits_remaining": free_remaining + credit_balance,
         "expires_at": None,
@@ -207,15 +214,16 @@ def unlock(db: Session, user_id: int, listing_id: int, phone_last4: str | None =
     contactable and is not the caller's own. Returns the outcome; raises 402
     (nothing written) when no entitlement is left."""
     acct = _lock_account(db, user_id)
+    limit = free_limit(db)
     existing = get_unlock(db, user_id, listing_id)
     if existing is not None:
-        return _outcome(ALREADY_UNLOCKED, existing, acct)
+        return _outcome(ALREADY_UNLOCKED, existing, acct, limit)
 
     t = _now()
     room = _legacy_plan_room(db, user_id)
     if room is not None:
         source, entry, credits_delta, free_delta, sub_id, label = "PLAN", "PLAN_UNLOCK", 0, 0, room[0].id, UNLOCKED_PLAN
-    elif acct.free_unlocks_used < FREE_LIFETIME:
+    elif acct.free_unlocks_used < limit:
         source, entry, credits_delta, free_delta, sub_id, label = "FREE", "FREE_UNLOCK", 0, 1, None, UNLOCKED_FREE
     elif acct.credit_balance > 0:
         source, entry, credits_delta, free_delta, sub_id, label = "CREDIT", "CREDIT_UNLOCK", -1, 0, None, UNLOCKED_CREDIT
@@ -225,9 +233,9 @@ def unlock(db: Session, user_id: int, listing_id: int, phone_last4: str | None =
             detail={
                 "code": LEGACY_402_CODE,
                 "reason": CREDITS_REQUIRED,
-                "message": ("You've used your 3 free contact unlocks. Buy contact credits to unlock more owners; "
-                            "properties you already unlocked stay unlocked."),
-                "free_unlocks_total": FREE_LIFETIME,
+                "message": (f"You've used your {limit} free contact unlock{'s' if limit != 1 else ''}. "
+                            "Buy contact credits to unlock more owners; properties you already unlocked stay unlocked."),
+                "free_unlocks_total": limit,
                 "free_unlocks_used": acct.free_unlocks_used,
                 "credit_balance": acct.credit_balance,
                 "pack": pack_info(db),
@@ -245,15 +253,15 @@ def unlock(db: Session, user_id: int, listing_id: int, phone_last4: str | None =
                                balance_after=acct.credit_balance, unlock_id=row.id,
                                reference=f"listing:{listing_id}", created_at=t))
     db.flush()
-    return _outcome(label, row, acct)
+    return _outcome(label, row, acct, limit)
 
 
-def _outcome(label: str, row: PropertyContactUnlock, acct: ContactCreditAccount) -> dict:
+def _outcome(label: str, row: PropertyContactUnlock, acct: ContactCreditAccount, limit: int = FREE_LIFETIME) -> dict:
     return {
         "unlock_status": label,
         "unlock_source": row.source,
         "unlocked_at": row.unlocked_at,
-        "free_unlocks_remaining": max(FREE_LIFETIME - acct.free_unlocks_used, 0),
+        "free_unlocks_remaining": max(limit - acct.free_unlocks_used, 0),
         "credit_balance": acct.credit_balance,
     }
 
@@ -281,7 +289,7 @@ def grant_for_payment(
         )
     effective_code = plan_code or PACK_CODE
     acct = _lock_account(db, payment.user_id)
-    free_rem = max(FREE_LIFETIME - acct.free_unlocks_used, 0)
+    free_rem = max(free_limit(db) - acct.free_unlocks_used, 0)
     out = {
         "transaction_id": payment.provider_payment_id,
         "amount_paise": payment.amount_paise,

@@ -67,7 +67,10 @@ from ..db import get_db
 from ..deps import require_admin, require_admin_permission
 from ..services import admin as admin_svc
 from ..services import admin_auth as admin_auth_svc
+from ..services import admin_notifications as admin_notif_svc
 from ..services import capabilities as capabilities_svc
+from ..services import free_allowances as free_allowances_svc
+from ..services import invoices as invoices_svc
 from ..services import payment_refunds as refund_svc
 from ..services import contact_credits as credit_svc
 from ..services import subscriptions as sub_svc
@@ -331,7 +334,31 @@ def admin_update_plan(
 ):
     data = body.model_dump(exclude_unset=True)
     note = data.pop("change_note", None)
-    out = sub_svc.update_plan(db, admin_id, plan_id, data, note)
+    publish = data.pop("publish", None)
+    out = sub_svc.update_plan(db, admin_id, plan_id, data, note, publish=publish)
+    db.commit()
+    return out
+
+
+@router.post("/plans/{plan_id}/publish", response_model=schemas.SubscriptionPlanOut)
+def admin_publish_plan(
+    plan_id: int,
+    body: schemas.SubscriptionPlanPublishIn | None = None,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = sub_svc.publish_plan(db, admin_id, plan_id, body.change_note if body else None)
+    db.commit()
+    return out
+
+
+@router.post("/plans/{plan_id}/discard-draft", response_model=schemas.SubscriptionPlanOut)
+def admin_discard_plan_draft(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = sub_svc.discard_plan_draft(db, admin_id, plan_id)
     db.commit()
     return out
 
@@ -411,6 +438,212 @@ def admin_change_subscription_state(
     admin_id: int = Depends(require_admin_permission("users.suspend")),
 ):
     out = sub_svc.admin_set_state(db, admin_id, sub_id, action, (body.reason if body else None) or "")
+    db.commit()
+    return out
+
+
+@router.get("/free-allowances", response_model=schemas.AdminFreeAllowancesOut)
+def admin_get_free_allowances(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    return free_allowances_svc.list_allowances(db)
+
+
+@router.put("/free-allowances", response_model=schemas.AdminFreeAllowancesOut)
+def admin_update_free_allowances(
+    body: schemas.AdminFreeAllowancesUpdateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    updates: dict[str, int] = {}
+    if body.owner_free_posts is not None:
+        updates["OWNER"] = body.owner_free_posts
+    if body.buyer_free_credits is not None:
+        updates["BUYER"] = body.buyer_free_credits
+    if body.dealer_free_pin_slots is not None:
+        updates["BROKER"] = body.dealer_free_pin_slots
+    out = free_allowances_svc.update_allowances(db, admin_id, updates, reason=body.reason)
+    db.commit()
+    return out
+
+
+# --- Invoice template & invoice management (Module 3) ---------------------------
+
+
+@router.get("/invoice-template", response_model=schemas.AdminInvoiceTemplateStateOut)
+def admin_get_invoice_template(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    return invoices_svc.get_template_state(db)
+
+
+@router.put("/invoice-template", response_model=schemas.AdminInvoiceTemplateStateOut)
+def admin_save_invoice_template(
+    body: schemas.AdminInvoiceTemplateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    payload = body.model_dump()
+    publish = bool(payload.pop("publish", False))
+    out = invoices_svc.save_template(db, payload, admin_id, publish=publish)
+    db.commit()
+    return out
+
+
+@router.post("/invoice-template/publish", response_model=schemas.AdminInvoiceTemplateStateOut)
+def admin_publish_invoice_template(
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = invoices_svc.publish_template_draft(db, admin_id)
+    db.commit()
+    return out
+
+
+@router.get("/invoices", response_model=schemas.AdminInvoiceListOut)
+def admin_list_invoices(
+    user_id: int | None = Query(default=None, ge=1),
+    customer_name: str | None = Query(default=None, max_length=160),
+    transaction_id: str | None = Query(default=None, max_length=120),
+    q: str | None = Query(default=None, max_length=160),
+    provider: str | None = Query(default=None, max_length=30),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    return invoices_svc.search_invoices(
+        db,
+        user_id=user_id,
+        customer_name=customer_name,
+        transaction_id=transaction_id,
+        q=q,
+        provider=provider,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/invoices/{invoice_id}", response_model=schemas.AdminInvoiceOut)
+def admin_get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    return invoices_svc.get_invoice_detail(db, invoice_id)
+
+
+@router.get("/invoices/{invoice_id}/download")
+def admin_download_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("reports.view")),
+):
+    filename, pdf_bytes = invoices_svc.render_invoice_pdf_bytes(db, invoice_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/invoices/{invoice_id}/deliver", response_model=schemas.AdminInvoiceDeliveryOut)
+def admin_deliver_invoice(
+    invoice_id: int,
+    body: schemas.AdminInvoiceDeliveryIn | None = None,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    out = invoices_svc.deliver_invoice(
+        db,
+        invoice_id,
+        admin_id,
+        recipient_email=body.recipient_email if body else None,
+    )
+    db.commit()
+    return out
+
+
+# --- Push & Email notification management (Module 4) ----------------------------
+
+
+@router.get("/notifications", response_model=schemas.AdminNotificationListOut)
+def admin_list_notifications(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("notifications.view")),
+):
+    return admin_notif_svc.list_campaigns(db, page=page, page_size=page_size)
+
+
+@router.post("/notifications", response_model=schemas.AdminNotificationCampaignOut, status_code=status.HTTP_201_CREATED)
+def admin_create_notification(
+    body: schemas.AdminNotificationCreateIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("notifications.send")),
+):
+    out = admin_notif_svc.create_campaign(
+        db,
+        admin_id,
+        title=body.title,
+        message=body.message,
+        kind=body.kind,
+        target_type=body.target_type,
+        target_role=body.target_role,
+        user_ids=body.user_ids,
+        send_push=body.send_push,
+        send_email=body.send_email,
+        link=body.link,
+    )
+    db.commit()
+    return out
+
+
+@router.get("/notifications/{campaign_id}", response_model=schemas.AdminNotificationCampaignOut)
+def admin_get_notification(
+    campaign_id: int,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("notifications.view")),
+):
+    return admin_notif_svc.get_campaign(db, campaign_id)
+
+
+@router.get("/notifications/{campaign_id}/deliveries", response_model=schemas.AdminNotificationDeliveryListOut)
+def admin_list_notification_deliveries(
+    campaign_id: int,
+    channel: Literal["PUSH", "EMAIL"] | None = Query(default=None),
+    status_filter: Literal["PENDING", "SENT", "DELIVERED", "FAILED"] | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("notifications.view")),
+):
+    return admin_notif_svc.list_deliveries(
+        db,
+        campaign_id,
+        channel=channel,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/notifications/{campaign_id}/retry", response_model=schemas.AdminNotificationRetryOut)
+def admin_retry_notification_failures(
+    campaign_id: int,
+    body: schemas.AdminNotificationRetryIn | None = None,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("notifications.send")),
+):
+    out = admin_notif_svc.retry_failed(
+        db,
+        admin_id,
+        campaign_id,
+        channel=body.channel if body else None,
+    )
     db.commit()
     return out
 
@@ -499,12 +732,22 @@ def admin_audit_logs(
     _admin: int = Depends(require_admin_permission("settings.view_audit_logs")),
     action: str | None = Query(default=None, max_length=100),
     entity: str | None = Query(default=None, max_length=50),
+    entity_prefix: str | None = Query(default=None, max_length=50),
     actor_user_id: int | None = Query(default=None, ge=1),
+    q: str | None = Query(default=None, max_length=100),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
     items, total = admin_svc.list_audit_logs(
-        db, page, page_size, action=action, entity=entity, actor_user_id=actor_user_id)
+        db,
+        page,
+        page_size,
+        action=action,
+        entity=entity,
+        actor_user_id=actor_user_id,
+        q=q,
+        entity_prefix=entity_prefix,
+    )
     return schemas.AdminAuditLogsResponse(items=items, page=page, page_size=page_size, total=total)
 
 

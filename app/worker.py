@@ -202,6 +202,8 @@ async def _email_loop(stop_event: asyncio.Event) -> None:
 # the default disabled provider the loop does nothing and no push endpoint is
 # contacted.
 PUSH_INTERVAL_SECONDS = 15
+_push_wake_loop: asyncio.AbstractEventLoop | None = None
+_push_wake_event: asyncio.Event | None = None
 
 
 def _push_worker_disabled() -> bool:
@@ -209,21 +211,52 @@ def _push_worker_disabled() -> bool:
     return os.environ.get("RESTAMP_DISABLE_PUSH_WORKER", "0") == "1"
 
 
+def wake_push_worker() -> None:
+    """Wake the running push outbox loop immediately after queuing admin broadcasts."""
+    if _push_worker_disabled():
+        return
+    loop = _push_wake_loop
+    evt = _push_wake_event
+    if loop is not None and evt is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(evt.set)
+        except Exception:
+            pass
+
+
 async def _push_loop(stop_event: asyncio.Event) -> None:
+    global _push_wake_loop, _push_wake_event
     from .services import push as push_svc
 
+    wake_event = asyncio.Event()
+    _push_wake_loop = asyncio.get_running_loop()
+    _push_wake_event = wake_event
     log.info("Push outbox worker started (interval=%ds)", PUSH_INTERVAL_SECONDS)
-    while not stop_event.is_set():
-        try:
-            await asyncio.to_thread(push_svc.process_outbox)
-            # Expo receipts: a ticket is not delivery (services/push.poll_receipts).
-            await asyncio.to_thread(push_svc.poll_receipts)
-        except Exception as exc:
-            log.error("Push outbox iteration failed: %s", type(exc).__name__)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=PUSH_INTERVAL_SECONDS)
-        except asyncio.TimeoutError:
-            pass
+    try:
+        while not stop_event.is_set():
+            wake_event.clear()
+            try:
+                await asyncio.to_thread(push_svc.process_outbox)
+                # Expo receipts: a ticket is not delivery (services/push.poll_receipts).
+                await asyncio.to_thread(push_svc.poll_receipts)
+            except Exception as exc:
+                log.error("Push outbox iteration failed: %s", type(exc).__name__)
+            stop_task = asyncio.create_task(stop_event.wait())
+            wake_task = asyncio.create_task(wake_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=PUSH_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+            except Exception:
+                stop_task.cancel()
+                wake_task.cancel()
+    finally:
+        _push_wake_loop = None
+        _push_wake_event = None
     log.info("Push outbox worker stopped")
 
 

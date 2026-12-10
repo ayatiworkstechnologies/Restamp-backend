@@ -68,14 +68,12 @@ def _verify_admin_claims(db: Session, claims: dict) -> tuple[int, str]:
         user_id = int(claims["sub"])
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    from .services.admin_auth import is_authorized_admin_email
-
     user = ensure_active_user(db, user_id)
     admin_role = users_roles.get_admin_role(db, user_id)
     if admin_role is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     cred = db.get(AdminCredential, user_id)
-    if cred is None or not is_authorized_admin_email(cred.username) or (user.email and not is_authorized_admin_email(user.email)):
+    if cred is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     dt = cred.password_updated_at
     pwd_epoch = int((dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)).timestamp())

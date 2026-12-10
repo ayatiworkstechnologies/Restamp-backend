@@ -859,9 +859,13 @@ def create_owner_listing(
     db.add(phys)
     db.flush()  # get phys.id
 
+    from . import subscriptions as sub_svc
+
+    cur_owner_sub = sub_svc.current(db, owner_id, "OWNER")
     listing = PropertyListing(
         physical_property_id=phys.id,
         user_id=owner_id,
+        subscription_id=cur_owner_sub[0].id if cur_owner_sub is not None else None,
         title=title,
         price_paise=price_paise,
         price_period=price_period,

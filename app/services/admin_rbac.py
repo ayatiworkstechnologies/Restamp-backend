@@ -22,6 +22,7 @@ PERMISSIONS: tuple[str, ...] = (
     "properties.view", "properties.approve", "properties.reject", "properties.edit", "properties.delete",
     "users.view", "users.kyc_verify", "users.suspend", "users.export",
     "enquiries.view", "enquiries.update_status", "enquiries.delete", "enquiries.export",
+    "notifications.view", "notifications.send",
     "reports.view", "reports.export",
     "settings.manage_team", "settings.configure_platform", "settings.view_audit_logs",
 )
@@ -51,6 +52,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "properties.view", "properties.approve", "properties.reject", "properties.edit",
         "users.view", "users.kyc_verify", "users.suspend", "users.export",
         "enquiries.view", "enquiries.update_status", "enquiries.export",
+        "notifications.view", "notifications.send",
         "reports.view", "reports.export",
         "settings.view_audit_logs",
     }),

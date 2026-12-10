@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from ..models import AgentPinPricing, AuditLog, Plan
+from ..models import AgentPinPricing, AuditLog, Plan, PlanVersion
 
 SUPPORTED_DURATIONS = (30, 60)
 DEFAULT_PRICES_PAISE = {30: 20000, 60: 30000}
@@ -154,9 +154,21 @@ def update_price(
     plan_code = PIN_PLAN_CODE_BY_DURATION[duration_days]
     plan_row = db.query(Plan).filter(Plan.code == plan_code).first()
     if plan_row is not None:
+        from . import subscriptions as sub_svc
+
         plan_row.price_paise = price_per_pin_paise
+        plan_row.version = int(plan_row.version or 1) + 1
         plan_row.updated_at = now
         plan_row.updated_by_user_id = admin_id
+        db.add(
+            PlanVersion(
+                plan_id=plan_row.id,
+                version=plan_row.version,
+                snapshot=sub_svc._snapshot(plan_row),
+                change_note=(note or "").strip()[:500] or f"Per-PIN pricing updated ({duration_days}d)",
+                changed_by_user_id=admin_id,
+            )
+        )
 
     clean_note = (note or "").strip()[:500] or None
     db.add(

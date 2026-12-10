@@ -145,9 +145,17 @@ def _plan_and_kind(db: Session, kind: str, code: str, duration_days: int | None 
         return buyer_plan_svc._from_row(row), row, "buyer"
     if kind == "agent":
         plan = agent_plan_svc.resolve_pin_plan(code, duration_days)
-        if plan is None or plan.code in capabilities.TRIAL_PLAN_CODES:
+        if plan is not None:
+            if plan.code in capabilities.TRIAL_PLAN_CODES:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            row = agent_plan_svc._plan_row(db, plan)
+            if row.status != "ACTIVE" or row.archived_at is not None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            return plan, row, "agent"
+        row = db.query(Plan).filter(Plan.code == code, Plan.role == "BROKER").first()
+        if row is None or row.status != "ACTIVE" or not row.visible or row.archived_at is not None or (row.price_paise or 0) <= 0:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-        return plan, agent_plan_svc._plan_row(db, plan), "agent"
+        return agent_plan_svc._from_row(row), row, "agent"
     if kind == "credits":
         # The 25-credit contact pack: only purchasable once an admin has
         # priced and activated it (the commercial price is not decided).
@@ -419,10 +427,15 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
         plan_obj, kind = buyer_plan_svc._from_row(plan_row), "buyer"
     elif plan_row.code == credit_svc.PACK_CODE and plan_row.role is None:
         plan_obj, kind = plan_row, "credits"
+    elif plan_row.role == "BROKER":
+        plan_obj, kind = agent_plan_svc._from_row(plan_row), "agent"
     else:
         plan_obj, kind = _plan_by_code(db, plan_row.code)
 
     def _review_result() -> dict:
+        from . import invoices as invoices_svc
+
+        invoices_svc.ensure_invoice_for_payment(db, locked)
         return {"payment_id": locked.id, "status": locked.status, "activated": False,
                 "manual_review": True, "review_reason": locked.activation_review_reason,
                 "transaction_id": locked.provider_payment_id, "amount_paise": locked.amount_paise}
@@ -452,6 +465,9 @@ def _confirm_and_activate(db: Session, payment: Payment, provider_payment_id: st
         result = agent_plan_svc.activate_for_payment(
             db, locked, plan_obj, localities, group_ids, order_notes=notes
         )
+    from . import invoices as invoices_svc
+
+    invoices_svc.ensure_invoice_for_payment(db, locked)
     result["payment_id"] = locked.id
     result["status"] = locked.status
     if result.get("activated") and locked.activation_review_status != "PENDING":
@@ -688,9 +704,8 @@ def history(db: Session, user_id: int) -> list[dict]:
 
 
 def invoice(db: Session, user_id: int, payment_id: int) -> dict:
-    """Invoice details for ONE SUCCESS payment. Invoices are derived from
-    verified payments only — there is no separate invoice table and no way
-    to view one for an INITIATED/FAILED payment. Other users' payments 404."""
+    """Invoice details for ONE SUCCESS payment. Backed by the immutable invoices
+    snapshot — updating the template later never changes historical invoices."""
     row = db.get(Payment, int(payment_id))
     if row is None or row.user_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -699,6 +714,51 @@ def invoice(db: Session, user_id: int, payment_id: int) -> dict:
             status_code=status.HTTP_409_CONFLICT,
             detail="An invoice is available once the payment has succeeded.",
         )
+    from . import invoices as invoices_svc
+
+    inv = invoices_svc.ensure_invoice_for_payment(db, row)
+    if inv is not None:
+        tpl_snap = inv.template_snapshot if isinstance(inv.template_snapshot, dict) else {}
+        payload_snap = inv.snapshot_payload if isinstance(inv.snapshot_payload, dict) else {}
+        note = str(payload_snap.get("note") or "This invoice reflects a payment verified by the payment provider.")
+        return {
+            "id": int(inv.id),
+            "invoice_number": inv.invoice_number,
+            "issued_at": inv.issued_at.replace(tzinfo=timezone.utc) if inv.issued_at.tzinfo is None else inv.issued_at,
+            "seller": {
+                "name": str(tpl_snap.get("brand_name") or "RESTAMP"),
+                "legal_name": tpl_snap.get("legal_name"),
+                "gstin": tpl_snap.get("gstin") or None,
+                "support": tpl_snap.get("email") or settings.EMAIL_SUPPORT or None,
+            },
+            "buyer": {
+                "user_id": user_id,
+                "name": inv.customer_name,
+                "email": inv.customer_email,
+            },
+            "plan": {
+                "code": inv.plan_code,
+                "name": inv.plan_name,
+                "description": inv.plan_description,
+            },
+            "payment": {
+                "provider": inv.provider,
+                "provider_payment_id": row.provider_payment_id,
+                "provider_order_id": row.provider_order_id,
+                "paid_at": row.paid_at.replace(tzinfo=timezone.utc) if row.paid_at else None,
+            },
+            "amount_paise": int(inv.total_paise),
+            "taxable_paise": int(inv.taxable_paise),
+            "cgst_rate": round(int(inv.cgst_bps or 0) / 100.0, 2),
+            "sgst_rate": round(int(inv.sgst_bps or 0) / 100.0, 2),
+            "cgst_paise": int(inv.cgst_paise),
+            "sgst_paise": int(inv.sgst_paise),
+            "is_gst_invoice": bool(inv.is_gst_invoice),
+            "document_title": inv.document_title,
+            "template_version": int(inv.template_version),
+            "currency": inv.currency,
+            "note": note,
+        }
     plan = db.get(Plan, row.plan_id) if row.plan_id else None
     user = db.get(User, user_id)
     email = (

@@ -94,9 +94,10 @@ def test_config_flag_validation():
             parse_free_owner_posting_limit(bad)
 
 
-def test_disabled_by_default_blocks_free_owner(client, monkeypatch):
-    monkeypatch.delenv("RESTAMP_FREE_OWNER_POSTING_LIMIT", raising=False)
-    c, _s = client
+def test_disabled_by_default_blocks_free_owner(client):
+    c, session = client
+    ah, _ = _admin(c, session)
+    assert c.put("/admin/free-allowances", headers=ah, json={"owner_free_posts": 0, "reason": "disable for test"}).status_code == 200
     h, _uid = _register(c, "OWNER")
     r = _post_listing(c, h)
     assert r.status_code == 402
@@ -171,14 +172,17 @@ def test_paid_owner_plan_allowance_and_expired_owner_unchanged(client, monkeypat
     r_over = _post_listing(c, h_paid)
     assert r_over.status_code == 402 and r_over.json()["detail"]["code"] == "OWNER_PLAN_LIMIT"
 
-    # Expired paid Owner does NOT fall back to the free Owner allowance
+    # Expired paid Owner becomes eligible for remaining free allowance (without
+    # counting the listing posted under the paid subscription).
     session.execute(
         text("UPDATE subscriptions SET end_date = NOW() - INTERVAL 1 DAY WHERE user_id=:u"),
         {"u": uid_paid},
     )
     session.flush()
+    assert _post_listing(c, h_paid).status_code == 201
+    assert _post_listing(c, h_paid).status_code == 201
     r_exp = _post_listing(c, h_paid)
-    assert r_exp.status_code == 402 and r_exp.json()["detail"]["code"] == "POSTER_PLAN_REQUIRED"
+    assert r_exp.status_code == 402 and r_exp.json()["detail"]["code"] == "OWNER_PLAN_LIMIT"
 
     # Free Owner who used 2 free posts then purchases/receives a 2-limit paid plan
     # gets the full 2 paid postings cleanly (cycle baseline).

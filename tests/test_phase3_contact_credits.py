@@ -263,8 +263,8 @@ def test_negative_balance_impossible(client):
         session.flush()
     sp.rollback()
     sp = session.begin_nested()
-    with pytest.raises(OperationalError, match="3819"):  # MySQL CHECK violation
-        session.execute(text("UPDATE contact_credit_accounts SET free_unlocks_used = 4 WHERE user_id=:u"), {"u": uid})
+    with pytest.raises(OperationalError, match="3819"):  # MySQL CHECK violation (non-negative)
+        session.execute(text("UPDATE contact_credit_accounts SET free_unlocks_used = -1 WHERE user_id=:u"), {"u": uid})
         session.flush()
     sp.rollback()
 

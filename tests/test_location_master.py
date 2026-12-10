@@ -33,6 +33,7 @@ def master(client, tmp_path, monkeypatch):
     # Clear any pre-existing dev location-master state/rows inside the
     # rolled-back test transaction so tests always seed from a clean slate.
     for tbl in (
+        "dealer_free_pin_grants",
         "dealer_pin_subscriptions",
         "dealer_coverage_districts",
         "dealer_coverage_states",

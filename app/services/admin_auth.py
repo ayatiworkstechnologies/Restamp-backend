@@ -212,23 +212,23 @@ def set_admin_credentials(
 ) -> AdminCredential:
     """Create or rotate an admin's dedicated login username + password hash."""
     norm_user = normalize_username(username)
-    if not is_authorized_admin_email(norm_user):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This email is not authorized for admin access.",
-        )
     validate_password_strength(password)
 
     admin_acct = db.get(AdminAccount, target_user_id)
     if admin_acct is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if actor_admin_id is None and not is_authorized_admin_email(norm_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This email is not authorized for admin access.",
+        )
     user = db.get(User, target_user_id)
     if user is None or user.status != "active":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="User account is not active",
         )
-    if user.email and not is_authorized_admin_email(user.email):
+    if actor_admin_id is None and user.email and not is_authorized_admin_email(user.email):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This email is not authorized for admin access.",
@@ -308,14 +308,6 @@ def authenticate_admin(
 
     _enforce_login_rate_limits(db, raw_user, request)
 
-    if not is_authorized_admin_email(raw_user):
-        _dummy_verify(password)
-        log.warning("Admin login rejected for unauthorized email bucket=%s", _username_bucket_id(raw_user))
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This email is not authorized for admin access.",
-        )
-
     cred = (
         db.query(AdminCredential)
         .filter(AdminCredential.username == raw_user)
@@ -325,6 +317,11 @@ def authenticate_admin(
     if cred is None:
         _dummy_verify(password)
         log.warning("Admin login rejected for unknown username bucket=%s", _username_bucket_id(raw_user))
+        if not is_authorized_admin_email(raw_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This email is not authorized for admin access.",
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin credentials",
@@ -355,12 +352,6 @@ def authenticate_admin(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account disabled",
-        )
-    if not is_authorized_admin_email(cred.username) or (user.email and not is_authorized_admin_email(user.email)):
-        _dummy_verify(password)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This email is not authorized for admin access.",
         )
 
     if not verify_password(password, cred.password_hash):

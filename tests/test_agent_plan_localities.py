@@ -163,7 +163,9 @@ def test_expired_plan_is_refused(client):
     session.flush()
     r = c.post("/broker/plan/localities", json={"localities": [names[3]]}, headers=h)
     assert r.status_code == 409
-    assert c.get("/broker/plan", headers=h).json() == {"has_plan": False}
+    plan_res = c.get("/broker/plan", headers=h).json()
+    assert plan_res["has_plan"] is False
+    assert set(plan_res) <= {"has_plan", "free_slots_total", "free_slots_used", "free_slots_remaining"}
 
 
 def test_auth_and_validation(client):

@@ -33,6 +33,7 @@ never half-configured. Nothing here is imported by, or sent to, any client.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import smtplib
 import ssl
@@ -60,11 +61,19 @@ def _clean_header_email(value: str | None) -> str:
 
 
 @dataclass(frozen=True)
+class EmailAttachment:
+    filename: str
+    content_type: str
+    data: bytes
+
+
+@dataclass(frozen=True)
 class EmailMessage:
     to: str
     subject: str
     text: str
     html: str
+    attachments: tuple[EmailAttachment, ...] = ()
 
 
 class EmailSendError(Exception):
@@ -122,6 +131,21 @@ class ResendProvider:
         self._timeout = timeout
 
     def send(self, message: EmailMessage, idempotency_key: str) -> str | None:
+        payload_json = {
+            "from": self._sender,
+            "to": [message.to],
+            "subject": message.subject,
+            "text": message.text,
+            "html": message.html,
+        }
+        if message.attachments:
+            payload_json["attachments"] = [
+                {
+                    "filename": att.filename,
+                    "content": base64.b64encode(att.data).decode("ascii"),
+                }
+                for att in message.attachments
+            ]
         try:
             response = httpx.post(
                 self._URL,
@@ -132,13 +156,7 @@ class ResendProvider:
                     # delivered a second time.
                     "Idempotency-Key": idempotency_key,
                 },
-                json={
-                    "from": self._sender,
-                    "to": [message.to],
-                    "subject": message.subject,
-                    "text": message.text,
-                    "html": message.html,
-                },
+                json=payload_json,
                 timeout=self._timeout,
             )
         except httpx.HTTPError:
@@ -252,6 +270,14 @@ class SmtpProvider:
         mime["Message-ID"] = message_id
         mime.set_content(message.text)
         mime.add_alternative(message.html, subtype="html")
+        for att in message.attachments:
+            maintype, _, subtype = (att.content_type or "application/pdf").partition("/")
+            mime.add_attachment(
+                att.data,
+                maintype=maintype or "application",
+                subtype=subtype or "pdf",
+                filename=att.filename,
+            )
         sec = self._effective_security()
         try:
             client, context = self._connect_and_auth()

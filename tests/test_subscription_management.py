@@ -188,20 +188,92 @@ def test_payment_bypass_activation(client):
     assert p["code"] not in public
 
 
-def test_buyer_limit_follows_admin_plan_edit(client):
+def test_existing_subscriber_retains_snapshot_while_new_buyer_gets_edit(client):
     c, session = client
     ah, _ = _admin(c, session)
-    bh, buyer_id = _user(c, "BUYER")
-    p = _plan(c, ah, "BUYER", listing_limit=None, lead_limit=5)
-    c.post(f"/admin/users/{buyer_id}/subscription", headers=ah, json={"plan_code": p["code"], "reason": "r"})
-    st = c.get("/buyer/plan", headers=bh).json()
+    bh1, buyer_id1 = _user(c, "BUYER")
+    bh2, buyer_id2 = _user(c, "BUYER")
+    p = _plan(c, ah, "BUYER", listing_limit=None, lead_limit=5, price_paise=99900)
+    sub1 = c.post(f"/admin/users/{buyer_id1}/subscription", headers=ah, json={"plan_code": p["code"], "reason": "r"}).json()
+    assert sub1["plan_version"] == 1
+    st = c.get("/buyer/plan", headers=bh1).json()
     assert st["plan_code"] == p["code"] and st["lead_limit"] == 5
-    c.patch(f"/admin/plans/{p['id']}", headers=ah, json={"lead_limit": 12})
-    assert c.get("/buyer/plan", headers=bh).json()["lead_limit"] == 12
+
+    # Admin raises price and limit; existing subscriber keeps limit=5, version=1!
+    c.patch(f"/admin/plans/{p['id']}", headers=ah, json={"lead_limit": 12, "price_paise": 79900, "name": "Saver Buyer"})
+    assert c.get("/buyer/plan", headers=bh1).json()["lead_limit"] == 5
+    me1 = c.get("/subscriptions/me", headers=bh1).json()["subscriptions"]["BUYER"]
+    assert me1["usage"]["lead_limit"] == 5
+
+    # New buyer gets the updated v2 terms
+    sub2 = c.post(f"/admin/users/{buyer_id2}/subscription", headers=ah, json={"plan_code": p["code"], "reason": "r"}).json()
+    assert sub2["plan_version"] == 2
+    assert c.get("/buyer/plan", headers=bh2).json()["lead_limit"] == 12
     c.patch(f"/admin/plans/{p['id']}", headers=ah, json={"lead_limit": -1})
-    assert c.get("/buyer/plan", headers=bh).json()["lead_limit"] is None
+    assert c.get("/buyer/plan", headers=bh1).json()["lead_limit"] == 5
+
     subs = c.get(f"/admin/subscriptions?role=BUYER&plan_code={p['code']}", headers=ah).json()
-    assert subs["total"] == 1 and subs["items"][0]["source"] == "ADMIN" and subs["items"][0]["simulated"] is True
+    assert subs["total"] == 2 and all(item["source"] == "ADMIN" and item["simulated"] is True for item in subs["items"])
+
+
+def test_plan_draft_publish_and_existing_owner_dealer_protection(client):
+    c, session = client
+    ah, _ = _admin(c, session)
+    oh1, _ = _user(c, "OWNER")
+    oh2, _ = _user(c, "OWNER")
+
+    # 1. Draft plans are not visible in public catalogue and cannot be purchased
+    draft = _plan(c, ah, "OWNER", name="Draft Super", price_paise=99900, listing_limit=2, duration_days=30, status="DRAFT", badge="Popular")
+    assert draft["status"] == "DRAFT" and draft["badge"] == "Popular"
+    pub_codes = [x["code"] for x in c.get("/subscriptions/plans?role=OWNER").json()["items"]]
+    assert draft["code"] not in pub_codes
+    assert c.post("/subscriptions/bypass", headers=oh1, json={"plan_code": draft["code"]}).status_code == 404
+
+    # 2. Publishing makes it visible & purchasable at v2
+    pub = c.post(f"/admin/plans/{draft['id']}/publish", headers=ah, json={"change_note": "Initial launch"})
+    assert pub.status_code == 200 and pub.json()["status"] == "ACTIVE" and pub.json()["version"] == 2
+    assert c.post("/subscriptions/bypass", headers=oh1, json={"plan_code": draft["code"]}).status_code == 200
+
+    # 3. Staging a draft edit on a published plan does NOT alter live price/limits until published
+    staged = c.patch(
+        f"/admin/plans/{draft['id']}",
+        headers=ah,
+        json={"name": "Saver Plan", "price_paise": 79900, "listing_limit": 5, "publish": False, "change_note": "Festive cut"},
+    )
+    assert staged.status_code == 200
+    assert staged.json()["has_draft"] is True
+    assert staged.json()["price_paise"] == 99900
+    assert staged.json()["name"] == "Draft Super"
+    assert staged.json()["draft_payload"]["price_paise"] == 79900
+
+    # Publish the staged draft -> new buyer oh2 gets Saver Plan / 5 posts; oh1 keeps Draft Super / 2 posts
+    published = c.post(f"/admin/plans/{draft['id']}/publish", headers=ah, json={"change_note": "Apply festive cut"})
+    assert published.status_code == 200 and published.json()["has_draft"] is False
+    assert published.json()["price_paise"] == 79900 and published.json()["name"] == "Saver Plan" and published.json()["listing_limit"] == 5
+
+    me1 = c.get("/subscriptions/me", headers=oh1).json()["subscriptions"]["OWNER"]
+    assert me1["usage"]["listing_limit"] == 2
+    assert me1["subscription"]["plan"]["name"] == "Draft Super"
+    assert me1["subscription"]["plan"]["price_paise"] == 99900
+
+    assert c.post("/subscriptions/bypass", headers=oh2, json={"plan_code": draft["code"]}).status_code == 200
+    me2 = c.get("/subscriptions/me", headers=oh2).json()["subscriptions"]["OWNER"]
+    assert me2["usage"]["listing_limit"] == 5
+    assert me2["subscription"]["plan"]["name"] == "Saver Plan"
+    assert me2["subscription"]["plan"]["price_paise"] == 79900
+
+    # 4. Cannot revert a plan with subscribers back to DRAFT
+    assert c.post(f"/admin/plans/{draft['id']}/status", headers=ah, json={"status": "DRAFT"}).status_code == 422
+
+    # 5. Dealer custom plan creation + snapshot protection
+    dp = _plan(c, ah, "BROKER", name="Dealer Pack", price_paise=199900, listing_limit=None, location_limit=5, duration_days=30, badge="Best Value")
+    assert dp["role"] == "BROKER" and dp["location_limit"] == 5
+    _, dealer_id = _user(c, "BROKER")
+    sub_d = c.post(f"/admin/users/{dealer_id}/subscription", headers=ah, json={"plan_code": dp["code"], "reason": "dealer test"}).json()
+    assert sub_d["plan"]["location_limit"] == 5
+    c.patch(f"/admin/plans/{dp['id']}", headers=ah, json={"location_limit": 10, "price_paise": 299900})
+    dh_row = c.get(f"/admin/subscriptions?user_id={dealer_id}", headers=ah).json()["items"][0]
+    assert dh_row["price_paise"] == 199900 and dh_row["plan_version"] == 1
 
 
 def test_bypass_kill_switch(client, monkeypatch):

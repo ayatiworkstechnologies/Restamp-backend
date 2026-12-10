@@ -79,9 +79,15 @@ def _plan_row(db: Session, plan: BuyerPlan) -> Plan:
     return row
 
 
-def _from_row(row: Plan) -> BuyerPlan:
-    """The buyer plan as currently stored (admin edits apply). Rows created
-    before role/limit columns existed fall back to the code catalogue."""
+def _from_row(row: Plan, sub: Subscription | None = None) -> BuyerPlan:
+    """The buyer plan as currently stored, or frozen subscription snapshot when provided."""
+    if sub is not None and getattr(sub, "snapshot_captured", False):
+        limit = sub.snapshot_lead_limit if sub.snapshot_lead_limit is None or sub.snapshot_lead_limit >= 0 else None
+        label = "Unlimited leads" if limit is None else f"Up to {limit} leads"
+        name = sub.snapshot_plan_name or row.name
+        price = int(sub.snapshot_price_paise) if sub.snapshot_price_paise is not None else int(row.price_paise)
+        days = int(sub.snapshot_duration_days) if sub.snapshot_duration_days is not None else (row.duration_days or 0)
+        return BuyerPlan(row.code, name, price, days, limit, row.description or label)
     known = BY_CODE.get(row.code)
     if row.role is None and known is not None:
         return known
@@ -111,7 +117,7 @@ def _active_paid(db: Session, buyer_id: int):
     if row is None:
         return None
     sub, plan_row = row
-    return sub, _from_row(plan_row)
+    return sub, _from_row(plan_row, sub)
 
 
 def _active_legacy_paid(db: Session, buyer_id: int):
@@ -149,7 +155,7 @@ def _active_legacy_paid(db: Session, buyer_id: int):
     if row is None:
         return None
     sub, plan_row = row
-    return sub, _from_row(plan_row)
+    return sub, _from_row(plan_row, sub)
 
 
 def _window(db: Session, buyer_id: int):
@@ -177,17 +183,49 @@ def _revealed_ids(db: Session, buyer_id: int, since: datetime) -> set[int]:
 
 
 def status_for(db: Session, buyer_id: int) -> dict:
-    plan, start, end, _sub = _window(db, buyer_id)
-    used = len(_revealed_ids(db, buyer_id, start))
-    limit = plan.lead_limit
+    from . import contact_credits as credit_svc
+
+    active_legacy = _active_legacy_paid(db, buyer_id)
+    if active_legacy is not None:
+        sub, plan = active_legacy
+        used = len(_revealed_ids(db, buyer_id, sub.start_date))
+        limit = plan.lead_limit
+        return {
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "is_free": False,
+            "lead_limit": limit,
+            "leads_used": used,
+            "leads_remaining": None if limit is None else max(limit - used, 0),
+            "valid_until": sub.end_date,
+        }
+    active = _active_paid(db, buyer_id)
+    ent = credit_svc.summary(db, buyer_id)
+    if active is not None:
+        sub, plan = active
+        free_rem = int(ent["free_unlocks_remaining"])
+        bal = int(ent["credit_balance"])
+        used = int(ent["total_credits_used"])
+        limit = int(ent["total_credits_granted"])
+        return {
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "is_free": False,
+            "lead_limit": limit,
+            "leads_used": used,
+            "leads_remaining": free_rem + bal,
+            "valid_until": sub.end_date,
+        }
+    limit = int(ent["free_unlocks_total"])
+    used = int(ent["free_unlocks_used"])
     return {
-        "plan_code": plan.code,
-        "plan_name": plan.name,
-        "is_free": plan is FREE,
+        "plan_code": FREE.code,
+        "plan_name": FREE.name,
+        "is_free": True,
         "lead_limit": limit,
         "leads_used": used,
-        "leads_remaining": None if limit is None else max(limit - used, 0),
-        "valid_until": end,
+        "leads_remaining": max(limit - used, 0),
+        "valid_until": None,
     }
 
 
@@ -224,8 +262,12 @@ def ensure_can_reveal(
 def catalogue(db: Session) -> list[dict]:
     """Return active visible Buyer plans from DB (seeding default RESTAMP
     plans once if missing), using DB-configured price & credit limits."""
+    from . import free_allowances
+
     for p in ALL:
-        _plan_row(db, p)
+        row = _plan_row(db, p)
+        if row.code == FREE.code:
+            row.lead_limit = free_allowances.get_allowance(db, "BUYER")
     rows = (
         db.query(Plan)
         .filter(
@@ -297,18 +339,20 @@ def subscribe_simulated(db: Session, buyer_id: int, code: str) -> dict:
     )
     db.add(payment)
     db.flush()
+    from . import subscriptions as sub_svc
+
     # One active buyer plan at a time: the new purchase replaces the old one.
     _expire_previous(db, buyer_id)
-    db.add(
-        Subscription(
-            user_id=buyer_id,
-            plan_id=row.id,
-            payment_id=payment.id,
-            start_date=now,
-            end_date=now + timedelta(days=row.duration_days or plan.duration_days),
-            status="ACTIVE",
-        )
+    sub = Subscription(
+        user_id=buyer_id,
+        plan_id=row.id,
+        payment_id=payment.id,
+        start_date=now,
+        end_date=now + timedelta(days=row.duration_days or plan.duration_days),
+        status="ACTIVE",
     )
+    sub_svc.capture_subscription_snapshot(sub, row, total_price_paise=row.price_paise, duration_days=row.duration_days or plan.duration_days)
+    db.add(sub)
     db.flush()
     result = status_for(db, buyer_id)
     result["transaction_id"] = payment.provider_payment_id
@@ -350,6 +394,7 @@ def activate_for_bypass(
     expire previous credit purchases. Idempotent per payment / idempotency_key.
     """
     from . import contact_credits as credit_svc
+    from . import subscriptions as sub_svc
 
     bp = _from_row(plan_row)
     t = _now()
@@ -382,6 +427,7 @@ def activate_for_bypass(
             source=source,
             updated_at=t,
         )
+        sub_svc.capture_subscription_snapshot(sub, plan_row, total_price_paise=payment.amount_paise, duration_days=None)
         db.add(sub)
         db.flush()
         return sub, payment, {
@@ -404,6 +450,7 @@ def activate_for_bypass(
         source=source,
         updated_at=t,
     )
+    sub_svc.capture_subscription_snapshot(sub, plan_row, total_price_paise=payment.amount_paise, duration_days=bp.duration_days)
     db.add(sub)
     db.flush()
     ent = credit_svc.summary(db, buyer_id)
@@ -454,23 +501,28 @@ def activate_for_payment(db: Session, payment: Payment, plan: BuyerPlan) -> dict
             "total_credits_remaining": ent["total_credits_remaining"],
         }
 
+    from . import subscriptions as sub_svc
+
     now = _now()
+    plan_row = db.get(Plan, payment.plan_id) if payment.plan_id else None
     if plan.lead_limit is not None and plan.lead_limit > 0:
         grant = credit_svc.grant_for_payment(
             db, payment, credits=plan.lead_limit, plan_code=plan.code
         )
         # Non-expiring finite credit purchase: does NOT expire previous purchases
         # or assign a time-based expiry date.
-        db.add(
-            Subscription(
-                user_id=payment.user_id,
-                plan_id=payment.plan_id,
-                payment_id=payment.id,
-                start_date=now,
-                end_date=None,
-                status="ACTIVE",
-            )
+        sub = Subscription(
+            user_id=payment.user_id,
+            plan_id=payment.plan_id,
+            payment_id=payment.id,
+            start_date=now,
+            end_date=None,
+            status="ACTIVE",
+            source="PAYMENT",
         )
+        if plan_row is not None:
+            sub_svc.capture_subscription_snapshot(sub, plan_row, total_price_paise=payment.amount_paise, duration_days=None)
+        db.add(sub)
         db.flush()
         return {
             "plan_code": plan.code,
@@ -491,16 +543,18 @@ def activate_for_payment(db: Session, payment: Payment, plan: BuyerPlan) -> dict
 
     _expire_previous(db, payment.user_id)
     end_dt = now + timedelta(days=plan.duration_days) if plan.duration_days else None
-    db.add(
-        Subscription(
-            user_id=payment.user_id,
-            plan_id=payment.plan_id,
-            payment_id=payment.id,
-            start_date=now,
-            end_date=end_dt,
-            status="ACTIVE",
-        )
+    sub = Subscription(
+        user_id=payment.user_id,
+        plan_id=payment.plan_id,
+        payment_id=payment.id,
+        start_date=now,
+        end_date=end_dt,
+        status="ACTIVE",
+        source="PAYMENT",
     )
+    if plan_row is not None:
+        sub_svc.capture_subscription_snapshot(sub, plan_row, total_price_paise=payment.amount_paise, duration_days=plan.duration_days)
+    db.add(sub)
     db.flush()
     ent = credit_svc.summary(db, payment.user_id)
     result = status_for(db, payment.user_id)

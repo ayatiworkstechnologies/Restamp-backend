@@ -72,9 +72,25 @@ def _admin(c, session, admin_role="SUPER_ADMIN"):
 
 def _free_pins(session, n):
     used = {r[0] for r in session.execute(text("SELECT pincode FROM postcodes"))}
-    free = [str(p) for p in range(600001, 600119) if str(p) not in used]
+    fk_used = {
+        r[0]
+        for r in session.execute(
+            text(
+                "SELECT pincode FROM dealer_free_pin_grants "
+                "UNION SELECT pincode FROM dealer_pin_subscriptions "
+                "UNION SELECT pincode FROM dealer_area_subscriptions"
+            )
+        )
+    }
+    free = [str(p) for p in range(600001, 600119) if str(p) not in used and str(p) not in fk_used]
     assert len(free) >= n, "restamp_test has too few free Chennai pincodes"
-    return free[:n]
+    chosen = free[:n]
+    # Rolled-back test isolation: clear any seeded master-group rows for these
+    # test pincodes inside the rolled-back transaction so they act as free pins.
+    session.execute(text("DELETE FROM agent_location_groups WHERE pincode IN :p"), {"p": tuple(chosen)})
+    session.execute(text("DELETE FROM location_master_records WHERE pincode IN :p"), {"p": tuple(chosen)})
+    session.flush()
+    return chosen
 
 
 def _key_rows(session, name):
@@ -454,10 +470,38 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
     from app.db import SessionLocal
 
     setup = SessionLocal()
-    created = {"pins": [], "user": None}
+    created = {"pins": [], "user": None, "saved_ag": [], "saved_lmr": []}
     try:
         used = {r[0] for r in setup.execute(text("SELECT pincode FROM postcodes"))}
-        pins = [str(p) for p in range(600001, 600119) if str(p) not in used][:6]
+        fk_used = {
+            r[0]
+            for r in setup.execute(
+                text(
+                    "SELECT pincode FROM dealer_free_pin_grants "
+                    "UNION SELECT pincode FROM dealer_pin_subscriptions "
+                    "UNION SELECT pincode FROM dealer_area_subscriptions"
+                )
+            )
+        }
+        pins = [str(p) for p in range(600001, 600119) if str(p) not in used and str(p) not in fk_used][:6]
+        assert len(pins) == 6, "restamp_test has too few free pincodes for concurrency test"
+        # Snapshot any pre-existing seeded master rows for these 6 pins and restore them in finally.
+        created["saved_ag"] = [
+            dict(r._mapping)
+            for r in setup.execute(
+                text("SELECT * FROM agent_location_groups WHERE pincode IN :p"), {"p": tuple(pins)}
+            )
+        ]
+        created["saved_lmr"] = [
+            dict(r._mapping)
+            for r in setup.execute(
+                text("SELECT * FROM location_master_records WHERE pincode IN :p"), {"p": tuple(pins)}
+            )
+        ]
+        if created["saved_ag"] or created["saved_lmr"]:
+            setup.execute(text("DELETE FROM agent_location_groups WHERE pincode IN :p"), {"p": tuple(pins)})
+            setup.execute(text("DELETE FROM location_master_records WHERE pincode IN :p"), {"p": tuple(pins)})
+            setup.commit()
         run = uuid.uuid4().hex[:6]
         names = [f"Racepet {run} {chr(65 + i)}" for i in range(6)]
         loc_svc.load_master(setup, [loc_svc.MasterRow(n, p) for n, p in zip(names, pins)])
@@ -536,6 +580,14 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
                 setup.execute(text("DELETE FROM localities WHERE id IN :l"), {"l": tuple(loc_ids)})
                 setup.execute(text("DELETE FROM villages WHERE id IN :v"), {"v": tuple(vil)})
                 setup.execute(text("DELETE FROM taluks WHERE id IN :t"), {"t": tuple(tal)})
+        for row in created["saved_lmr"]:
+            cols = ", ".join(row.keys())
+            binds = ", ".join(f":{k}" for k in row.keys())
+            setup.execute(text(f"INSERT INTO location_master_records ({cols}) VALUES ({binds})"), row)
+        for row in created["saved_ag"]:
+            cols = ", ".join(row.keys())
+            binds = ", ".join(f":{k}" for k in row.keys())
+            setup.execute(text(f"INSERT INTO agent_location_groups ({cols}) VALUES ({binds})"), row)
         setup.commit()
         setup.close()
 

@@ -130,6 +130,7 @@ def test_complete_registration_owner_and_first_login_idempotent_and_independent(
             {"id": me["id"]},
         )
         session.flush()
+        session.expire_all()
         before_ts = session.get(User, me["id"]).owner_payment_prompt_seen_at
         mark2 = c.post("/users/me/first-login-complete", headers=h, json={"role": "OWNER"})
         assert mark2.status_code == 200

@@ -89,10 +89,28 @@ def _unprocessable(detail: str):
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
 
 
-def record_audit(db: Session, admin_id: int, action: str, entity: str, before: dict | None, after: dict | None) -> None:
+def record_audit(
+    db: Session,
+    admin_id: int,
+    action: str,
+    entity: str,
+    before: dict | None,
+    after: dict | None,
+    *,
+    entity_id: int | None = None,
+    ip_address: str | None = None,
+    request_id: str | None = None,
+) -> None:
     db.add(AuditLog(
-        user_id=admin_id, action=action, entity=entity,
-        before_json=before, after_json=after, created_at=_utcnow_naive(),
+        user_id=admin_id,
+        action=action,
+        entity=entity,
+        entity_id=entity_id,
+        before_json=before,
+        after_json=after,
+        ip_address=(ip_address[:64] if ip_address else None),
+        request_id=(request_id[:64] if request_id else None),
+        created_at=_utcnow_naive(),
     ))
 
 
@@ -634,14 +652,26 @@ def list_audit_logs(
     action: str | None = None,
     entity: str | None = None,
     actor_user_id: int | None = None,
+    q: str | None = None,
+    entity_prefix: str | None = None,
 ) -> tuple[list[dict], int]:
     base = db.query(AuditLog)
     if action is not None:
         base = base.filter(AuditLog.action == action)
     if entity is not None:
         base = base.filter(AuditLog.entity == entity)
+    if entity_prefix is not None and entity_prefix.strip():
+        base = base.filter(AuditLog.entity.like(f"{listing_svc.escape_like_term(entity_prefix.strip())}%"))
     if actor_user_id is not None:
         base = base.filter(AuditLog.user_id == actor_user_id)
+    if q is not None and q.strip():
+        term = q.strip()
+        like = _like(term)
+        clauses = [AuditLog.action.ilike(like), AuditLog.entity.ilike(like)]
+        if term.isdigit():
+            clauses.append(AuditLog.user_id == int(term))
+            clauses.append(AuditLog.entity_id == int(term))
+        base = base.filter(or_(*clauses))
     total = base.with_entities(func.count(AuditLog.id)).scalar() or 0
     rows = base.order_by(AuditLog.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     names = enquiry_svc.safe_display_names(db, [r.user_id for r in rows])
@@ -652,8 +682,11 @@ def list_audit_logs(
             "actor_name": names.get(int(r.user_id)),
             "action": r.action,
             "entity": r.entity,
+            "entity_id": int(r.entity_id) if r.entity_id is not None else None,
             "before": r.before_json,
             "after": r.after_json,
+            "ip_address": r.ip_address,
+            "request_id": r.request_id,
             "created_at": _utc(r.created_at),
         }
         for r in rows
@@ -810,17 +843,21 @@ def list_subscriptions(
         base = base.filter(Subscription.status == "CANCELLED")
     total = base.with_entities(func.count(Subscription.id)).scalar() or 0
     rows = base.order_by(Subscription.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    from . import subscriptions as sub_svc
+
     items = []
     for sub, plan, pay, user, role in rows:
         expired = sub.status == "EXPIRED" or (sub.status == "ACTIVE" and sub.end_date is not None and sub.end_date <= now)
+        terms = sub_svc.sub_terms(sub, plan)
         items.append({
             "id": sub.id,
             "user_id": user.id,
             "user_name": user.display_name,
             "user_current_role": role,
             "plan_code": plan.code,
-            "plan_name": plan.name,
-            "price_paise": plan.price_paise,
+            "plan_name": terms["name"],
+            "price_paise": terms["price_paise"],
+            "plan_version": terms["plan_version"],
             "status": "EXPIRED" if expired else ("SUSPENDED" if sub.status == "ACTIVE" and sub.suspended_at else sub.status),
             "start_date": sub.start_date,
             "end_date": sub.end_date,
@@ -829,20 +866,20 @@ def list_subscriptions(
             "simulated": pay.provider in UNPAID_PROVIDERS,
             "plan_role": plan.role,
             "source": sub.source,
-            "billing_cycle": plan.billing_cycle,
-            "duration_days": plan.duration_days,
+            "billing_cycle": terms["billing_cycle"],
+            "duration_days": terms["duration_days"],
             "assigned_by_user_id": sub.assigned_by_user_id,
             "ended_reason": sub.ended_reason,
-            "usage": _subscription_usage(db, user.id, plan.role) if not expired and sub.status == "ACTIVE" else {},
+            "usage": _subscription_usage(db, user.id, plan.role, sub) if not expired and sub.status == "ACTIVE" else {},
         })
     return items, total
 
 
-def _subscription_usage(db: Session, user_id: int, role: str | None) -> dict:
+def _subscription_usage(db: Session, user_id: int, role: str | None, sub: Subscription | None = None) -> dict:
     """Real usage for a current subscription (same sources the limits are enforced from)."""
     from . import subscriptions as sub_svc
     if role == "OWNER":
-        return {"listings_used": sub_svc.owner_listing_count(db, user_id)}
+        return {"listings_used": sub_svc.owner_listing_count_for_subscription(db, user_id, sub)}
     if role == "BUYER":
         from . import buyer_plans
         return {"leads_used": buyer_plans.status_for(db, user_id)["leads_used"]}

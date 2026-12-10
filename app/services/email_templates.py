@@ -144,6 +144,18 @@ TRANSACTIONAL_TEMPLATES: dict[str, _Template] = {
         "This automated test message confirms that RESTAMP's SMTP transport "
         "connected, authenticated, and handed this message to the mail relay.",
     ),
+    "INVOICE_DELIVERY": _Template(
+        "ACCOUNT",
+        "Your RESTAMP Payment Invoice",
+        "Your payment invoice",
+        "View payments",
+    ),
+    "ADMIN_BROADCAST": _Template(
+        "ACCOUNT",
+        "RESTAMP Update",
+        "RESTAMP Update",
+        None,
+    ),
 }
 
 
@@ -281,4 +293,25 @@ def render(template: str, *, message: str | None = None, target_kind: str | None
         spec.subject,
         _text(spec.heading, paragraphs, code, spec.button, link),
         _html(spec.heading, paragraphs, code, spec.button, link),
+    )
+
+
+def render_admin_broadcast(title: str, message: str, link: str | None = None) -> tuple[str, str, str]:
+    clean_title = " ".join(str(title or "RESTAMP Update").replace("\r", " ").replace("\n", " ").split())[:160] or "RESTAMP Update"
+    clean_msg = str(message or "").strip()[:1000] or clean_title
+    safe_link = None
+    if link:
+        raw_link = str(link).strip()
+        if raw_link.startswith("/") and not raw_link.startswith("//"):
+            base = _base_url()
+            safe_link = f"{base}{raw_link}" if base else None
+        elif raw_link.startswith("https://") and _base_url():
+            if urlsplit(raw_link).hostname == urlsplit(_base_url() or "").hostname:
+                safe_link = raw_link
+    button = "Open RESTAMP" if safe_link else None
+    paragraphs = [p.strip() for p in clean_msg.splitlines() if p.strip()] or [clean_msg]
+    return (
+        clean_title,
+        _text(clean_title, paragraphs, None, button, safe_link),
+        _html(clean_title, paragraphs, None, button, safe_link),
     )

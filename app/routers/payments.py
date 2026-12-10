@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -25,6 +25,7 @@ from .. import schemas
 from ..db import get_db
 from ..security import ensure_active_user, get_current_user_id
 from ..services import cca_avenue as cca_avenue_svc
+from ..services import invoices as invoices_svc
 from ..services import payments as payments_svc
 from ..services import rate_limit as rate_limit_svc
 
@@ -141,6 +142,21 @@ def payment_invoice(
     """Invoice details for one of the caller's SUCCESS payments. 409 until
     the payment succeeded; other users' payments return 404."""
     return payments_svc.invoice(db, user_id, payment_id)
+
+
+@router.get("/{payment_id}/invoice/download")
+def payment_invoice_download(
+    payment_id: int,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(_active_user),
+):
+    """Download immutable PDF invoice for one of the caller's SUCCESS payments."""
+    filename, pdf_bytes = invoices_svc.render_user_payment_invoice_pdf(db, user_id, payment_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 class CCAvenueCheckoutIn(CheckoutIn):

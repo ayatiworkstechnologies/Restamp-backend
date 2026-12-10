@@ -1783,6 +1783,7 @@ class AdminSubscriptionRow(BaseModel):
     plan_code: str
     plan_name: str
     price_paise: int
+    plan_version: int | None = None
     status: str
     start_date: datetime | None = None
     end_date: datetime | None = None
@@ -1898,8 +1899,11 @@ class AdminAuditLogRow(BaseModel):
     actor_name: str | None = None
     action: str
     entity: str | None = None
+    entity_id: int | None = None
     before: dict | None = None
     after: dict | None = None
+    ip_address: str | None = None
+    request_id: str | None = None
     created_at: datetime | None = None
 
 
@@ -1996,6 +2000,9 @@ class AgentPlanStatusOut(BaseModel):
     group_ids: list[int] = Field(default_factory=list)
     localities_remaining: int | None = None
     is_trial: bool = False
+    free_slots_total: int = 1
+    free_slots_used: int = 0
+    free_slots_remaining: int = 0
 
 
 class AgentPlanLocalitiesOut(AgentPlanStatusOut):
@@ -2491,6 +2498,8 @@ class PaymentHistoryOut(BaseModel):
 
 class InvoiceSellerOut(BaseModel):
     name: str
+    legal_name: str | None = None
+    gstin: str | None = None
     support: str | None = None
 
 
@@ -2514,6 +2523,7 @@ class InvoicePaymentOut(BaseModel):
 
 
 class PaymentInvoiceOut(BaseModel):
+    id: int | None = None
     invoice_number: str
     issued_at: datetime
     seller: InvoiceSellerOut
@@ -2521,6 +2531,14 @@ class PaymentInvoiceOut(BaseModel):
     plan: InvoicePlanOut
     payment: InvoicePaymentOut
     amount_paise: int
+    taxable_paise: int | None = None
+    cgst_rate: float | None = None
+    sgst_rate: float | None = None
+    cgst_paise: int | None = None
+    sgst_paise: int | None = None
+    is_gst_invoice: bool | None = None
+    document_title: str | None = None
+    template_version: int | None = None
     currency: str
     note: str
 
@@ -2528,7 +2546,7 @@ class PaymentInvoiceOut(BaseModel):
 # --- subscription management (services/subscriptions.py) ------------------------------
 
 class SubscriptionPlanOut(BaseModel):
-    """One admin-managed plan. status: ACTIVE | PAUSED | ARCHIVED. Limits: null = unlimited."""
+    """One admin-managed plan. status: DRAFT | ACTIVE | PAUSED | ARCHIVED. Limits: null = unlimited."""
 
     id: int
     code: str
@@ -2536,6 +2554,8 @@ class SubscriptionPlanOut(BaseModel):
     description: str | None = None
     role: str
     price_paise: int
+    mrp_paise: int | None = None
+    badge: str | None = None
     duration_days: int | None = None
     billing_cycle: str
     listing_limit: int | None = None
@@ -2547,6 +2567,9 @@ class SubscriptionPlanOut(BaseModel):
     status: str
     version: int
     is_free: bool
+    has_draft: bool = False
+    draft_payload: dict | None = None
+    published_at: datetime | None = None
     active_subscribers: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -2563,6 +2586,8 @@ class SubscriptionPlanCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=1000)
     price_paise: int = Field(ge=0, le=1_000_000_000)
+    mrp_paise: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    badge: str | None = Field(default=None, max_length=60)
     duration_days: int | None = Field(default=None, ge=1, le=3650)
     billing_cycle: Literal["one_time", "monthly", "quarterly", "yearly"] = "one_time"
     listing_limit: int | None = Field(default=None, ge=-1, le=100000)
@@ -2572,15 +2597,17 @@ class SubscriptionPlanCreate(BaseModel):
     visible: bool = True
     recommended: bool = False
     sort_order: int = 0
-    status: Literal["ACTIVE", "PAUSED"] = "ACTIVE"
+    status: Literal["DRAFT", "ACTIVE", "PAUSED"] = "ACTIVE"
 
 
 class SubscriptionPlanUpdate(BaseModel):
-    """Partial update; every change bumps the plan version (pricing history)."""
+    """Partial update; published changes bump plan version, draft edits stay unpublished."""
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=1000)
     price_paise: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    mrp_paise: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    badge: str | None = Field(default=None, max_length=60)
     duration_days: int | None = Field(default=None, ge=1, le=3650)
     billing_cycle: Literal["one_time", "monthly", "quarterly", "yearly"] | None = None
     listing_limit: int | None = Field(default=None, ge=-1, le=100000)
@@ -2590,11 +2617,16 @@ class SubscriptionPlanUpdate(BaseModel):
     visible: bool | None = None
     recommended: bool | None = None
     sort_order: int | None = None
+    publish: bool | None = None
+    change_note: str | None = Field(default=None, max_length=500)
+
+
+class SubscriptionPlanPublishIn(BaseModel):
     change_note: str | None = Field(default=None, max_length=500)
 
 
 class SubscriptionPlanStatusIn(BaseModel):
-    status: Literal["ACTIVE", "PAUSED", "ARCHIVED"]
+    status: Literal["DRAFT", "ACTIVE", "PAUSED", "ARCHIVED"]
 
 
 class PlanVersionOut(BaseModel):
@@ -2622,6 +2654,7 @@ class UserSubscriptionOut(BaseModel):
     id: int
     user_id: int
     plan: SubscriptionPlanOut
+    plan_version: int | None = None
     status: str
     start_date: datetime | None = None
     end_date: datetime | None = None
@@ -2662,6 +2695,32 @@ class AdminSubscriptionReasonIn(BaseModel):
 class PaymentBypassIn(BaseModel):
     plan_code: str = Field(min_length=1, max_length=50)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class AdminFreeAllowanceItem(BaseModel):
+    role: Literal["OWNER", "BUYER", "BROKER"]
+    display_role: str
+    label: str
+    unit: str
+    allowance_limit: int = Field(ge=0, le=1000)
+    version: int
+    updated_by_user_id: int | None = None
+    updated_at: datetime | None = None
+    accounts_with_usage: int = 0
+    total_free_consumed: int = 0
+    accounts_at_or_above_limit: int = 0
+    accounts_exceeding_limit: int = 0
+
+
+class AdminFreeAllowancesOut(BaseModel):
+    items: list[AdminFreeAllowanceItem]
+
+
+class AdminFreeAllowancesUpdateIn(BaseModel):
+    owner_free_posts: int | None = Field(default=None, ge=0, le=1000)
+    buyer_free_credits: int | None = Field(default=None, ge=0, le=1000)
+    dealer_free_pin_slots: int | None = Field(default=None, ge=0, le=1000)
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class MyRoleSubscription(BaseModel):
@@ -2939,3 +2998,200 @@ class DealerPinBypassOut(AgentPlanStatusOut):
     transaction_id: str
     amount_paise: int
     purchase: DealerPinPurchaseOut
+
+
+class AdminInvoiceTemplateIn(BaseModel):
+    title: str = Field(default="Invoice", min_length=1, max_length=80)
+    brand_name: str = Field(default="RESTAMP", min_length=1, max_length=120)
+    legal_name: str = Field(default="RESTAMP Real Estate Marketplace", min_length=1, max_length=180)
+    address: str = Field(default="Chennai, Tamil Nadu, India", max_length=500)
+    email: str = Field(default="support@restamp.in", max_length=160)
+    phone: str = Field(default="", max_length=40)
+    gstin: str = Field(default="", max_length=20)
+    cgst_rate: float = Field(default=9.0, ge=0, le=28)
+    sgst_rate: float = Field(default=9.0, ge=0, le=28)
+    accent_color: str = Field(default="#111111", max_length=16)
+    show_logo: bool = True
+    show_transaction_id: bool = True
+    show_payment_details: bool = True
+    notes: str = Field(default="", max_length=1000)
+    footer_text: str = Field(default="", max_length=1000)
+    logo_url: str | None = Field(default=None, max_length=500)
+    publish: bool = False
+
+
+class AdminInvoiceTemplateOut(BaseModel):
+    id: int
+    version: int
+    status: Literal["DRAFT", "PUBLISHED", "ARCHIVED"]
+    title: str
+    brand_name: str
+    legal_name: str
+    address: str
+    email: str
+    phone: str
+    gstin: str
+    cgst_rate: float
+    sgst_rate: float
+    accent_color: str
+    show_logo: bool
+    show_transaction_id: bool
+    show_payment_details: bool
+    notes: str
+    footer_text: str
+    logo_url: str | None = None
+    updated_by_admin_id: int | None = None
+    published_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminInvoiceTemplateStateOut(BaseModel):
+    published: AdminInvoiceTemplateOut
+    draft: AdminInvoiceTemplateOut | None = None
+    history: list[AdminInvoiceTemplateOut] = Field(default_factory=list)
+
+
+class AdminInvoiceDeliveryIn(BaseModel):
+    recipient_email: str | None = Field(default=None, max_length=254)
+
+
+class AdminInvoiceDeliveryOut(BaseModel):
+    id: int
+    invoice_id: int
+    channel: str
+    recipient_email: str
+    status: Literal["QUEUED", "SENT", "FAILED"]
+    email_outbox_id: int | None = None
+    provider_message_id: str | None = None
+    error_message: str | None = None
+    initiated_by_admin_id: int | None = None
+    created_at: datetime
+    delivered_at: datetime | None = None
+
+
+class AdminInvoiceOut(BaseModel):
+    id: int
+    invoice_number: str
+    payment_id: int
+    user_id: int
+    subscription_id: int | None = None
+    template_id: int | None = None
+    template_version: int
+    issued_at: datetime
+    transaction_id: str | None = None
+    provider: str
+    plan_code: str | None = None
+    plan_name: str | None = None
+    plan_description: str | None = None
+    customer_name: str | None = None
+    customer_phone: str | None = None
+    customer_email: str | None = None
+    currency: str
+    gross_paise: int
+    taxable_paise: int
+    cgst_rate: float
+    sgst_rate: float
+    cgst_paise: int
+    sgst_paise: int
+    total_paise: int
+    is_gst_invoice: bool
+    document_title: str
+    template_snapshot: dict
+    snapshot_payload: dict
+    created_at: datetime
+    deliveries: list[AdminInvoiceDeliveryOut] = Field(default_factory=list)
+    payment: dict | None = None
+
+
+class AdminInvoiceListOut(BaseModel):
+    items: list[AdminInvoiceOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class AdminNotificationCreateIn(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    message: str = Field(min_length=1, max_length=1000)
+    kind: Literal["ANNOUNCEMENT", "OFFER", "ALERT"] = "ANNOUNCEMENT"
+    target_type: Literal["ALL", "ROLE", "USERS"]
+    target_role: Literal["OWNER", "BUYER", "BROKER", "DEALER"] | None = None
+    user_ids: list[int] = Field(default_factory=list, max_length=500)
+    send_push: bool = False
+    send_email: bool = False
+    link: str | None = Field(default=None, max_length=255)
+
+
+class AdminNotificationCampaignStatsOut(BaseModel):
+    push_total: int = 0
+    push_pending: int = 0
+    push_sent: int = 0
+    push_delivered: int = 0
+    push_failed: int = 0
+    email_total: int = 0
+    email_pending: int = 0
+    email_sent: int = 0
+    email_failed: int = 0
+
+
+class AdminNotificationCampaignOut(BaseModel):
+    id: int
+    title: str
+    message: str
+    kind: str
+    target_type: Literal["ALL", "ROLE", "USERS"]
+    target_role: Literal["OWNER", "BUYER", "BROKER"] | None = None
+    target_user_ids: list[int] = Field(default_factory=list)
+    send_push: bool
+    send_email: bool
+    link: str | None = None
+    status: Literal["QUEUED", "PARTIAL", "SENT", "FAILED"]
+    total_recipients: int
+    created_by_admin_id: int | None = None
+    created_at: datetime
+    updated_at: datetime
+    stats: AdminNotificationCampaignStatsOut
+
+
+class AdminNotificationListOut(BaseModel):
+    items: list[AdminNotificationCampaignOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class AdminNotificationDeliveryOut(BaseModel):
+    id: int
+    campaign_id: int
+    user_id: int
+    user_name: str
+    channel: Literal["PUSH", "EMAIL"]
+    recipient_ref: str | None = None
+    status: Literal["PENDING", "SENT", "DELIVERED", "FAILED"]
+    attempts: int
+    provider_ref: str | None = None
+    error_reason: str | None = None
+    last_attempt_at: datetime | None = None
+    sent_at: datetime | None = None
+    delivered_at: datetime | None = None
+    created_at: datetime
+
+
+class AdminNotificationDeliveryListOut(BaseModel):
+    campaign_id: int
+    items: list[AdminNotificationDeliveryOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class AdminNotificationRetryIn(BaseModel):
+    channel: Literal["PUSH", "EMAIL"] | None = None
+
+
+class AdminNotificationRetryOut(BaseModel):
+    campaign: AdminNotificationCampaignOut
+    attempted: int
+    queued: int
+    still_failed: int

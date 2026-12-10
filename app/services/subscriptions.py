@@ -85,16 +85,19 @@ def _audit(db: Session, admin_id: int, action: str, entity: str, before: dict | 
 def plan_status(plan: Plan) -> str:
     if plan.archived_at is not None:
         return "ARCHIVED"
+    if plan.status == "DRAFT":
+        return "DRAFT"
     return "ACTIVE" if plan.status == "ACTIVE" else "PAUSED"
 
 
 def _snapshot(plan: Plan) -> dict:
     return {
         "code": plan.code, "name": plan.name, "description": plan.description, "role": plan.role,
-        "price_paise": plan.price_paise, "mrp_paise": plan.mrp_paise,
+        "price_paise": plan.price_paise, "mrp_paise": plan.mrp_paise, "badge": plan.badge,
         "duration_days": plan.duration_days, "billing_cycle": plan.billing_cycle,
         "listing_limit": plan.listing_limit, "lead_limit": plan.lead_limit, "location_limit": plan.location_limit,
         "features": plan.features or [], "visible": bool(plan.visible), "recommended": bool(plan.recommended),
+        "sort_order": int(plan.sort_order or 0),
         "status": plan_status(plan), "version": plan.version,
     }
 
@@ -116,6 +119,9 @@ def plan_to_dict(plan: Plan, active_subscribers: int = 0) -> dict:
     d.update({
         "id": plan.id,
         "is_free": plan.price_paise == 0,
+        "has_draft": bool(getattr(plan, "has_draft", False)),
+        "draft_payload": getattr(plan, "draft_payload", None),
+        "published_at": getattr(plan, "published_at", None),
         "active_subscribers": active_subscribers,
         "created_at": plan.created_at,
         "updated_at": plan.updated_at,
@@ -148,9 +154,18 @@ def _validate_fields(data: dict, partial: bool) -> dict:
         out["description"] = (str(data["description"]).strip() or None) if data["description"] is not None else None
     if "price_paise" in data or not partial:
         price = data.get("price_paise")
-        if not isinstance(price, int) or isinstance(price, bool) or price < 0 or price > 10_000_000_00:
+        if not isinstance(price, int) or isinstance(price, bool) or price < 0 or price > 1_000_000_000:
             raise _bad("price_paise must be a whole number between 0 and 1,00,00,000 rupees")
         out["price_paise"] = price
+    if "mrp_paise" in data:
+        mrp = data.get("mrp_paise")
+        if mrp is not None and (not isinstance(mrp, int) or isinstance(mrp, bool) or mrp < 0 or mrp > 1_000_000_000):
+            raise _bad("mrp_paise must be a whole number between 0 and 1,00,00,000 rupees, or null")
+        out["mrp_paise"] = mrp
+    if "badge" in data:
+        badge_raw = data.get("badge")
+        badge = (str(badge_raw).strip()[:60] or None) if badge_raw is not None else None
+        out["badge"] = badge
     if "duration_days" in data or not partial:
         days = data.get("duration_days")
         if days is not None and (not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650):
@@ -191,13 +206,24 @@ def create_plan(db: Session, admin_id: int, data: dict) -> dict:
         raise _bad("A plan with this code already exists")
     fields = _validate_fields(data, partial=False)
     initial = data.get("status", "ACTIVE")
-    if initial not in ("ACTIVE", "PAUSED"):
-        raise _bad("status must be ACTIVE or PAUSED")
-    plan = Plan(code=code, role=role, status="ACTIVE" if initial == "ACTIVE" else "INACTIVE", version=1,
-                updated_at=now(), updated_by_user_id=admin_id, **fields)
+    if initial not in ("DRAFT", "ACTIVE", "PAUSED"):
+        raise _bad("status must be DRAFT, ACTIVE or PAUSED")
+    db_status = "DRAFT" if initial == "DRAFT" else ("ACTIVE" if initial == "ACTIVE" else "INACTIVE")
+    t = now()
+    plan = Plan(
+        code=code,
+        role=role,
+        status=db_status,
+        version=1,
+        published_at=t if db_status == "ACTIVE" else None,
+        updated_at=t,
+        updated_by_user_id=admin_id,
+        **fields,
+    )
     db.add(plan)
     db.flush()
-    db.add(PlanVersion(plan_id=plan.id, version=1, snapshot=_snapshot(plan), change_note="Created", changed_by_user_id=admin_id))
+    note = "Created as draft" if db_status == "DRAFT" else "Created"
+    db.add(PlanVersion(plan_id=plan.id, version=1, snapshot=_snapshot(plan), change_note=note, changed_by_user_id=admin_id))
     _audit(db, admin_id, "PLAN_CREATED", f"plan:{plan.id}", None, _snapshot(plan))
     return plan_to_dict(plan)
 
@@ -209,40 +235,153 @@ def _plan_for_update(db: Session, plan_id: int) -> Plan:
     return plan
 
 
-def update_plan(db: Session, admin_id: int, plan_id: int, data: dict, note: str | None) -> dict:
+def _editable_fields_snapshot(plan: Plan) -> dict:
+    return {
+        "name": plan.name,
+        "description": plan.description,
+        "price_paise": plan.price_paise,
+        "mrp_paise": plan.mrp_paise,
+        "badge": plan.badge,
+        "duration_days": plan.duration_days,
+        "billing_cycle": plan.billing_cycle,
+        "listing_limit": plan.listing_limit,
+        "lead_limit": plan.lead_limit,
+        "location_limit": plan.location_limit,
+        "features": list(plan.features or []),
+        "visible": bool(plan.visible),
+        "recommended": bool(plan.recommended),
+        "sort_order": int(plan.sort_order or 0),
+    }
+
+
+def update_plan(
+    db: Session,
+    admin_id: int,
+    plan_id: int,
+    data: dict,
+    note: str | None,
+    *,
+    publish: bool | None = None,
+) -> dict:
     plan = _plan_for_update(db, plan_id)
     if plan.archived_at is not None:
         raise _bad("Archived plans cannot be edited")
     fields = _validate_fields(data, partial=True)
     before = _snapshot(plan)
-    changed = {k: v for k, v in fields.items() if getattr(plan, k) != v}
-    if not changed:
+    t = now()
+    clean_note = (note or "").strip()[:500] or None
+
+    # Saving staged draft edits on an already-published plan leaves live pricing untouched.
+    if publish is False and plan.status in ("ACTIVE", "INACTIVE"):
+        base = dict(plan.draft_payload) if isinstance(plan.draft_payload, dict) else _editable_fields_snapshot(plan)
+        candidate = {**base, **fields}
+        merged_valid = _validate_fields(candidate, partial=False)
+        plan.draft_payload = merged_valid
+        plan.has_draft = True
+        plan.updated_at, plan.updated_by_user_id = t, admin_id
+        db.flush()
+        _audit(db, admin_id, "PLAN_DRAFT_SAVED", f"plan:{plan.id}", before, {"draft_payload": merged_valid, "change_note": clean_note})
         return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+
+    changed = {k: v for k, v in fields.items() if getattr(plan, k) != v}
+    promote_draft = plan.status == "DRAFT" and publish is True
+    clearing_staged = bool(plan.has_draft or plan.draft_payload is not None)
+    if not changed and not promote_draft and not clearing_staged:
+        return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+
     for k, v in changed.items():
         setattr(plan, k, v)
+    if promote_draft:
+        plan.status = "ACTIVE"
+        plan.published_at = plan.published_at or t
+    if plan.status != "DRAFT" or promote_draft:
+        plan.has_draft = False
+        plan.draft_payload = None
     plan.version = (plan.version or 1) + 1
-    plan.updated_at, plan.updated_by_user_id = now(), admin_id
+    plan.updated_at, plan.updated_by_user_id = t, admin_id
     db.flush()
     db.add(PlanVersion(plan_id=plan.id, version=plan.version, snapshot=_snapshot(plan),
-                       change_note=(note or "").strip()[:500] or None, changed_by_user_id=admin_id))
-    _audit(db, admin_id, "PLAN_UPDATED", f"plan:{plan.id}", before, _snapshot(plan))
+                       change_note=clean_note or ("Published" if promote_draft else None), changed_by_user_id=admin_id))
+    action = "PLAN_PUBLISHED" if promote_draft else ("PLAN_DRAFT_SAVED" if plan.status == "DRAFT" else "PLAN_UPDATED")
+    _audit(db, admin_id, action, f"plan:{plan.id}", before, _snapshot(plan))
+    return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+
+
+def publish_plan(db: Session, admin_id: int, plan_id: int, note: str | None = None) -> dict:
+    """Publish a DRAFT plan or promote staged draft_payload changes to live ACTIVE terms."""
+    plan = _plan_for_update(db, plan_id)
+    if plan.archived_at is not None:
+        raise _bad("Archived plans cannot be published")
+    before = _snapshot(plan)
+    t = now()
+    clean_note = (note or "").strip()[:500] or "Published"
+    dirty = False
+    if plan.has_draft and isinstance(plan.draft_payload, dict):
+        validated = _validate_fields(plan.draft_payload, partial=False)
+        for k, v in validated.items():
+            if getattr(plan, k) != v:
+                setattr(plan, k, v)
+                dirty = True
+        plan.has_draft = False
+        plan.draft_payload = None
+        dirty = True
+    if plan.status != "ACTIVE":
+        plan.status = "ACTIVE"
+        plan.published_at = plan.published_at or t
+        dirty = True
+    if not dirty:
+        return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+    plan.version = (plan.version or 1) + 1
+    plan.updated_at, plan.updated_by_user_id = t, admin_id
+    db.flush()
+    db.add(PlanVersion(plan_id=plan.id, version=plan.version, snapshot=_snapshot(plan),
+                       change_note=clean_note, changed_by_user_id=admin_id))
+    _audit(db, admin_id, "PLAN_PUBLISHED", f"plan:{plan.id}", before, _snapshot(plan))
+    return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+
+
+def discard_plan_draft(db: Session, admin_id: int, plan_id: int) -> dict:
+    """Discard unpublished draft changes staged on a published plan."""
+    plan = _plan_for_update(db, plan_id)
+    if not plan.has_draft and plan.draft_payload is None:
+        return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
+    before = {"draft_payload": plan.draft_payload}
+    plan.has_draft = False
+    plan.draft_payload = None
+    plan.updated_at, plan.updated_by_user_id = now(), admin_id
+    db.flush()
+    _audit(db, admin_id, "PLAN_DRAFT_DISCARDED", f"plan:{plan.id}", before, {"has_draft": False})
     return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
 
 
 def set_plan_status(db: Session, admin_id: int, plan_id: int, new_status: str) -> dict:
-    if new_status not in ("ACTIVE", "PAUSED", "ARCHIVED"):
-        raise _bad("status must be ACTIVE, PAUSED or ARCHIVED")
+    if new_status not in ("DRAFT", "ACTIVE", "PAUSED", "ARCHIVED"):
+        raise _bad("status must be DRAFT, ACTIVE, PAUSED or ARCHIVED")
     plan = _plan_for_update(db, plan_id)
     before = plan_status(plan)
     if before == new_status:
         return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
     if before == "ARCHIVED":
         raise _bad("Archived plans cannot be reactivated")
-    if new_status == "ARCHIVED":
+    if new_status == "DRAFT":
+        has_sub = db.query(Subscription.id).filter(Subscription.plan_id == plan.id).first() is not None
+        has_pay = db.query(Payment.id).filter(Payment.plan_id == plan.id).first() is not None
+        if has_sub or has_pay:
+            raise _bad("Plans with subscribers or payments cannot be moved back to draft")
+        plan.status = "DRAFT"
+    elif new_status == "ARCHIVED":
         plan.archived_at = now()
         plan.status = "INACTIVE"
+        plan.has_draft = False
+        plan.draft_payload = None
+    elif new_status == "ACTIVE":
+        # If staged draft changes exist when publishing via status=ACTIVE, apply them atomically.
+        if plan.has_draft and isinstance(plan.draft_payload, dict):
+            return publish_plan(db, admin_id, plan_id, note="Published")
+        plan.status = "ACTIVE"
+        plan.published_at = plan.published_at or now()
     else:
-        plan.status = "ACTIVE" if new_status == "ACTIVE" else "INACTIVE"
+        plan.status = "INACTIVE"
     plan.updated_at, plan.updated_by_user_id = now(), admin_id
     db.flush()
     _audit(db, admin_id, "PLAN_STATUS_CHANGED", f"plan:{plan.id}", {"status": before}, {"status": new_status})
@@ -310,11 +449,15 @@ def owner_listing_count(db: Session, owner_id: int) -> int:
 
 
 def free_owner_listing_count(db: Session, owner_id: int) -> int:
-    """Count all listings ever created by a free Owner (including soft-deleted
-    rows) so deleting a listing cannot reset the temporary free allowance."""
+    """Count all free-allowance listings ever created by this Owner (including
+    soft-deleted rows so deleting a listing cannot reset free usage), excluding
+    listings created under a paid Owner subscription (`subscription_id IS NOT NULL`)."""
     return (
         db.query(func.count(PropertyListing.id))
-        .filter(PropertyListing.user_id == owner_id)
+        .filter(
+            PropertyListing.user_id == owner_id,
+            PropertyListing.subscription_id.is_(None),
+        )
         .scalar()
         or 0
     )
@@ -346,6 +489,63 @@ def owner_listing_count_for_subscription(db: Session, owner_id: int, sub: Subscr
     return q.scalar() or 0
 
 
+def capture_subscription_snapshot(
+    sub: Subscription,
+    plan: Plan,
+    *,
+    total_price_paise: int | None = None,
+    duration_days: int | None = None,
+) -> None:
+    """Freeze the plan's terms onto the Subscription row at creation time so future
+    plan edits never alter existing subscribers' entitlements or agreements."""
+    sub.plan_version = int(plan.version or 1)
+    sub.snapshot_plan_name = plan.name
+    sub.snapshot_price_paise = (
+        int(total_price_paise)
+        if total_price_paise is not None
+        else (int(sub.total_price_paise) if sub.total_price_paise is not None else int(plan.price_paise))
+    )
+    sub.snapshot_duration_days = (
+        duration_days
+        if duration_days is not None
+        else (sub.duration_days if sub.duration_days is not None else plan.duration_days)
+    )
+    sub.snapshot_billing_cycle = plan.billing_cycle or "one_time"
+    sub.snapshot_listing_limit = plan.listing_limit
+    sub.snapshot_lead_limit = plan.lead_limit
+    sub.snapshot_location_limit = plan.location_limit
+    sub.snapshot_features = list(plan.features or [])
+    sub.snapshot_captured = True
+
+
+def sub_terms(sub: Subscription, plan: Plan) -> dict:
+    """Return the subscriber's authoritative terms (frozen snapshot if captured,
+    falling back to the live plan row for un-snapshotted legacy rows)."""
+    if getattr(sub, "snapshot_captured", False):
+        return {
+            "plan_version": sub.plan_version or plan.version,
+            "name": sub.snapshot_plan_name or plan.name,
+            "price_paise": int(sub.snapshot_price_paise) if sub.snapshot_price_paise is not None else int(plan.price_paise),
+            "duration_days": sub.snapshot_duration_days,
+            "billing_cycle": sub.snapshot_billing_cycle or plan.billing_cycle,
+            "listing_limit": sub.snapshot_listing_limit,
+            "lead_limit": sub.snapshot_lead_limit,
+            "location_limit": sub.snapshot_location_limit,
+            "features": list(sub.snapshot_features if sub.snapshot_features is not None else (plan.features or [])),
+        }
+    return {
+        "plan_version": plan.version,
+        "name": plan.name,
+        "price_paise": int(sub.total_price_paise) if sub.total_price_paise is not None else int(plan.price_paise),
+        "duration_days": sub.duration_days if sub.duration_days is not None else plan.duration_days,
+        "billing_cycle": plan.billing_cycle,
+        "listing_limit": plan.listing_limit,
+        "lead_limit": plan.lead_limit,
+        "location_limit": plan.location_limit,
+        "features": list(plan.features or []),
+    }
+
+
 def _limit(v: int | None) -> int | None:
     return None if v is None or v < 0 else v
 
@@ -360,16 +560,18 @@ def ensure_owner_plan_purchase_allowed(db: Session, user_id: int) -> None:
     if cur is None:
         return
     sub, plan = cur
-    limit = _limit(plan.listing_limit)
+    terms = sub_terms(sub, plan)
+    limit = _limit(terms["listing_limit"])
     used = owner_listing_count_for_subscription(db, user_id, sub)
     if limit is not None and used >= limit:
         return
     remaining = None if limit is None else max(limit - used, 0)
+    plan_name = terms["name"]
     if limit is None:
-        msg = f"Your {plan.name} is still active with unlimited posting credits remaining."
+        msg = f"Your {plan_name} is still active with unlimited posting credits remaining."
     else:
         msg = (
-            f"Your {plan.name} is still active with {remaining} posting "
+            f"Your {plan_name} is still active with {remaining} posting "
             f"credit{'s' if remaining != 1 else ''} remaining. You can purchase "
             "another Owner plan after your current posting allowance is exhausted."
         )
@@ -379,7 +581,7 @@ def ensure_owner_plan_purchase_allowed(db: Session, user_id: int) -> None:
             "code": OWNER_PLAN_ACTIVE_WITH_CREDITS,
             "message": msg,
             "plan_code": plan.code,
-            "plan_name": plan.name,
+            "plan_name": plan_name,
             "listing_limit": limit,
             "listings_used": used,
             "listings_remaining": remaining,
@@ -401,11 +603,12 @@ def ensure_owner_can_create(db: Session, owner_id: int) -> None:
         plan_code, label = None, "free Owner allowance"
     else:
         sub, plan = cur
-        limit = _limit(plan.listing_limit)
+        terms = sub_terms(sub, plan)
+        limit = _limit(terms["listing_limit"])
         if limit is None:
             return
         used = owner_listing_count_for_subscription(db, owner_id, sub)
-        plan_code, label = plan.code, plan.name
+        plan_code, label = plan.code, terms["name"]
     if used >= limit:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
@@ -423,12 +626,27 @@ def ensure_owner_can_create(db: Session, owner_id: int) -> None:
 
 
 def _sub_dict(sub: Subscription, plan: Plan, payment: Payment | None = None) -> dict:
+    terms = sub_terms(sub, plan)
+    plan_dict = plan_to_dict(plan)
+    plan_dict.update({
+        "name": terms["name"],
+        "price_paise": terms["price_paise"],
+        "duration_days": terms["duration_days"],
+        "billing_cycle": terms["billing_cycle"],
+        "listing_limit": terms["listing_limit"],
+        "lead_limit": terms["lead_limit"],
+        "location_limit": terms["location_limit"],
+        "features": terms["features"],
+        "version": terms["plan_version"],
+        "is_free": terms["price_paise"] == 0,
+    })
     return {
-        "id": sub.id, "user_id": sub.user_id, "plan": plan_to_dict(plan), "status": sub_status(sub),
+        "id": sub.id, "user_id": sub.user_id, "plan": plan_dict, "plan_version": terms["plan_version"],
+        "status": sub_status(sub),
         "start_date": sub.start_date, "end_date": sub.end_date, "source": sub.source,
         "assigned_by_user_id": sub.assigned_by_user_id, "ended_reason": sub.ended_reason,
         "pin_count": sub.pin_count,
-        "duration_days": sub.duration_days if sub.duration_days is not None else plan.duration_days,
+        "duration_days": terms["duration_days"],
         "unit_price_paise": sub.unit_price_paise,
         "total_price_paise": sub.total_price_paise,
         "payment_provider": payment.provider if payment else None,
@@ -460,7 +678,7 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
             entry["subscription"] = _sub_dict(sub, plan, pay)
         if role == "OWNER":
             if cur is not None:
-                limit = _limit(cur[1].listing_limit)
+                limit = _limit(sub_terms(cur[0], cur[1])["listing_limit"])
                 used = owner_listing_count_for_subscription(db, user_id, cur[0])
             else:
                 free_limit = capabilities.free_owner_allowance(db, user_id)
@@ -519,6 +737,12 @@ def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str,
     sub = Subscription(user_id=user_id, plan_id=plan.id, payment_id=payment.id, start_date=t,
                        end_date=(t + timedelta(days=days)) if days else None, status="ACTIVE",
                        source=source, assigned_by_user_id=admin_id, updated_at=t)
+    capture_subscription_snapshot(
+        sub,
+        plan,
+        total_price_paise=plan.price_paise if source == "ADMIN" else amount_paise,
+        duration_days=days,
+    )
     db.add(sub)
     db.flush()
     if plan.role == "OWNER":
@@ -822,6 +1046,7 @@ def activate_for_payment(db: Session, payment: Payment, plan: Plan) -> dict:
     sub = Subscription(user_id=payment.user_id, plan_id=plan.id, payment_id=payment.id, start_date=t,
                        end_date=(t + timedelta(days=plan.duration_days)) if plan.duration_days else None,
                        status="ACTIVE", source="PAYMENT", updated_at=t)
+    capture_subscription_snapshot(sub, plan, total_price_paise=payment.amount_paise, duration_days=plan.duration_days)
     db.add(sub)
     db.flush()
     _record_owner_cycle_baseline(db, payment.user_id, sub)
