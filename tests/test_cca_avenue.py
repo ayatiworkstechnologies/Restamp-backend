@@ -37,6 +37,8 @@ SAMPLE_WORKING_KEY = "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
 ALT_WORKING_KEY = "Z9Y8X7W6V5U4T3S2R1Q0P9O8N7M6L5K4"
 SAMPLE_MERCHANT_ID = "999999"
 SAMPLE_ACCESS_CODE = "AVTESTCODE123456"
+SAMPLE_STATUS_ACCESS_CODE = "AVSTATUSCODE6543"
+SAMPLE_STATUS_WORKING_KEY = "M1N2B3V4C5X6Z7L8K9J0H1G2F3D4S5A6"
 _IV = bytes(range(16))
 
 
@@ -56,12 +58,16 @@ def _set_ccavenue_settings(
     merchant_id: str = "",
     access_code: str = "",
     working_key: str = "",
+    status_access_code: str = SAMPLE_STATUS_ACCESS_CODE,
+    status_working_key: str = SAMPLE_STATUS_WORKING_KEY,
 ) -> None:
     monkeypatch.setattr(settings, "CCAVENUE_ENABLED", enabled)
     monkeypatch.setattr(settings, "CCAVENUE_SANDBOX", sandbox)
     monkeypatch.setattr(settings, "CCAVENUE_MERCHANT_ID", merchant_id)
     monkeypatch.setattr(settings, "CCAVENUE_ACCESS_CODE", access_code)
     monkeypatch.setattr(settings, "CCAVENUE_WORKING_KEY", working_key)
+    monkeypatch.setattr(settings, "CCAVENUE_STATUS_API_ACCESS_CODE", status_access_code)
+    monkeypatch.setattr(settings, "CCAVENUE_STATUS_API_WORKING_KEY", status_working_key)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +139,8 @@ def test_env_var_parsing_in_clean_subprocess():
             "CCAVENUE_MERCHANT_ID": " 123456 ",
             "CCAVENUE_ACCESS_CODE": " AV_ACCESS ",
             "CCAVENUE_WORKING_KEY": " WK_TEST_123456 ",
+            "CCAVENUE_STATUS_API_ACCESS_CODE": " AV_STATUS_ACCESS ",
+            "CCAVENUE_STATUS_API_WORKING_KEY": " WK_STATUS_654321 ",
         },
         capture_output=True,
         text=True,

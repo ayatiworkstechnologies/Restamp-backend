@@ -443,6 +443,15 @@ class Settings:
     CCAVENUE_MERCHANT_ID: str = _get("CCAVENUE_MERCHANT_ID", "").strip()
     CCAVENUE_ACCESS_CODE: str = _get("CCAVENUE_ACCESS_CODE", "").strip()
     CCAVENUE_WORKING_KEY: str = _get("CCAVENUE_WORKING_KEY", "").strip()
+    # Separate credential pair for the server-to-server DoWebTrans Order Status
+    # API (orderStatusTracker). CCAvenue's M.A.R.S. portal issues one pair per
+    # registered origin: the website pair above (checkout + browser callback)
+    # and a pair bound to the whitelisted server IP for S2S calls. There is
+    # deliberately NO fallback to the website pair: when these are missing,
+    # CCAvenue reports MISSING_CREDENTIALS and checkout is refused, so no money
+    # is taken for a payment the server could never verify.
+    CCAVENUE_STATUS_API_ACCESS_CODE: str = _get("CCAVENUE_STATUS_API_ACCESS_CODE", "").strip()
+    CCAVENUE_STATUS_API_WORKING_KEY: str = _get("CCAVENUE_STATUS_API_WORKING_KEY", "").strip()
     CCAVENUE_REDIRECT_URL: str = _get("CCAVENUE_REDIRECT_URL", "").strip()
     CCAVENUE_CANCEL_URL: str = _get("CCAVENUE_CANCEL_URL", "").strip()
     CCAVENUE_TRANSACTION_URL: str = _get("CCAVENUE_TRANSACTION_URL", "").strip()
@@ -1279,10 +1288,13 @@ def validate_security_config() -> None:
         (settings.CCAVENUE_MERCHANT_ID or "").strip()
         and (settings.CCAVENUE_ACCESS_CODE or "").strip()
         and (settings.CCAVENUE_WORKING_KEY or "").strip()
+        and (settings.CCAVENUE_STATUS_API_ACCESS_CODE or "").strip()
+        and (settings.CCAVENUE_STATUS_API_WORKING_KEY or "").strip()
     ):
         _log.warning(
             "CCAVENUE_ENABLED=1 but CCAVENUE_MERCHANT_ID, CCAVENUE_ACCESS_CODE, "
-            "or CCAVENUE_WORKING_KEY is missing; CCAvenue remains unavailable."
+            "CCAVENUE_WORKING_KEY, CCAVENUE_STATUS_API_ACCESS_CODE or "
+            "CCAVENUE_STATUS_API_WORKING_KEY is missing; CCAvenue remains unavailable."
         )
 
 

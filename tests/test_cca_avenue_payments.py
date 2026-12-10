@@ -23,6 +23,10 @@ from tests.conftest import auth_header, make_postcode, register_master_group, re
 MERCHANT_ID = "2954"
 ACCESS_CODE = "AVTESTACCESS1234"
 WORKING_KEY = "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+# Separate server-IP pair for the DoWebTrans Status API (must never be mixed
+# with the website pair above).
+STATUS_ACCESS_CODE = "AVSTATUSVPS98765"
+STATUS_WORKING_KEY = "Q9W8E7R6T5Y4U3I2O1P0A9S8D7F6G5H4"
 REDIRECT_URL = "https://api.restamp.in/payments/cca-avenue/callback"
 CANCEL_URL = "https://api.restamp.in/payments/cca-avenue/cancel"
 
@@ -71,10 +75,13 @@ class FakeCCAvenueStatusAPI:
         if self.envelope_status != "0":
             return _FakeResp(200, f"status={self.envelope_status}&error_code=51404")
 
-        inner = json.loads(cca_avenue.decrypt(data["enc_request"], WORKING_KEY))
+        # Like the real gateway: only the Status API pair is accepted here.
+        if data.get("access_code") != STATUS_ACCESS_CODE:
+            return _FakeResp(200, "status=1&error_code=51407")
+        inner = json.loads(cca_avenue.decrypt(data["enc_request"], STATUS_WORKING_KEY))
         order_no = inner["order_no"]
         record = self.orders.get(order_no, {"order_no": order_no, "order_status": "Awaited"})
-        enc_response = cca_avenue.encrypt(json.dumps(record), WORKING_KEY)
+        enc_response = cca_avenue.encrypt(json.dumps(record), STATUS_WORKING_KEY)
         return _FakeResp(200, f"status=0&enc_response={enc_response}")
 
 
@@ -85,6 +92,8 @@ def ccavenue_cfg(monkeypatch):
     monkeypatch.setattr(settings, "CCAVENUE_MERCHANT_ID", MERCHANT_ID)
     monkeypatch.setattr(settings, "CCAVENUE_ACCESS_CODE", ACCESS_CODE)
     monkeypatch.setattr(settings, "CCAVENUE_WORKING_KEY", WORKING_KEY)
+    monkeypatch.setattr(settings, "CCAVENUE_STATUS_API_ACCESS_CODE", STATUS_ACCESS_CODE)
+    monkeypatch.setattr(settings, "CCAVENUE_STATUS_API_WORKING_KEY", STATUS_WORKING_KEY)
     monkeypatch.setattr(settings, "CCAVENUE_REDIRECT_URL", REDIRECT_URL)
     monkeypatch.setattr(settings, "CCAVENUE_CANCEL_URL", CANCEL_URL)
     monkeypatch.setattr(settings, "CCAVENUE_TRANSACTION_URL", "")

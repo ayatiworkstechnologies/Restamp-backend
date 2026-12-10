@@ -137,6 +137,10 @@ def availability() -> CCAvenueAvailability:
         missing.append("CCAVENUE_ACCESS_CODE")
     if not _clean_setting(settings.CCAVENUE_WORKING_KEY):
         missing.append("CCAVENUE_WORKING_KEY")
+    if not _clean_setting(settings.CCAVENUE_STATUS_API_ACCESS_CODE):
+        missing.append("CCAVENUE_STATUS_API_ACCESS_CODE")
+    if not _clean_setting(settings.CCAVENUE_STATUS_API_WORKING_KEY):
+        missing.append("CCAVENUE_STATUS_API_WORKING_KEY")
 
     if missing:
         return CCAvenueAvailability(
@@ -541,15 +545,55 @@ def _parse_dowebtrans_envelope(raw_text: str) -> dict[str, str]:
     return dict(parse_qsl(stripped, keep_blank_values=True))
 
 
+def _status_api_credentials() -> tuple[str, str]:
+    """Return the (access_code, working_key) pair for the DoWebTrans Status API.
+
+    CCAvenue binds each credential pair to one registered origin. The website
+    pair (``CCAVENUE_ACCESS_CODE`` / ``CCAVENUE_WORKING_KEY``) is only valid for
+    browser checkout and the browser callback; the S2S API rejects it from the
+    server IP (error 51407 "Access_code: Invalid Parameter"). There is NO
+    fallback to the website pair: a missing Status API pair fails closed with a
+    config error naming only the setting, never a value.
+    """
+    access_code = _clean_setting(settings.CCAVENUE_STATUS_API_ACCESS_CODE)
+    working_key = _clean_setting(settings.CCAVENUE_STATUS_API_WORKING_KEY)
+    missing = [
+        name
+        for name, value in (
+            ("CCAVENUE_STATUS_API_ACCESS_CODE", access_code),
+            ("CCAVENUE_STATUS_API_WORKING_KEY", working_key),
+        )
+        if not value
+    ]
+    if missing:
+        raise CCAvenueConfigError(
+            "CCAvenue Status API credentials are not configured: " + ", ".join(missing) + "."
+        )
+    return access_code, working_key
+
+
 async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
-    """Mandatory S2S verification via CCAvenue orderStatusTracker (DoWebTrans)."""
+    """Mandatory S2S verification via CCAvenue orderStatusTracker (DoWebTrans).
+
+    Uses the server-IP Status API credential pair for the access code, the
+    request encryption and the ``enc_response`` decryption (CCAvenue encrypts
+    the response with the same working key as the request).
+    """
+    try:
+        status_access_code, status_working_key = _status_api_credentials()
+    except CCAvenueConfigError as exc:
+        log.error("CCAvenue order status check refused: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_NOT_CONFIGURED,
+        )
     inner_json = json.dumps(
         {"order_no": order_id, "reference_no": reference_no},
         separators=(",", ":"),
     )
     form_payload = {
-        "enc_request": encrypt(inner_json),
-        "access_code": _clean_setting(settings.CCAVENUE_ACCESS_CODE),
+        "enc_request": encrypt(inner_json, status_working_key),
+        "access_code": status_access_code,
         "command": "orderStatusTracker",
         "request_type": "JSON",
         "response_type": "JSON",
@@ -589,7 +633,7 @@ async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
         )
 
     try:
-        decrypted = decrypt(enc_response)
+        decrypted = decrypt(enc_response, status_working_key)
         payload = json.loads(decrypted)
     except (CCAvenueError, ValueError):
         raise HTTPException(
