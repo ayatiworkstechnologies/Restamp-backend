@@ -324,6 +324,42 @@ async def _rate_limit_cleanup_loop(stop_event: asyncio.Event) -> None:
     log.info("Rate-limit cleanup worker stopped")
 
 
+# --- CCAvenue reconciliation: settle INITIATED payments (15 min .. 5 days) ---
+
+
+def _ccavenue_reconcile_disabled() -> bool:
+    """Runtime check (RESTAMP_DISABLE_CCAVENUE_RECONCILE=1 turns it off)."""
+    return os.environ.get("RESTAMP_DISABLE_CCAVENUE_RECONCILE", "0") == "1"
+
+
+async def ccavenue_reconcile_once() -> dict:
+    """One reconciliation batch in its own session (also used by the script)."""
+    from .services import cca_avenue as cca_svc
+
+    db = SessionLocal()
+    try:
+        return await cca_svc.reconcile_initiated_payments(db)
+    finally:
+        db.close()
+
+
+async def _ccavenue_reconcile_loop(stop_event: asyncio.Event) -> None:
+    from .config import settings
+
+    interval = max(60, int(settings.CCAVENUE_RECONCILE_INTERVAL_SECONDS or 600))
+    log.info("CCAvenue reconciliation worker started (interval=%ds)", interval)
+    while not stop_event.is_set():
+        try:
+            await ccavenue_reconcile_once()
+        except Exception as exc:
+            log.error("CCAvenue reconciliation iteration failed: %s", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+    log.info("CCAvenue reconciliation worker stopped")
+
+
 def multi_worker_configured() -> bool:
     """True when WEB_CONCURRENCY asks Uvicorn for more than one worker.
 
@@ -379,6 +415,10 @@ async def worker_lifespan():
         log.info("Rate-limit cleanup worker disabled (RESTAMP_DISABLE_RATE_LIMIT_CLEANUP=1)")
     else:
         tasks.append(asyncio.create_task(_rate_limit_cleanup_loop(stop_event)))
+    if _ccavenue_reconcile_disabled():
+        log.info("CCAvenue reconciliation worker disabled (RESTAMP_DISABLE_CCAVENUE_RECONCILE=1)")
+    else:
+        tasks.append(asyncio.create_task(_ccavenue_reconcile_loop(stop_event)))
     try:
         yield
     finally:

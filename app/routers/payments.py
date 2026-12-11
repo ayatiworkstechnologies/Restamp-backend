@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .. import schemas
+from ..config import settings
 from ..db import get_db
 from ..security import ensure_active_user, get_current_user_id
 from ..services import cca_avenue as cca_avenue_svc
@@ -185,12 +186,12 @@ async def cca_avenue_checkout(
     return result
 
 
-@router.post("/cca-avenue/callback", response_model=schemas.CCAvenueCallbackOut)
-async def cca_avenue_callback(request: Request, db: Session = Depends(get_db)):
-    """Unauthenticated CCAvenue browser POST callback receiver.
+async def _cca_avenue_browser_return(request: Request, db: Session):
+    """Shared receiver for CCAvenue's redirect_url and cancel_url POSTs.
 
-    Verifies via mandatory S2S orderStatusTracker and redirects to an allowlisted
-    return URL with a short-lived opaque `ref` (never `encResp` or secrets).
+    Always ends in a 303 to an allowlisted return URL when one is configured:
+    a customer coming back from the bank must never see a raw 4xx/5xx page.
+    Outcomes come only from the S2S check (see cca_avenue.handle_browser_callback).
     """
     body = await request.body()
     if len(body) > _WEBHOOK_MAX_BODY_BYTES:
@@ -198,12 +199,30 @@ async def cca_avenue_callback(request: Request, db: Session = Depends(get_db)):
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Request body too large",
         )
-    rate_limit_svc.webhook_limit(db, "cca_avenue_callback", request)
-    result = await cca_avenue_svc.handle_browser_callback(
-        db,
-        body,
-        request.headers.get("content-type"),
-    )
+    # Separate, generous limit (CGNAT). Over the limit we still redirect the
+    # customer, but defer the S2S call to the status poll / reconciliation.
+    rate_limited = False
+    try:
+        rate_limit_svc.webhook_limit(
+            db, "cca_avenue_callback", request, rpm=settings.CCAVENUE_CALLBACK_RPM_PER_IP
+        )
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_429_TOO_MANY_REQUESTS:
+            raise
+        rate_limited = True
+    try:
+        result = await cca_avenue_svc.handle_browser_callback(
+            db,
+            body,
+            request.headers.get("content-type"),
+            skip_s2s=rate_limited,
+        )
+    except HTTPException:
+        db.rollback()
+        fallback = cca_avenue_svc.callback_fallback_redirect("error")
+        if fallback:
+            return RedirectResponse(url=fallback, status_code=status.HTTP_303_SEE_OTHER)
+        raise
     db.commit()
     if result.get("redirect_url"):
         return RedirectResponse(url=result["redirect_url"], status_code=status.HTTP_303_SEE_OTHER)
@@ -212,6 +231,19 @@ async def cca_avenue_callback(request: Request, db: Session = Depends(get_db)):
         "order_id": result["order_id"],
         "status": result["status"],
     }
+
+
+@router.post("/cca-avenue/callback", response_model=schemas.CCAvenueCallbackOut)
+async def cca_avenue_callback(request: Request, db: Session = Depends(get_db)):
+    """CCAvenue redirect_url receiver (unauthenticated browser POST)."""
+    return await _cca_avenue_browser_return(request, db)
+
+
+@router.post("/cca-avenue/cancel", response_model=schemas.CCAvenueCallbackOut)
+async def cca_avenue_cancel(request: Request, db: Session = Depends(get_db)):
+    """CCAvenue cancel_url receiver. Same S2S verification as the callback:
+    a "cancel" POST never marks a payment failed by itself."""
+    return await _cca_avenue_browser_return(request, db)
 
 
 @router.get("/cca-avenue/status", response_model=schemas.CCAvenueStatusOut)

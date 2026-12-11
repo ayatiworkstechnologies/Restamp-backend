@@ -35,6 +35,7 @@ os.environ["RESTAMP_TRANSCRIBE_PER_HOUR_PER_IP"] = "0"
 # non-production HMAC key so production-config tests pass the M8 startup check.
 os.environ["RESTAMP_COMM_RATE_LIMITS_DISABLED"] = "1"
 os.environ["RESTAMP_DISABLE_RATE_LIMIT_CLEANUP"] = "1"
+os.environ["RESTAMP_DISABLE_CCAVENUE_RECONCILE"] = "1"
 os.environ.setdefault("RESTAMP_RATE_LIMIT_KEY", "m8-test-rate-limit-key-0123456789abcdefghij")
 # Development-only approved photo-URL prefix used by test fixtures (ignored in
 # production; see app/services/media_urls.py). Every other host is rejected.

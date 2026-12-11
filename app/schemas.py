@@ -821,6 +821,11 @@ _OWNERSHIP_LABELS = {
 }
 # Canonical age bands use an en-dash; accept hyphen-minus equivalents too.
 _AGE_BANDS = {"0–1 Year", "1–5 Years", "5–10 Years", "10+ Years"}
+# Legacy codes sent by a website build from 9 Dec 2026 (each was rejected
+# with a 422). Accepted only as exact aliases of the canonical labels above;
+# the stored value is always the canonical label and anything else is still
+# rejected.
+_AGE_BAND_ALIASES = {"0_1": "0–1 Year", "1_5": "1–5 Years", "5_10": "5–10 Years", "10_PLUS": "10+ Years"}
 _OPEN_SIDES = {"1", "2", "3", "3+"}
 _OVERLOOKING = {"Pool", "Park", "Club", "Main Road", "Sea Facing", "Others"}
 _FACING = {"North", "South", "East", "West", "North-East", "North-West", "South-East", "South-West"}
@@ -1315,6 +1320,9 @@ class OwnerListingCreate(BaseModel):
     def _age_band(cls, v):
         if v is None:
             return None
+        alias = _AGE_BAND_ALIASES.get(str(v).strip().upper())
+        if alias is not None:
+            return alias
         key = " ".join(str(v).strip().split()).lower().replace("-", "–")
         for canonical in _AGE_BANDS:
             if key == canonical.lower():

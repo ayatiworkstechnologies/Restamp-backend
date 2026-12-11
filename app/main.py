@@ -224,6 +224,26 @@ async def lifespan(app: FastAPI):
     engine.dispose()
 
 
+_MAX_LOGGED_VALIDATION_ERRORS = 20
+
+
+def _validation_error_summary(exc: RequestValidationError) -> str:
+    """'body.property_age_band:value_error; ...' from field locations and
+    error types only (bounded). Location parts that are not plain str/int, or
+    are long, are masked so user-controlled keys cannot flood the log."""
+    parts = []
+    errors = exc.errors()
+    for err in errors[:_MAX_LOGGED_VALIDATION_ERRORS]:
+        loc = ".".join(
+            str(p) if isinstance(p, (str, int)) and len(str(p)) <= 64 else "?"
+            for p in err.get("loc", ())
+        )
+        parts.append(f"{loc}:{str(err.get('type', 'unknown'))[:64]}")
+    if len(errors) > _MAX_LOGGED_VALIDATION_ERRORS:
+        parts.append(f"+{len(errors) - _MAX_LOGGED_VALIDATION_ERRORS} more")
+    return "; ".join(parts)
+
+
 def create_app() -> FastAPI:
     # Interactive API docs/openapi: always on in local development; in
     # production only with the explicit RESTAMP_DOCS_ENABLED=1 opt-in (they
@@ -273,7 +293,18 @@ def create_app() -> FastAPI:
         )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_: Request, exc: RequestValidationError):
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # The client still gets only the static message; the log names the
+        # failing fields so a 422 can be diagnosed. Only each error's location
+        # and type are logged, never its "input"/"ctx" (submitted values such
+        # as phone numbers, OTPs, tokens or passwords), never headers, and the
+        # path without its query string (which can carry tokens).
+        log.warning(
+            "Request validation failed: %s %s errors=%s",
+            request.method,
+            request.url.path,
+            _validation_error_summary(exc),
+        )
         return JSONResponse(status_code=422, content={"detail": "Invalid request"})
 
     @app.exception_handler(Exception)

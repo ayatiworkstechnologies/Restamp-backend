@@ -39,6 +39,7 @@ import jwt
 from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from fastapi import HTTPException, status
+from sqlalchemy import func, literal_column
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -71,9 +72,29 @@ PRODUCTION_STATUS_API_URL = "https://api.ccavenue.com/apis/servlet/DoWebTrans"
 
 _NOT_CONFIGURED = "Online payments are not configured yet. Please try again later."
 _POSTER_ROLE = {"agent": "BROKER", "owner": "OWNER"}
-_SUCCESS_STATUSES = {"Success"}
-_FAILURE_STATUSES = {"Aborted", "Cancelled", "Failure", "Unsuccessful"}
-_PENDING_STATUSES = {"Pending", "Awaited", "Initiated"}
+# Order-status classification. Sets hold NORMALISED values (see
+# _norm_status: lower-case, whitespace collapsed). The S2S orderStatusTracker
+# returns "Successful"/"Shipped" for paid orders; the browser encResp uses
+# "Success"/"Failure"/"Aborted". Only the S2S value ever drives state changes.
+# The raw gateway string is still what goes into webhook event ids/payloads,
+# so existing dedupe keys are unchanged.
+_SUCCESS_STATUSES = frozenset({"success", "successful", "shipped"})
+_FAILURE_STATUSES = frozenset({
+    "aborted", "cancelled", "failure", "unsuccessful", "invalid", "fraud",
+    "auto-cancelled", "auto-reversed", "refunded", "system refund", "chargeback",
+})
+_PENDING_STATUSES = frozenset({"pending", "awaited", "initiated"})
+# Post-success reversals: never downgrade a SUCCESS payment automatically, but
+# make them visible for manual reconciliation.
+_REVERSAL_STATUSES = frozenset({"refunded", "chargeback", "auto-reversed", "system refund"})
+# DoWebTrans error codes meaning "no record of this order yet" (abandoned
+# checkout, or CCAvenue has not registered it). Treated as pending: the payment
+# stays INITIATED and is never marked failed on this signal alone.
+_NO_RECORD_ERROR_CODES = frozenset({"51313", "51308"})
+# Raw status reported for a no-record answer; classifies as pending.
+_NO_RECORD_STATUS = "Awaited"
+# Status API rejected the "version" field (orderStatusTracker needs 1.2).
+_API_VERSION_ERROR_CODE = "51421"
 
 
 class CCAvenueError(ValueError):
@@ -545,6 +566,46 @@ def _parse_dowebtrans_envelope(raw_text: str) -> dict[str, str]:
     return dict(parse_qsl(stripped, keep_blank_values=True))
 
 
+def _norm_status(raw: object) -> str:
+    """Normalise a gateway order status for classification only."""
+    return " ".join(str(raw or "").split()).lower()
+
+
+_EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+")
+_LONG_DIGITS_RE = re.compile(r"\d{6,}")
+_HEX_BLOB_RE = re.compile(r"[0-9a-fA-F]{32,}")
+
+
+def _safe_error_desc(raw: object) -> str:
+    """Gateway error text for logs: redact emails / long digit runs (phone,
+    card, account numbers), collapse whitespace, cap at 120 characters."""
+    text = " ".join(str(raw or "").split())
+    if _HEX_BLOB_RE.fullmatch(text):
+        return "[encrypted]"
+    text = _EMAIL_RE.sub("[redacted]", text)
+    text = _LONG_DIGITS_RE.sub("[redacted]", text)
+    return text[:120]
+
+
+def _log_status_api_error(order_id: str, error_code: str, error_desc: object) -> None:
+    """One log line per DoWebTrans error: order id, code, redacted description."""
+    if error_code == _API_VERSION_ERROR_CODE:
+        log.error(
+            "CCAvenue status API rejected the API version (order_id=%s, error_code=%s); "
+            "orderStatusTracker requires CCAVENUE_API_VERSION=1.2",
+            order_id, error_code,
+        )
+        return
+    log.warning(
+        "CCAvenue status API error (order_id=%s, error_code=%s, error_desc=%s)",
+        order_id, error_code or "unknown", _safe_error_desc(error_desc),
+    )
+
+
+def _no_record_payload(order_id: str) -> dict:
+    return {"order_no": order_id, "order_status": _NO_RECORD_STATUS, "no_record": True}
+
+
 def _status_api_credentials() -> tuple[str, str]:
     """Return the (access_code, working_key) pair for the DoWebTrans Status API.
 
@@ -610,7 +671,7 @@ async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
             )
 
     if resp.status_code != 200:
-        log.warning("CCAvenue status API HTTP %s", resp.status_code)
+        log.warning("CCAvenue status API HTTP %s (order_id=%s)", resp.status_code, order_id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The payment could not be confirmed. Please try again.",
@@ -618,8 +679,16 @@ async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
 
     envelope = _parse_dowebtrans_envelope(resp.text)
     if str(envelope.get("status", "")).strip() != "0":
-        err_code = str(envelope.get("error_code", "")).strip()
-        log.warning("CCAvenue status API returned non-zero status (error_code=%s)", err_code or "unknown")
+        # DoWebTrans reports outer errors as enc_error_code (enc_response then
+        # carries a plain-text message, not ciphertext).
+        err_code = str(envelope.get("enc_error_code") or envelope.get("error_code") or "").strip()
+        if err_code in _NO_RECORD_ERROR_CODES:
+            log.info(
+                "CCAvenue status API: no record yet (order_id=%s, error_code=%s); treating as pending",
+                order_id, err_code,
+            )
+            return _no_record_payload(order_id)
+        _log_status_api_error(order_id, err_code, envelope.get("enc_response"))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The payment could not be confirmed. Please try again.",
@@ -641,6 +710,28 @@ async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
             detail="The payment gateway returned an unreadable verification response.",
         )
 
+    # The decrypted JSON may itself carry a status/error_code (e.g.
+    # {"status":1,"error_code":"51313"}), at the top level or inside
+    # Order_Status_Result. Check both before trusting any order fields.
+    for candidate in (payload, payload.get("Order_Status_Result") if isinstance(payload, dict) else None):
+        if not isinstance(candidate, dict) or "status" not in candidate:
+            continue
+        inner_status = str(candidate.get("status")).strip()
+        if inner_status in ("", "0"):
+            continue
+        inner_code = str(candidate.get("error_code") or "").strip()
+        if inner_code in _NO_RECORD_ERROR_CODES:
+            log.info(
+                "CCAvenue status API: no record yet (order_id=%s, error_code=%s); treating as pending",
+                order_id, inner_code,
+            )
+            return _no_record_payload(order_id)
+        _log_status_api_error(order_id, inner_code, candidate.get("error_desc"))
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The payment could not be confirmed. Please try again.",
+        )
+
     if isinstance(payload, dict) and isinstance(payload.get("Order_Status_Result"), dict):
         payload = payload["Order_Status_Result"]
     if not isinstance(payload, dict):
@@ -658,12 +749,109 @@ async def fetch_order_status(order_id: str, reference_no: str = "") -> dict:
     return payload
 
 
+async def confirm_order(order_id: str, reference_no: str, amount_paise: int) -> bool:
+    """CCAvenue ``confirmOrder`` for one verified order (server-IP credentials).
+
+    Returns True only when CCAvenue reports the order confirmed. Never raises:
+    the payment is already verified and activated, so a confirmation problem
+    is logged for manual follow-up instead of failing the customer's request.
+    """
+    try:
+        access_code, working_key = _status_api_credentials()
+        inner = json.dumps(
+            {"order_List": [{"reference_no": reference_no, "amount": _format_amount_rupees(amount_paise)}]},
+            separators=(",", ":"),
+        )
+        form_payload = {
+            "enc_request": encrypt(inner, working_key),
+            "access_code": access_code,
+            "command": "confirmOrder",
+            "request_type": "JSON",
+            "response_type": "JSON",
+            "version": _clean_setting(settings.CCAVENUE_API_VERSION) or "1.2",
+        }
+        async with _client() as client:
+            resp = await client.post(status_api_url(), data=form_payload)
+        if resp.status_code != 200:
+            log.warning("CCAvenue confirmOrder HTTP %s (order_id=%s)", resp.status_code, order_id)
+            return False
+        envelope = _parse_dowebtrans_envelope(resp.text)
+        if str(envelope.get("status", "")).strip() != "0":
+            code = str(envelope.get("enc_error_code") or envelope.get("error_code") or "").strip()
+            log.warning("CCAvenue confirmOrder rejected (order_id=%s, error_code=%s)", order_id, code or "unknown")
+            return False
+        payload = json.loads(decrypt(str(envelope.get("enc_response") or ""), working_key))
+        result = payload.get("Order_Result", payload) if isinstance(payload, dict) else {}
+        try:
+            confirmed = int(str(result.get("success_count", "0")).strip() or 0) >= 1
+        except ValueError:
+            confirmed = False
+        if confirmed:
+            log.info("CCAvenue confirmOrder succeeded (order_id=%s)", order_id)
+        else:
+            log.warning("CCAvenue confirmOrder did not confirm (order_id=%s)", order_id)
+        return confirmed
+    except (HTTPException, CCAvenueError, httpx.HTTPError, ValueError) as exc:
+        log.warning("CCAvenue confirmOrder failed (order_id=%s, error=%s)", order_id, type(exc).__name__)
+        return False
+
+
+async def _maybe_auto_confirm(payment: Payment, was_success: bool) -> None:
+    """Confirm with CCAvenue once, right after a payment first becomes SUCCESS,
+    and only when CCAVENUE_AUTO_CONFIRM=1."""
+    if not settings.CCAVENUE_AUTO_CONFIRM or was_success or payment.status != "SUCCESS":
+        return
+    if not payment.provider_payment_id:
+        return
+    await confirm_order(payment.provider_order_id, payment.provider_payment_id, int(payment.amount_paise))
+
+
+async def _check_and_apply(db: Session, row: Payment) -> tuple[Payment, str]:
+    """Mandatory S2S check, then apply it: success -> activate, failure ->
+    INITIATED becomes FAILED, pending -> unchanged.
+
+    Runs inside a SAVEPOINT so that any error (gateway down, amount/currency
+    mismatch, activation conflict) rolls back every write and leaves the
+    payment exactly as it was. Returns (row, outcome) where outcome is one of
+    "success" | "failed" | "pending"; errors propagate as HTTPException.
+    """
+    was_success = row.status == "SUCCESS"
+    with db.begin_nested():
+        s2s = await fetch_order_status(row.provider_order_id)
+        order_status, _tracking_id, _amount_paise, _currency = _extract_s2s_fields(s2s)
+        norm = _norm_status(order_status)
+        if norm in _SUCCESS_STATUSES:
+            tracking_id, _amt, _ = _validate_success_fields(row, s2s)
+            _confirm_and_activate(db, row, tracking_id, _trusted_metadata(row))
+            db.flush()
+            outcome = "success"
+        elif norm in _FAILURE_STATUSES:
+            row = _handle_failure_status(db, row, order_status)
+            outcome = "failed"
+        elif norm in _PENDING_STATUSES:
+            outcome = "pending"
+        else:
+            log.warning(
+                "CCAvenue returned an unrecognised order status (payment_id=%s, order_id=%s)",
+                row.id, row.provider_order_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="The payment status could not be confirmed. Please try again.",
+            )
+    db.refresh(row)
+    if outcome == "success":
+        await _maybe_auto_confirm(row, was_success)
+    return row, outcome
+
+
 def _extract_s2s_fields(s2s: dict) -> tuple[str, str, int | None, str]:
     order_status = str(s2s.get("order_status") or "").strip()
     tracking_id = str(s2s.get("reference_no") or s2s.get("tracking_id") or "").strip()
     amount_paise = _parse_amount_paise(s2s.get("order_amt") or s2s.get("amount"))
     currency = str(
-        s2s.get("order_currncy")
+        s2s.get("order_currncy")  # spelling used in CCAvenue's samples
+        or s2s.get("order_curr")  # spelling in CCAvenue's API docs table
         or s2s.get("order_currency")
         or s2s.get("currency")
         or ""
@@ -794,6 +982,23 @@ def _confirm_and_activate(
     return result
 
 
+def _handle_failure_status(db: Session, payment: Payment, raw_status: str) -> Payment:
+    """Apply a failure-class S2S status: INITIATED -> FAILED only.
+
+    A reversal (refund/chargeback) reported for an already-SUCCESS payment is
+    logged for manual reconciliation and changes nothing.
+    """
+    locked = _mark_failed_if_initiated(db, payment)
+    if locked.status == "SUCCESS" and _norm_status(raw_status) in _REVERSAL_STATUSES:
+        log.warning(
+            "CCAvenue reports a reversal for a SUCCESS payment; no state change "
+            "(payment_id=%s, order_status=%s)",
+            locked.id,
+            _norm_status(raw_status),
+        )
+    return locked
+
+
 def _mark_failed_if_initiated(db: Session, payment: Payment) -> Payment:
     locked = db.query(Payment).filter(Payment.id == payment.id).with_for_update().first()
     if locked is None:
@@ -844,15 +1049,18 @@ async def verify(db: Session, user_id: int, enc_resp: str) -> dict:
     s2s = await fetch_order_status(row.provider_order_id)
     order_status, _tracking_id, _amount_paise, _currency = _extract_s2s_fields(s2s)
 
-    if order_status in _SUCCESS_STATUSES:
+    if _norm_status(order_status) in _SUCCESS_STATUSES:
         tracking_id, _amt, _ = _validate_success_fields(row, s2s)
         notes = _trusted_metadata(row)
+        was_success = row.status == "SUCCESS"
         result = _confirm_and_activate(db, row, tracking_id, notes)
         db.flush()
+        db.refresh(row)
+        await _maybe_auto_confirm(row, was_success)
         return result
 
-    if order_status in _FAILURE_STATUSES:
-        locked = _mark_failed_if_initiated(db, row)
+    if _norm_status(order_status) in _FAILURE_STATUSES:
+        locked = _handle_failure_status(db, row, order_status)
         return {
             "payment_id": locked.id,
             "status": locked.status,
@@ -861,7 +1069,7 @@ async def verify(db: Session, user_id: int, enc_resp: str) -> dict:
             "amount_paise": locked.amount_paise,
         }
 
-    if order_status in _PENDING_STATUSES:
+    if _norm_status(order_status) in _PENDING_STATUSES:
         return {
             "payment_id": row.id,
             "status": row.status,
@@ -923,50 +1131,105 @@ def _decrypt_callback_payload(body: bytes, content_type: str | None) -> dict:
     return _parse_kv_payload(decrypted)
 
 
+def _callback_order_id(body: bytes, content_type: str | None) -> str:
+    """Order id for a browser return: from the decrypted ``encResp`` when it
+    decrypts, otherwise from CCAvenue's plain ``orderNo`` form field.
+
+    ``orderNo`` is only an identifier: the outcome always comes from the S2S
+    check, and the opaque ``ref`` returned is bound to the payment's owner, so
+    a forged ``orderNo`` can neither change state nor reveal anything.
+    """
+    try:
+        parsed = _decrypt_callback_payload(body, content_type)
+        order_id = str(parsed.get("order_id") or parsed.get("order_no") or "").strip()
+        if order_id:
+            return order_id
+    except HTTPException:
+        pass
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if media_type in ("", "application/x-www-form-urlencoded"):
+        try:
+            form = dict(parse_qsl(body.decode("utf-8"), keep_blank_values=True))
+        except UnicodeDecodeError:
+            form = {}
+        order_no = str(form.get("orderNo") or "").strip()
+        if order_no and len(order_no) <= 64:
+            log.info("CCAvenue browser return identified by orderNo (encResp unusable)")
+            return order_no
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
+
+
+def callback_fallback_redirect(outcome: str = "error") -> str | None:
+    """Allowlisted redirect for a browser return that cannot be tied to a
+    payment (bad payload / unknown order / gateway not configured), so the
+    customer lands on our result page instead of a raw error. None when no
+    valid CCAVENUE_DEFAULT_RETURN_URL is configured."""
+    raw = _clean_setting(settings.CCAVENUE_DEFAULT_RETURN_URL)
+    if not raw:
+        return None
+    try:
+        safe = validate_return_url(raw)
+    except HTTPException:
+        return None
+    parts = urlsplit(safe)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    query = [(k, v) for k, v in query if k != "result"] + [("result", outcome)]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+
 async def handle_browser_callback(
     db: Session,
     body: bytes,
     content_type: str | None = None,
+    *,
+    skip_s2s: bool = False,
 ) -> dict:
-    """Unauthenticated CCAvenue browser POST callback receiver.
+    """Unauthenticated CCAvenue browser POST (redirect_url AND cancel_url).
 
-    CCAvenue's browser redirect POST carries ``encResp`` with no Authorization
-    header. We decrypt ``encResp`` only to extract ``order_id``, perform
-    mandatory S2S ``orderStatusTracker`` verification, and return an allowlisted
-    redirect URL carrying only a short-lived opaque ``ref`` (never ``encResp``
-    or credentials).
+    Identifies the order (``encResp``, else ``orderNo``), runs the mandatory
+    S2S ``orderStatusTracker`` check and redirects to the payment's
+    allowlisted return URL with a short-lived opaque ``ref`` (never
+    ``encResp`` or credentials). The browser's own status claim is ignored.
+
+    If the S2S check cannot be completed (gateway error, mismatch, rate
+    limited via ``skip_s2s``) the payment stays INITIATED and the redirect
+    carries ``result=pending``; the app/site then polls the status endpoint
+    and the reconciliation job settles it. Never marks a payment SUCCESS or
+    FAILED from the browser payload alone.
     """
     _require_gateway_ready()
-    parsed = _decrypt_callback_payload(body, content_type)
-    order_id = str(parsed.get("order_id") or parsed.get("order_no") or "").strip()
-    if not order_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
+    order_id = _callback_order_id(body, content_type)
 
     row = (
         db.query(Payment)
         .filter(Payment.provider == PROVIDER, Payment.provider_order_id == order_id)
         .first()
     )
-    if row is None or row.provider != PROVIDER:
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
-    s2s = await fetch_order_status(row.provider_order_id)
-    order_status, _tracking_id, _amount_paise, _currency = _extract_s2s_fields(s2s)
-    if order_status in _SUCCESS_STATUSES:
-        tracking_id, _amt, _ = _validate_success_fields(row, s2s)
-        notes = _trusted_metadata(row)
-        _confirm_and_activate(db, row, tracking_id, notes)
-        db.flush()
-    elif order_status in _FAILURE_STATUSES:
-        row = _mark_failed_if_initiated(db, row)
-    elif order_status in _PENDING_STATUSES:
-        pass
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The payment status could not be confirmed. Please try again.",
+    outcome = "pending"
+    if skip_s2s:
+        log.warning(
+            "CCAvenue browser return rate-limited; S2S check deferred (payment_id=%s, order_id=%s)",
+            row.id, row.provider_order_id,
         )
+    else:
+        try:
+            row, outcome = await _check_and_apply(db, row)
+        except HTTPException as exc:
+            db.refresh(row)
+            log.warning(
+                "CCAvenue browser return: S2S check incomplete, payment left %s "
+                "(payment_id=%s, order_id=%s, http=%s)",
+                row.status, row.id, row.provider_order_id, exc.status_code,
+            )
+            outcome = "pending"
 
+    log.info(
+        "CCAvenue browser return processed (payment_id=%s, order_id=%s, status=%s, outcome=%s)",
+        row.id, row.provider_order_id, row.status, outcome,
+    )
     meta = _trusted_metadata(row)
     raw_return = (meta.get("return_url") or "").strip() or _clean_setting(settings.CCAVENUE_DEFAULT_RETURN_URL)
     redirect_url: str | None = None
@@ -974,6 +1237,10 @@ async def handle_browser_callback(
         safe_return = validate_return_url(raw_return)
         ref = create_return_ref(row.id, row.user_id, row.provider_order_id)
         redirect_url = _append_ref_to_return_url(safe_return, ref)
+        if outcome == "pending" and row.status == "INITIATED":
+            parts = urlsplit(redirect_url)
+            query = parse_qsl(parts.query, keep_blank_values=True) + [("result", "pending")]
+            redirect_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
     return {
         "payment_id": row.id,
@@ -1026,13 +1293,16 @@ async def get_payment_status(
     if row.status == "INITIATED" and not demo_payment_enabled() and configured():
         s2s = await fetch_order_status(row.provider_order_id)
         order_status, _tracking_id, _amount_paise, _currency = _extract_s2s_fields(s2s)
-        if order_status in _SUCCESS_STATUSES:
+        if _norm_status(order_status) in _SUCCESS_STATUSES:
             tracking_id, _amt, _ = _validate_success_fields(row, s2s)
+            was_success = row.status == "SUCCESS"
             res = _confirm_and_activate(db, row, tracking_id, _trusted_metadata(row))
             activated = bool(res.get("activated"))
             db.flush()
-        elif order_status in _FAILURE_STATUSES:
-            row = _mark_failed_if_initiated(db, row)
+            db.refresh(row)
+            await _maybe_auto_confirm(row, was_success)
+        elif _norm_status(order_status) in _FAILURE_STATUSES:
+            row = _handle_failure_status(db, row, order_status)
 
     plan_row = db.get(Plan, row.plan_id) if row.plan_id else None
     return {
@@ -1104,7 +1374,7 @@ async def handle_webhook(
     # Mandatory S2S verification BEFORE recording event so transient 502s allow retry.
     s2s = await fetch_order_status(row.provider_order_id)
     order_status, tracking_id, amount_paise, currency = _extract_s2s_fields(s2s)
-    if order_status not in (_SUCCESS_STATUSES | _FAILURE_STATUSES | _PENDING_STATUSES):
+    if _norm_status(order_status) not in (_SUCCESS_STATUSES | _FAILURE_STATUSES | _PENDING_STATUSES):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The payment status could not be confirmed. Please try again.",
@@ -1150,13 +1420,17 @@ async def handle_webhook(
             return {"status": "ok", "duplicate": True}
 
     try:
-        if order_status in _SUCCESS_STATUSES:
+        if _norm_status(order_status) in _SUCCESS_STATUSES:
             valid_tracking_id, _amt, _ = _validate_success_fields(row, s2s)
             notes = _trusted_metadata(row)
+            was_success = row.status == "SUCCESS"
             _confirm_and_activate(db, row, valid_tracking_id, notes)
             event.processing_status = "COMPLETED"
-        elif order_status in _FAILURE_STATUSES:
-            _mark_failed_if_initiated(db, row)
+            db.flush()
+            db.refresh(row)
+            await _maybe_auto_confirm(row, was_success)
+        elif _norm_status(order_status) in _FAILURE_STATUSES:
+            _handle_failure_status(db, row, order_status)
             event.processing_status = "COMPLETED"
         else:
             event.processing_status = "COMPLETED"
@@ -1172,3 +1446,76 @@ async def handle_webhook(
     event.processed_at = _now()
     db.flush()
     return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation: settle INITIATED payments whose browser return never arrived
+# ---------------------------------------------------------------------------
+
+RECONCILE_MIN_AGE_MINUTES = 15
+# CCAvenue auto-cancels unconfirmed orders after 5 days; older rows are left
+# for manual review rather than polled forever.
+RECONCILE_MAX_AGE_DAYS = 5
+RECONCILE_BATCH_LIMIT = 100
+
+
+async def reconcile_initiated_payments(db: Session, *, limit: int = RECONCILE_BATCH_LIMIT) -> dict:
+    """Re-check INITIATED CCAvenue payments aged 15 minutes .. 5 days via
+    orderStatusTracker and apply the same activation/failure rules as the
+    browser return (``_check_and_apply``). Idempotent: rows are locked FOR
+    UPDATE and only INITIATED rows change. Commits after each payment so one
+    failure never undoes another and row locks are not held across HTTP calls.
+
+    Logs only (payment id, order id, outcome); returns counts.
+    """
+    counts = {"checked": 0, "success": 0, "failed": 0, "pending": 0, "errors": 0}
+    if demo_payment_enabled() or not configured():
+        log.info("CCAvenue reconciliation skipped: gateway not configured")
+        return counts
+
+    # Age window computed by the database against its own clock, the same
+    # clock that filled created_at (server_default CURRENT_TIMESTAMP).
+    newest = func.timestampadd(literal_column("MINUTE"), -RECONCILE_MIN_AGE_MINUTES, func.now())
+    oldest = func.timestampadd(literal_column("DAY"), -RECONCILE_MAX_AGE_DAYS, func.now())
+    rows = (
+        db.query(Payment)
+        .filter(
+            Payment.provider == PROVIDER,
+            Payment.status == "INITIATED",
+            Payment.provider_order_id.isnot(None),
+            Payment.created_at <= newest,
+            Payment.created_at >= oldest,
+        )
+        .order_by(Payment.created_at.asc(), Payment.id.asc())
+        .limit(max(1, min(int(limit), RECONCILE_BATCH_LIMIT)))
+        .all()
+    )
+    for row in rows:
+        counts["checked"] += 1
+        payment_id, order_id = row.id, row.provider_order_id
+        try:
+            row, outcome = await _check_and_apply(db, row)
+            db.commit()
+            counts[outcome] += 1
+            log.info(
+                "CCAvenue reconcile: payment_id=%s order_id=%s outcome=%s status=%s",
+                payment_id, order_id, outcome, row.status,
+            )
+        except HTTPException as exc:
+            db.rollback()
+            counts["errors"] += 1
+            log.warning(
+                "CCAvenue reconcile: payment_id=%s order_id=%s left INITIATED (http=%s)",
+                payment_id, order_id, exc.status_code,
+            )
+        except Exception as exc:  # one bad row must not stop the batch
+            db.rollback()
+            counts["errors"] += 1
+            log.error(
+                "CCAvenue reconcile: payment_id=%s order_id=%s unexpected %s",
+                payment_id, order_id, type(exc).__name__,
+            )
+    if counts["checked"]:
+        log.info("CCAvenue reconcile batch done: %s", counts)
+    return counts
+

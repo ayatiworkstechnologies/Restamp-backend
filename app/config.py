@@ -461,6 +461,18 @@ class Settings:
     CCAVENUE_RETURN_ALLOWLIST: str = _get("CCAVENUE_RETURN_ALLOWLIST", "").strip()
     CCAVENUE_DEFAULT_RETURN_URL: str = _get("CCAVENUE_DEFAULT_RETURN_URL", "").strip()
     CCAVENUE_WEBHOOK_RPM_PER_IP: int = _get_int("CCAVENUE_WEBHOOK_RPM_PER_IP", 60)
+    # Browser return (redirect_url / cancel_url) limit, separate from the
+    # webhook limit: customers behind carrier-grade NAT share one IP, and a
+    # paying customer must never be bounced off a raw 429 page. When exceeded,
+    # the callback still redirects (marked pending) but skips the S2S call.
+    CCAVENUE_CALLBACK_RPM_PER_IP: int = _get_int("CCAVENUE_CALLBACK_RPM_PER_IP", 600)
+    # Call CCAvenue confirmOrder after a verified Success. OFF by default and
+    # only the exact value "1" enables it: pending confirmation from CCAvenue
+    # whether this merchant account auto-confirms (unconfirmed orders are
+    # auto-cancelled after 5 days).
+    CCAVENUE_AUTO_CONFIRM: bool = _get("CCAVENUE_AUTO_CONFIRM", "0") == "1"
+    # Background re-check of INITIATED CCAvenue payments (15 min .. 5 days old).
+    CCAVENUE_RECONCILE_INTERVAL_SECONDS: int = _get_int("CCAVENUE_RECONCILE_INTERVAL_SECONDS", 600)
 
 
 settings = Settings()
