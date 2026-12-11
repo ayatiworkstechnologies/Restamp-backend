@@ -54,6 +54,7 @@ def _create_verified_listing(c, session, owner_headers, pin: str, photo_count: i
                 media_type="IMAGE",
                 category="Living Room",
                 order_index=idx,
+                moderation_status="APPROVED",
             )
         )
     session.flush()

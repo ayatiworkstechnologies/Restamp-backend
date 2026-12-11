@@ -294,7 +294,7 @@ def test_invalid_token_is_not_downgraded_to_guest(client):
     assert r.status_code == 401
 
 
-def test_dealer_in_plan_receives_location_out_of_plan_keeps_402(client):
+def test_dealer_in_plan_receives_location_out_of_plan_withholds_location_and_contact(client):
     c, session = client
     lid = _pinned_listing(session)
     other = _pinned_listing(session)  # different postcode, outside the trial area
@@ -302,14 +302,21 @@ def test_dealer_in_plan_receives_location_out_of_plan_keeps_402(client):
     r = c.get(f"/broker/listings/{lid}", headers=h)
     assert r.status_code == 200, r.text
     assert tuple(r.json()[k] for k in LOC_KEYS) == (LAT, LNG, PLACE_ID, FORMATTED)
+    assert r.json()["contact_accessible"] is True
     r = c.get(f"/broker/listings/{other}", headers=h)
-    assert r.status_code == 402
-    assert r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN"
+    assert r.status_code == 200
+    assert all(r.json()[k] is None for k in LOC_KEYS)
+    assert r.json()["contact_accessible"] is False
+    assert r.json()["contact_access_reason"] == "AREA_NOT_PURCHASED"
     assert str(LAT) not in r.text
+    # Contact reveal outside purchased/trial area is refused with 402 AREA_NOT_PURCHASED.
+    cr = c.post(f"/broker/listings/{other}/contact", headers=h)
+    assert cr.status_code == 402 and cr.json()["detail"]["code"] == "AREA_NOT_PURCHASED"
     # Public buyer detail used by the same agent: the listing stays readable,
     # but the pin is withheld outside the plan area and given inside it.
     r = c.get(f"/buyer/listings/{other}", headers=h)
     assert r.status_code == 200 and all(r.json()[k] is None for k in LOC_KEYS)
+    assert r.json()["contact_accessible"] is False
     r = c.get(f"/buyer/listings/{lid}", headers=h)
     assert r.status_code == 200 and r.json()["latitude"] == LAT
 

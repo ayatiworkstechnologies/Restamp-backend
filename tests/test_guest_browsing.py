@@ -219,7 +219,7 @@ def test_enquiry_403_means_wrong_role(client):
     c.post("/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker))
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(broker))
-    assert r.status_code == 402 and r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN", r.text
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED", r.text
     # Switching back to BUYER restores access (self-serve preserved): the
     # role gate now passes. `lid` is this account's OWN listing, so the
     # request reaches the self-enquiry rule (422, added in the 2026-10-30

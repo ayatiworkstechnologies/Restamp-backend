@@ -223,7 +223,7 @@ def test_visit_authorization_is_unchanged(client):
     other, _, _ = _listing(session, "Other Area Owner")
     ha, agent_id = _agent_for(c, session, other)
     r = c.post("/buyer/visits", json={"property_listing_id": lid, "scheduled_at": FUTURE}, headers=ha)
-    assert r.status_code == 402 and r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN"
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED"
     assert not session.execute(text("SELECT COUNT(*) FROM property_visits WHERE buyer_user_id=:u"),
                                {"u": agent_id}).scalar()
 

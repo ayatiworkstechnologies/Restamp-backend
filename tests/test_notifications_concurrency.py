@@ -290,16 +290,24 @@ def test_real_lock_wait_timeout_is_reraised_and_business_change_not_committed(wo
 
 def test_real_worker_entry_point_notifies_owner_exactly_once(world):
     from app.worker import run_worker_once
+    from app.services import admin as admin_svc, users_roles
 
     w = world
     past = _now() - timedelta(minutes=5)
     with engine.begin() as conn:
         conn.execute(text("UPDATE property_listings SET verification_status='PENDING', submitted_at=:t "
                           "WHERE id=:l"), {"t": past, "l": w["listing"]})
-    assert run_worker_once() >= 1  # the worker's own SessionLocal + commit
+    # Worker never auto-verifies.
+    assert run_worker_once() == 0
+    assert _fresh("SELECT verification_status FROM property_listings WHERE id=:l",
+                  l=w["listing"])[0][0] == "PENDING"
+    # Manual admin approval notifies the owner once (repeat is idempotent).
+    with SessionLocal() as s:
+        users_roles.grant_admin(s, w["buyer"], "SUPER_ADMIN")
+        admin_svc.decide_listing(s, w["buyer"], w["listing"], "VERIFIED")
+        admin_svc.decide_listing(s, w["buyer"], w["listing"], "VERIFIED")
+        s.commit()
     assert _fresh("SELECT verification_status FROM property_listings WHERE id=:l",
                   l=w["listing"])[0][0] == "VERIFIED"
     rows = _fresh("SELECT type, audience, property_listing_id FROM notifications WHERE user_id=:u", u=w["owner"])
     assert [tuple(r) for r in rows] == [("LISTING_VERIFIED", "OWNER", w["listing"])]
-    assert run_worker_once() == 0  # nothing due any more
-    assert len(_fresh("SELECT id FROM notifications WHERE user_id=:u", u=w["owner"])) == 1

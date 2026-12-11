@@ -878,12 +878,11 @@ def subscribe_simulated(
     duration_days: int | None = None,
     area_ids=None,
 ) -> dict:
-    """Activate an agent plan for the chosen PIN-code groups. PAYMENT IS SIMULATED.
-    Development environments only: refused (403) in production/staging."""
-    from .buyer_plans import require_simulated_purchase_allowed
-    from . import agent_pricing
-
-    require_simulated_purchase_allowed()
+    """Permanently removed: simulated Agent plan purchases are disabled."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Simulated payments have been permanently removed. Pay via CCAvenue checkout.",
+    )
     plan = resolve_pin_plan(key, duration_days)
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -964,100 +963,11 @@ def bypass_purchase_pins(
     idempotency_key: str | None = None,
     area_ids=None,
 ) -> dict:
-    """TEMPORARY payment bypass for Dealer per-PIN plans (no gateway).
-    Buys PIN-code groups (``group_ids``); ``area_ids`` are deprecated (410 Gone).
-
-    The same server rules as a real checkout + verify, minus the money:
-    - only while config.payment_bypass_enabled() (never in production);
-    - the caller's CURRENT role must be BROKER (a Buyer/Owner session is
-      refused with 403, like the other poster-plan bypasses);
-    - 30/60-day plan resolved server-side; every group id must be an active
-      Agent Location Master group (422 otherwise); groups already active for
-      this dealer are refused with 409 (checked under the user row lock, so a
-      different idempotency key can never create a second active row);
-    - the price comes from the admin PIN pricing (agent_pricing), never the
-      client; the payment row is provider BYPASS, status INITIATED (never
-      SUCCESS: bypass purchases are not counted as paid);
-    - a replay with the same idempotency key returns the original purchase
-      (already_active=True) and writes nothing.
-    Flushes; the caller commits.
-    """
-    from . import agent_pricing
-    from . import subscriptions as sub_svc
-
-    # Deprecated area payloads (alone or mixed with group_ids) are refused
-    # first, so neither an idempotent replay nor a partial PIN purchase can
-    # slip through a request that still carries area_ids.
-    if area_ids:
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
-        )
-    provider, source = sub_svc.resolve_demo_or_bypass_mode(db, user_id)
-    if duration_days not in (30, 60):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="duration_days must be 30 or 60")
-    plan = resolve_pin_plan(f"RESTAMP_AGENT_PIN_{duration_days}", duration_days)
-    if plan is None or plan.code not in PIN_PLAN_CODES:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    db.query(User.id).filter(User.id == user_id).with_for_update().one()
-
-    scoped_key = sub_svc._scoped_bypass_key(user_id, idempotency_key)
-    if scoped_key is not None:
-        prev = (
-            db.query(Payment)
-            .filter(Payment.user_id == user_id, Payment.idempotency_key == scoped_key)
-            .first()
-        )
-        if prev is not None:
-            prev_sub = db.query(Subscription).filter(Subscription.payment_id == prev.id).first()
-            if prev_sub is not None:
-                return _pin_purchase_result(db, user_id, prev, prev_sub, already_active=True)
-
-    if users_roles.get_current_role(db, user_id) != "BROKER":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="BROKER role required")
-
-    groups = _resolve_pin_groups_strict(db, group_ids)
-    ensure_pin_groups_purchasable(db, user_id, groups)
-    pin_count = len(groups)
-    unit_p, total_p = agent_pricing.calculate_total(db, plan.duration_days, pin_count)
-    postcode_ids = _materialize(db, groups)
-    now_p = _now()
-    demo_pay, demo_order = (
-        sub_svc.generate_demo_payment_ref() if provider == sub_svc.DEMO_PROVIDER else (None, None)
+    """Permanently removed: Dealer PIN bypass is disabled. Pay via CCAvenue checkout."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Dealer PIN bypass has been permanently removed. Pay via CCAvenue checkout.",
     )
-    pay_p = Payment(
-        user_id=user_id, provider=provider, provider_payment_id=demo_pay, provider_order_id=demo_order,
-        amount_paise=total_p, currency="INR", status="INITIATED", plan_id=_plan_row(db, plan).id,
-        idempotency_key=scoped_key or uuid.uuid4().hex,
-    )
-    db.add(pay_p)
-    db.flush()
-    _activate(
-        db,
-        user_id,
-        plan,
-        postcode_ids,
-        pay_p.id,
-        now_p,
-        duration_days=plan.duration_days,
-        pin_count=pin_count,
-        unit_price_paise=unit_p,
-        total_price_paise=total_p,
-        source=source,
-        pin_groups=groups,
-    )
-    sub_p = db.query(Subscription).filter(Subscription.payment_id == pay_p.id).one()
-    from . import email as email_svc
-
-    email_svc.enqueue_transactional(
-        db,
-        user_id=user_id,
-        template="SUBSCRIPTION_CONFIRMED",
-        dedupe_key=f"sub:{sub_p.id}:confirmed",
-        message=f"Your RESTAMP Dealer plan ({plan.name}) for {pin_count} PIN code(s) is now active.",
-        target_kind="ACCOUNT",
-    )
-    return _pin_purchase_result(db, user_id, pay_p, sub_p, already_active=False)
 
 
 def _pin_purchase_result(db: Session, user_id: int, payment, sub, *, already_active: bool) -> dict:
@@ -1623,26 +1533,30 @@ def start_trial(
 
 
 def ensure_listing_in_plan(db: Session, user_id: int, listing_id: int) -> None:
-    """Agents may act only on listings inside their covered areas (free trial:
-    one area; paid plans: their localities). Raises 402 AGENT_AREA_NOT_IN_PLAN
-    otherwise. A missing listing is left to the caller's own 404."""
+    """Verify the dealer/agent has an active purchased PIN-group/area entitlement
+    for the listing's postcode. Raises 402 AREA_NOT_PURCHASED otherwise.
+    A missing listing is left to the caller's own 404."""
     row = (
-        db.query(PhysicalProperty.postcode_id)
+        db.query(PhysicalProperty.postcode_id, Postcode.pincode)
         .join(PropertyListing, PropertyListing.physical_property_id == PhysicalProperty.id)
+        .join(Postcode, Postcode.id == PhysicalProperty.postcode_id)
         .filter(PropertyListing.id == listing_id)
         .first()
     )
     if row is None:
         return
-    if int(row[0]) in set(broker_svc.area_postcode_ids(db, user_id)):
+    postcode_id, pincode = int(row[0]), row[1]
+    if postcode_id in set(broker_svc.area_postcode_ids(db, user_id)):
         return
     active = _active(db, user_id)
-    trial = active is None or active[1].code == TRIAL.code
     raise HTTPException(
         status_code=status.HTTP_402_PAYMENT_REQUIRED,
         detail={
-            "code": AREA_REQUIRED_CODE,
-            "message": TRIAL_AREA_MESSAGE if trial else PLAN_AREA_MESSAGE,
+            "code": "AREA_NOT_PURCHASED",
+            "legacy_code": AREA_REQUIRED_CODE,
+            "message": "Area Not Purchased",
+            "contact_accessible": False,
+            "pincode": pincode,
             "has_plan": active is not None,
             "is_trial": bool(active is not None and active[1].code == TRIAL.code),
         },

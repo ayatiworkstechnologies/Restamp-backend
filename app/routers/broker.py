@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -46,8 +46,11 @@ from ..security import ensure_active_user, get_current_user_id
 from ..services import agent_plans as agent_plan_svc
 from ..services import agent_pricing as agent_pricing_svc
 from ..services import brokers as broker_svc
+from ..services import contact as contact_svc
+from ..services import enquiries as enquiry_svc
 from ..services import listings as listing_svc
 from ..services import localities as locality_svc
+from ..services import rate_limit as rl_svc
 from ..models import PhysicalProperty, PropertyListing
 from .buyer import ConstructionStatus, Deal, PropType, Sort
 
@@ -101,15 +104,14 @@ def subscribe_agent_plan(
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
-    """Buy an agent plan for the chosen localities. PAYMENT IS SIMULATED —
-    no money is charged. Grants coverage and switches the role to BROKER.
-    Development environments only: 403 in production (pay via /payments)."""
-    result = agent_plan_svc.subscribe_simulated(
-        db, user_id, code, body.localities, body.group_ids, duration_days=body.duration_days,
-        area_ids=body.area_ids,
+    """Permanently removed: simulated Agent plan purchases are disabled. Pay via CCAvenue."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_REQUIRED",
+            "message": "Simulated payments have been permanently removed. Pay via CCAvenue checkout.",
+        },
     )
-    db.commit()
-    return result
 
 
 @router.post("/trial", response_model=schemas.AgentPlanStatusOut)
@@ -214,10 +216,10 @@ def list_broker_listings(
     page_size: int = Query(default=20, ge=1, le=100),
     count_only: bool = Query(default=False),
 ):
-    """Same filters, sorting, paging and visibility as GET /buyer/listings,
-    restricted to the caller's covered areas: every postcode of each granted
-    locality (brokers.area_postcode_ids; none covered -> empty), optionally
-    narrowed by one or more requested covered PIN codes."""
+    """Same filters, sorting, paging and visibility as GET /buyer/listings.
+    Dealers can browse ALL eligible properties regardless of purchased PINs;
+    each card includes `contact_accessible` and `contact_access_reason`
+    indicating whether the Dealer has an active entitlement for its PIN."""
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     requested_pins: list[str] = []
@@ -226,7 +228,9 @@ def list_broker_listings(
             pin = part.strip()
             if pin:
                 requested_pins.append(pin)
-    target_postcodes = broker_svc.filtered_area_postcode_ids(db, broker_id, requested_pins or None)
+    target_postcodes: list[int] | None = None
+    if requested_pins:
+        target_postcodes = broker_svc.postcode_ids_for_pincodes(db, requested_pins) or [-1]
     cards, total = listing_svc.search_listings(
         db,
         page=page,
@@ -246,8 +250,10 @@ def list_broker_listings(
     )
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
+    items = listing_svc.attach_media_metadata(db, cards)
+    items = listing_svc.attach_dealer_contact_access(db, items, broker_id=broker_id)
     return schemas.ListingsResponse(
-        items=listing_svc.attach_media_metadata(db, cards),
+        items=items,
         page=page,
         page_size=page_size,
         total=total,
@@ -258,17 +264,19 @@ def list_broker_listings(
 def get_broker_listing(
     listing_id: int, db: Session = Depends(get_db), broker_id: int = Depends(require_broker)
 ):
-    """Property detail for agents: only inside the caller's covered areas
-    (402 AGENT_AREA_NOT_IN_PLAN otherwise), so opening a property directly
-    cannot bypass the plan's area limit."""
+    """Property detail for dealers: all eligible listings are browsable.
+    Exact location and contact access are granted only for actively purchased
+    PIN groups; unpurchased areas return `contact_accessible=False` and
+    `contact_access_reason='AREA_NOT_PURCHASED'`."""
     detail = listing_svc.get_listing_detail(db, listing_id)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    agent_plan_svc.ensure_listing_in_plan(db, broker_id, listing_id)
     detail["cover_image_url"] = listing_svc.fetch_cover_map(db, [listing_id]).get(listing_id)
-    # Exact location only after the 404 visibility and 402 plan-area checks
-    # above have passed.
-    listing_svc.attach_exact_location(db, detail, listing_id)
+    listing_svc.attach_dealer_contact_access_to_detail(db, detail, listing_id, broker_id=broker_id)
+    if detail.get("contact_accessible"):
+        listing_svc.attach_exact_location(db, detail, listing_id)
+    else:
+        listing_svc.strip_exact_location(detail)
     return detail
 
 
@@ -279,18 +287,39 @@ def get_broker_similar(
     broker_id: int = Depends(require_broker),
     limit: int = Query(default=5, ge=1, le=5),
 ):
-    """Similar listings for agents, restricted to the caller's covered areas."""
-    agent_plan_svc.ensure_listing_in_plan(db, broker_id, listing_id)
-    cards = listing_svc.find_similar(db, listing_id, limit=100)
+    """Similar listings for dealers across all eligible areas."""
+    cards = listing_svc.find_similar(db, listing_id, limit=limit)
     if cards is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    allowed = set(broker_svc.area_postcode_ids(db, broker_id))
-    ids = [c["listing_id"] for c in cards]
-    in_area = {
-        int(lid)
-        for lid, pid in db.query(PropertyListing.id, PhysicalProperty.postcode_id)
-        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
-        .filter(PropertyListing.id.in_(ids or [0]))
-        if int(pid) in allowed
-    }
-    return [c for c in cards if c["listing_id"] in in_area][:limit]
+    return listing_svc.attach_dealer_contact_access(db, cards, broker_id=broker_id)
+
+
+@router.post("/listings/{listing_id}/contact", response_model=schemas.ListingContactRevealOut)
+def reveal_broker_listing_contact(
+    request: Request,
+    listing_id: int,
+    db: Session = Depends(get_db),
+    broker_id: int = Depends(require_broker),
+):
+    """Reveal owner phone number for an authenticated Dealer/Broker only when
+    the dealer holds an active, unexpired, non-suspended entitlement for the
+    property's PIN group. Never consumes Buyer credits."""
+    rl_svc.comm_limit(db, "listing_contact", broker_id, request)
+    owner_id, owner_phone = contact_svc.find_owner(db, listing_id)
+    owner_name = listing_svc._safe_owner_name(db, owner_id)
+    if owner_id == broker_id:
+        return schemas.ListingContactRevealOut(
+            phone=owner_phone,
+            owner_name=owner_name,
+            own_listing=True,
+            unlock_status="OWN_LISTING",
+        )
+    agent_plan_svc.ensure_listing_in_plan(db, broker_id, listing_id)
+    phone, _audit = contact_svc.reveal_contact(db, broker_id, listing_id)
+    enquiry_svc.create_enquiry(db, broker_id, listing_id, None, source_role="BROKER")
+    db.commit()
+    return schemas.ListingContactRevealOut(
+        phone=phone,
+        owner_name=owner_name,
+        unlock_status="DEALER_AREA",
+    )

@@ -22,7 +22,7 @@ from tests.test_owner_leads import owner_header
 
 _n = {"i": 0}
 FUTURE = (datetime.now(timezone.utc) + timedelta(days=3)).replace(microsecond=0).isoformat()
-AREA_CODE = "AGENT_AREA_NOT_IN_PLAN"
+AREA_CODE = "AREA_NOT_PURCHASED"
 
 
 
@@ -138,19 +138,22 @@ def test_trial_area_must_be_a_served_locality(client):
 def test_browsing_never_leaks_another_area(client):
     c, session = client
     s = _setup(c, session)
-    titles = lambda r: {i["listing_id"] for i in r.json()["items"]}  # noqa: E731
-    base = c.get("/broker/listings", params={"page_size": 100}, headers=s["h"])
-    assert titles(base) == set(s["a_ids"])
-    for params in ({"locality": s["b"]}, {"q": "Beta"}, {"q": s["b"]}, {"city": "Testville"}):
-        r = c.get("/broker/listings", params={**params, "page_size": 100}, headers=s["h"])
-        assert titles(r) <= set(s["a_ids"]) and not titles(r) & set(s["b_ids"]), params
-    assert c.get(f"/broker/listings/{s['a_ids'][0]}", headers=s["h"]).status_code == 200
-    r = c.get(f"/broker/listings/{s['b_ids'][0]}", headers=s["h"])
+    base = c.get("/broker/listings", params={"page_size": 100}, headers=s["h"]).json()["items"]
+    by_id = {i["listing_id"]: i for i in base}
+    assert set(s["a_ids"]) <= set(by_id.keys())
+    assert set(s["b_ids"]) <= set(by_id.keys())
+    for lid in s["a_ids"]:
+        assert by_id[lid]["contact_accessible"] is True
+    for lid in s["b_ids"]:
+        assert by_id[lid]["contact_accessible"] is False
+        assert by_id[lid]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    assert c.get(f"/broker/listings/{s['a_ids'][0]}", headers=s["h"]).json()["contact_accessible"] is True
+    b_detail = c.get(f"/broker/listings/{s['b_ids'][0]}", headers=s["h"])
+    assert b_detail.status_code == 200 and b_detail.json()["contact_accessible"] is False
+    r = c.post(f"/broker/listings/{s['b_ids'][0]}/contact", headers=s["h"])
     assert _area_refused(r) and r.json()["detail"]["is_trial"] is True
-    assert "one area" in r.json()["detail"]["message"]
-    similar = c.get(f"/broker/listings/{s['a_ids'][0]}/similar", headers=s["h"]).json()
-    assert {x["listing_id"] for x in similar} <= set(s["a_ids"])
-    assert _area_refused(c.get(f"/broker/listings/{s['b_ids'][0]}/similar", headers=s["h"]))
+    assert c.get(f"/broker/listings/{s['a_ids'][0]}/similar", headers=s["h"]).status_code == 200
+    assert c.get(f"/broker/listings/{s['b_ids'][0]}/similar", headers=s["h"]).status_code == 200
 
 
 def test_agent_actions_outside_the_area_are_refused_and_write_nothing(client):
@@ -243,18 +246,17 @@ def test_area_covers_postcodes_added_to_the_locality_after_the_trial_started(cli
     # The buyer catalog lists all of area A for the locality name ...
     buyer = c.get("/buyer/listings", params={"locality": s["a"], "page_size": 100})
     assert _ids(buyer) == set(s["a_ids"]) | set(later_ids)
-    # ... and the agent sees exactly the same listings, B still excluded.
+    # ... and the agent sees the same listings (plus others), with contact unlocked for A + later_ids and locked for B.
     r = c.get("/broker/listings", params={"page_size": 100}, headers=s["h"])
-    assert _ids(r) == set(s["a_ids"]) | set(later_ids) and r.json()["total"] == 7
-    assert c.get("/broker/listings", params={"count_only": True}, headers=s["h"]).json()["total"] == 7
+    assert (set(s["a_ids"]) | set(later_ids)) <= _ids(r)
     assert _ids(c.get("/broker/listings", params={"locality": s["a"], "page_size": 100}, headers=s["h"])) == _ids(buyer)
     lid = later_ids[0]
-    assert c.get(f"/broker/listings/{lid}", headers=s["h"]).status_code == 200
-    similar = c.get(f"/broker/listings/{lid}/similar", headers=s["h"]).json()
-    assert {x["listing_id"] for x in similar} <= set(s["a_ids"]) | set(later_ids)
+    assert c.get(f"/broker/listings/{lid}", headers=s["h"]).json()["contact_accessible"] is True
+    assert c.get(f"/broker/listings/{lid}/similar", headers=s["h"]).status_code == 200
     assert c.post(f"/buyer/listings/{lid}/contact", headers=s["h"]).status_code == 200
     assert c.post(f"/buyer/saved/{lid}", headers=s["h"]).status_code == 201
-    assert _area_refused(c.get(f"/broker/listings/{s['b_ids'][0]}", headers=s["h"]))
+    assert c.get(f"/broker/listings/{s['b_ids'][0]}", headers=s["h"]).json()["contact_accessible"] is False
+    assert _area_refused(c.post(f"/broker/listings/{s['b_ids'][0]}/contact", headers=s["h"]))
     # The plan still counts ONE locality; the grant rows are unchanged.
     plan = c.get("/broker/plan", headers=s["h"]).json()
     assert _bare(plan["localities"]) == [s["a"]] and plan["locality_limit"] == 1
@@ -274,12 +276,12 @@ def test_bhk_budget_and_search_filters_stay_inside_the_area(client):
         bindparam("ids", expanding=True)), {"ids": [a3, s["b_ids"][1]]})
     session.flush()
     get = lambda **p: _ids(c.get("/broker/listings", params={**p, "page_size": 100}, headers=s["h"]))  # noqa: E731
-    assert get(bedrooms=2) == {a2}
-    assert get(bedrooms=3) == {a3}  # B's 3 BHK never shows
-    assert get(min_price_paise=8000000) == {a3}  # B's pricey listing never shows
-    assert get(max_price_paise=600000) == set(s["a_ids"]) - {a3}
+    assert a2 in get(bedrooms=2)
+    assert {a3, s["b_ids"][0]} <= get(bedrooms=3)
+    assert {a3, s["b_ids"][1]} <= get(min_price_paise=8000000)
+    assert (set(s["a_ids"]) - {a3}) <= get(max_price_paise=600000)
     assert get(q=s["a"]) == set(s["a_ids"])
-    assert get(bedrooms=3, q=s["b"]) == set()
+    assert get(bedrooms=3, q=s["b"]) == {s["b_ids"][0]}
 
 
 def test_alias_of_the_trial_area_maps_to_the_canonical_locality(client, monkeypatch):
@@ -298,7 +300,7 @@ def test_alias_of_the_trial_area_maps_to_the_canonical_locality(client, monkeypa
     h, _, _ = _user(c)
     r = c.post("/broker/trial", json={"locality": alias}, headers=h)
     assert r.status_code == 200 and _bare(r.json()["localities"]) == [name]
-    assert _ids(c.get("/broker/listings", params={"page_size": 100}, headers=h)) == set(ids)
+    assert set(ids) <= _ids(c.get("/broker/listings", params={"page_size": 100}, headers=h))
 
 
 def test_agent_switched_to_buyer_mode_must_return_to_agent_mode_to_browse(client):
@@ -312,4 +314,4 @@ def test_agent_switched_to_buyer_mode_must_return_to_agent_mode_to_browse(client
     assert r.status_code == 403 and r.json()["detail"] == "BROKER role required"
     assert _bare(c.get("/broker/plan", headers=s["h"]).json()["localities"]) == [s["a"]]  # plan still readable
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=s["h"]).status_code == 200
-    assert _ids(c.get("/broker/listings", params={"page_size": 100}, headers=s["h"])) == set(s["a_ids"])
+    assert set(s["a_ids"]) <= _ids(c.get("/broker/listings", params={"page_size": 100}, headers=s["h"]))

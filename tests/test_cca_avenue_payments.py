@@ -136,11 +136,11 @@ def test_ccavenue_endpoints_fail_closed_when_unconfigured(client):
     assert c.post("/payments/cca-avenue/webhook", data={"encResp": "abcd" * 8}).status_code == 503
 
 
-def test_ccavenue_blocked_when_demo_payment_enabled(client, ccavenue_cfg, monkeypatch):
+def test_ccavenue_not_blocked_even_if_demo_payment_env_set(client, ccavenue_cfg, monkeypatch):
     c, _ = client
     _, h = _user(c)
     monkeypatch.setattr(settings, "DEMO_PAYMENT_ENABLED", "1")
-    assert c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).status_code == 503
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).status_code == 200
 
 
 # ---------------------------------------------------------------------------

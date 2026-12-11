@@ -482,6 +482,8 @@ def _photo_out(media, replayed: bool = False) -> schemas.PhotoUploadOut:
         is_cover=media.order_index == 0,
         client_upload_id=media.client_upload_id,
         replayed=replayed,
+        moderation_status=getattr(media, "moderation_status", "PENDING") or "PENDING",
+        moderation_reason=getattr(media, "moderation_reason", None),
     )
 
 
@@ -645,14 +647,13 @@ def verify_listing(
     db: Session = Depends(get_db),
     owner_id: int = Depends(require_poster),
 ):
-    """Self-verification is NOT allowed (Phase 2 security fix).
+    """Self-verification is NOT allowed.
 
     Verification (PENDING -> VERIFIED) is a moderation decision: only an
     administrator with `properties.approve` may make it, through
-    POST /admin/listings/{id}/verify (audited), or the existing automatic
-    verification worker. This route is kept so existing clients get a clear,
-    stable refusal instead of a 404: authenticated posters always receive
-    403 ADMIN_VERIFICATION_REQUIRED and nothing is read or written.
+    POST /admin/listings/{id}/verify (audited). This route is kept so existing
+    clients get a clear, stable refusal instead of a 404: authenticated posters
+    always receive 403 ADMIN_VERIFICATION_REQUIRED and nothing is read or written.
     """
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -670,28 +671,17 @@ def reject_listing(
     db: Session = Depends(get_db),
     owner_id: int = Depends(require_poster),
 ):
-    """Explicitly reject a PENDING listing (PENDING -> REJECTED, audited).
-
-    Accepts an optional ``{"reason": ...}`` stored in the verification audit
-    row. Idempotent when already REJECTED. Returns 422 when VERIFIED.
-    Owner self-rejection is blocked (403): only an authorized administrator
-    can reject a property. Returns 404 when the listing does not belong
-    to the caller (cross-owner never an oracle).
+    """Owner self-rejection is NOT allowed: only an administrator with
+    `properties.reject` may reject a listing. Always refuses with 403
+    ADMIN_VERIFICATION_REQUIRED.
     """
-    from ..services.owner_listings import owner_owns_listing
-
-    # Block owner self-rejection: only an administrator can reject a property.
-    # This applies regardless of the listing's verification status.
-    if owner_owns_listing(db, owner_id, listing_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "ADMIN_VERIFICATION_REQUIRED",
-                "message": "Listings are verified by the RESTAMP team. Submit the listing for review instead.",
-            },
-        )
-    reason = body.reason if body is not None else None
-    return _run_verification_transition(db, owner_id, listing_id, "REJECTED", reason)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "code": "ADMIN_VERIFICATION_REQUIRED",
+            "message": "Listings are verified by the RESTAMP team. Submit the listing for review instead.",
+        },
+    )
 
 
 @router.post("/listings/{listing_id}/publish", response_model=schemas.OwnerListingOut)

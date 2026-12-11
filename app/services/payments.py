@@ -96,32 +96,13 @@ def _client() -> httpx.AsyncClient:
 
 
 def config_public(db: Session | None = None, user_id: int | None = None) -> dict:
-    """What the frontend needs to render checkout: provider name and the
-    PUBLIC key id. The key secret and webhook secret never leave the server."""
-    demo_active = demo_payment_enabled()
-    if demo_active:
-        allowed = (
-            db is not None
-            and user_id is not None
-            and sub_svc.is_demo_payment_user_allowed(db, user_id)
-        )
-        return {
-            "provider": "none",
-            "razorpay_key_id": None,
-            "bypass_enabled": allowed,
-            "demo_mode": True,
-        }
-    if configured():
-        return {
-            "provider": "razorpay",
-            "razorpay_key_id": settings.RAZORPAY_KEY_ID,
-            "bypass_enabled": payment_bypass_enabled(),
-            "demo_mode": False,
-        }
+    """Public checkout configuration: CCAvenue only (no bypass, demo, or Razorpay)."""
+    from . import cca_avenue as cca_avenue_svc
+
     return {
-        "provider": "none",
+        "provider": "ccavenue" if cca_avenue_svc.configured() else "none",
         "razorpay_key_id": None,
-        "bypass_enabled": payment_bypass_enabled(),
+        "bypass_enabled": False,
         "demo_mode": False,
     }
 
@@ -196,15 +177,11 @@ async def create_checkout(
     group_ids: list[int] | None = None, duration_days: int | None = None,
     area_ids: list[int] | None = None,
 ) -> dict:
-    """Create a Razorpay order for a plan and record the INITIATED payment.
-
-    The amount always comes from the server's plan constants or admin-configured
-    per-PIN pricing — the client never sends an amount. For agent plans the
-    locality choice is validated server-side at checkout and recorded in the
-    ORDER notes (the webhook path later re-validates the same selection). If
-    the gateway call fails, nothing is written: the insert rolls back with
-    the raised error.
-    """
+    """Retired Razorpay checkout. Only CCAvenue checkout is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Razorpay checkout has been retired. Use CCAvenue checkout.",
+    )
     _require_configured()
     plan, plan_row, kind = _plan_and_kind(db, kind, code, duration_days=duration_days)
     if kind == "owner":
@@ -491,12 +468,11 @@ async def verify(
     razorpay_payment_id: str,
     razorpay_signature: str,
 ) -> dict:
-    """Verify a checkout payment and activate the plan.
-
-    Signature first (cheap, unforgeable), then the server-to-server order
-    fetch for the amount. A bad signature raises 400 and leaves the payment
-    INITIATED — a later signed webhook can still confirm it; nothing is
-    guessed from the client's data alone."""
+    """Retired Razorpay verification. Only CCAvenue verification is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Razorpay verification has been retired. Use CCAvenue verification.",
+    )
     _require_configured()
     row = (
         db.query(Payment)
@@ -523,10 +499,11 @@ async def verify(
 
 
 async def handle_webhook(db: Session, signature: str | None, body: bytes, event_id_header: str | None) -> dict:
-    """Process a signed Razorpay webhook. Public endpoint: the ONLY gate is
-    the HMAC of the raw body with the webhook secret (64 KB body cap in
-    main.py). Idempotent per provider event id; unknown orders are ignored
-    (Razorpay gets a 200 either way)."""
+    """Retired Razorpay webhook. Only CCAvenue webhook is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Razorpay webhook has been retired. Use CCAvenue webhook.",
+    )
     _require_configured()
     expected = hmac.new(settings.RAZORPAY_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
     if not signature or not hmac.compare_digest(expected, signature):

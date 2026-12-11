@@ -230,7 +230,10 @@ def fetch_cover_map(db: Session, listing_ids: list[int]) -> dict[int, str]:
         return {}
     rows = (
         db.query(PropertyMedia.property_listing_id, PropertyMedia.url)
-        .filter(PropertyMedia.property_listing_id.in_(listing_ids))
+        .filter(
+            PropertyMedia.property_listing_id.in_(listing_ids),
+            PropertyMedia.moderation_status == "APPROVED",
+        )
         .order_by(PropertyMedia.order_index, PropertyMedia.id)
         .all()
     )
@@ -249,7 +252,10 @@ def fetch_photo_count_map(db: Session, listing_ids: list[int]) -> dict[int, int]
         return {}
     rows = (
         db.query(PropertyMedia.property_listing_id, PropertyMedia.url)
-        .filter(PropertyMedia.property_listing_id.in_(listing_ids))
+        .filter(
+            PropertyMedia.property_listing_id.in_(listing_ids),
+            PropertyMedia.moderation_status == "APPROVED",
+        )
         .all()
     )
     counts: dict[int, int] = {}
@@ -279,6 +285,52 @@ def attach_media_metadata(db: Session, cards: list[dict]) -> list[dict]:
         return cards
     ids = [c["listing_id"] for c in cards]
     return attach_covers(cards, fetch_cover_map(db, ids), fetch_photo_count_map(db, ids))
+
+
+def attach_dealer_contact_access(
+    db: Session, cards: list[dict], *, broker_id: int | None
+) -> list[dict]:
+    """Annotate cards with dealer PIN-group contact access without restricting visibility."""
+    if not cards or broker_id is None:
+        return cards
+    from . import brokers as broker_svc
+
+    allowed = set(broker_svc.area_postcode_ids(db, broker_id))
+    ids = [c["listing_id"] for c in cards]
+    postcode_by_listing = {
+        int(lid): int(pid)
+        for lid, pid in db.query(PropertyListing.id, PhysicalProperty.postcode_id)
+        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
+        .filter(PropertyListing.id.in_(ids))
+        .all()
+    }
+    for card in cards:
+        pid = postcode_by_listing.get(int(card["listing_id"]))
+        accessible = pid is not None and pid in allowed
+        card["contact_accessible"] = accessible
+        card["contact_access_reason"] = None if accessible else "AREA_NOT_PURCHASED"
+    return cards
+
+
+def attach_dealer_contact_access_to_detail(
+    db: Session, detail: dict, listing_id: int, *, broker_id: int | None
+) -> dict:
+    """Annotate listing detail with dealer PIN-group contact access."""
+    if broker_id is None:
+        return detail
+    from . import brokers as broker_svc
+
+    allowed = set(broker_svc.area_postcode_ids(db, broker_id))
+    row = (
+        db.query(PhysicalProperty.postcode_id)
+        .join(PropertyListing, PropertyListing.physical_property_id == PhysicalProperty.id)
+        .filter(PropertyListing.id == listing_id)
+        .first()
+    )
+    accessible = row is not None and int(row[0]) in allowed
+    detail["contact_accessible"] = accessible
+    detail["contact_access_reason"] = None if accessible else "AREA_NOT_PURCHASED"
+    return detail
 
 
 def apply_sort(q, sort: str):
@@ -378,7 +430,10 @@ def get_listing_detail(db: Session, listing_id: int) -> dict | None:
     (listing, *_rest) = row
     media_rows = (
         db.query(PropertyMedia.id, PropertyMedia.url, PropertyMedia.category, PropertyMedia.order_index)
-        .filter(PropertyMedia.property_listing_id == listing_id)
+        .filter(
+            PropertyMedia.property_listing_id == listing_id,
+            PropertyMedia.moderation_status == "APPROVED",
+        )
         .order_by(PropertyMedia.order_index, PropertyMedia.id)
         .all()
     )

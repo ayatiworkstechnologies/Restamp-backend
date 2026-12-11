@@ -95,8 +95,11 @@ def test_auto_verify_blocks_missing_photos_local_uris_and_missing_coords(client)
     )
     session.execute(text("UPDATE property_listings SET submitted_at='2000-01-01' WHERE id=:i"), {"i": good_lid})
     session.commit()
+    from tests.conftest import admin_verify
+
     res = owner_svc.transition_verification_automatic(session, good_lid)
-    assert res is not None and res.verification_status == "VERIFIED"
+    assert res is None
+    assert admin_verify(c, good_lid).status_code == 200
 
 
 def test_auto_verify_blocks_missing_local_disk_photo_in_local_mode(client, tmp_path, monkeypatch):

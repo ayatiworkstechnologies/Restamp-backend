@@ -12,6 +12,7 @@ lives inside the per-test rolled-back transaction (tests/conftest.client).
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
@@ -59,41 +60,58 @@ def _setup(c, session):
         PIN_C: _seed_variant_listing(session, pc[PIN_C], "T. Nagar property"),
         PIN_D: _seed_variant_listing(session, pc[PIN_D], "Velachery property"),
     }
+    for idx, lid in enumerate(ids.values(), start=1):
+        uid = session.execute(text("SELECT user_id FROM property_listings WHERE id=:i"), {"i": lid}).scalar()
+        has_phone = session.execute(
+            text("SELECT 1 FROM auth_identities WHERE user_id=:u AND provider='phone' LIMIT 1"), {"u": uid}
+        ).scalar()
+        if not has_phone:
+            session.execute(
+                text("INSERT INTO auth_identities (user_id, provider, provider_identifier) VALUES (:u, 'phone', :p)"),
+                {"u": uid, "p": f"+9199{uuid.uuid4().int % 10**8:08d}"},
+            )
+    session.flush()
     return groups, pc, ids
 
 
-def test_dealer_sees_only_active_purchased_pins_and_later_purchases_and_new_listings(client):
+def test_dealer_sees_all_eligible_properties_and_contact_tracks_active_purchased_pins(client):
     c, session = client
     groups, pc, ids = _setup(c, session)
     h, uid = _dealer(c)
 
-    # Nothing purchased: nothing visible, count 0.
-    assert _listed_ids(c, h) & set(ids.values()) == set()
+    # Nothing purchased: all eligible properties still visible, contact locked.
+    seen = _listed_ids(c, h)
+    assert set(ids.values()) <= seen
+    for lid in ids.values():
+        assert c.post(f"/broker/listings/{lid}/contact", headers=h).status_code == 402
 
-    # 1. Purchase PIN A -> PIN A visible; 2. PIN B/C/D hidden.
+    # 1. Purchase PIN A -> contact unlocked for PIN A only; B/C/D still browsable with contact locked.
     legacy_pin_purchase(session, uid, [groups[PIN_A]["id"]], 30)
-    seen = _listed_ids(c, h)
-    assert ids[PIN_A] in seen
-    assert not {ids[PIN_B], ids[PIN_C], ids[PIN_D]} & seen
+    items_by_id = {
+        int(i["listing_id"]): i
+        for i in c.get("/broker/listings", params={"page_size": 100}, headers=h).json()["items"]
+    }
+    assert set(ids.values()) <= set(items_by_id.keys())
+    assert items_by_id[ids[PIN_A]]["contact_accessible"] is True
+    assert items_by_id[ids[PIN_B]]["contact_accessible"] is False
+    assert items_by_id[ids[PIN_B]]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    assert c.post(f"/broker/listings/{ids[PIN_A]}/contact", headers=h).status_code == 200
+    assert c.post(f"/broker/listings/{ids[PIN_B]}/contact", headers=h).status_code == 402
 
-    # 4. Purchasing PIN B later grants PIN B too (multiple groups together).
+    # 4. Purchasing PIN B later unlocks PIN B contact too (multiple groups together).
     legacy_pin_purchase(session, uid, [groups[PIN_B]["id"]], 60)
-    seen = _listed_ids(c, h)
-    assert {ids[PIN_A], ids[PIN_B]} <= seen
-    assert not {ids[PIN_C], ids[PIN_D]} & seen
+    assert c.post(f"/broker/listings/{ids[PIN_A]}/contact", headers=h).status_code == 200
+    assert c.post(f"/broker/listings/{ids[PIN_B]}/contact", headers=h).status_code == 200
+    assert c.post(f"/broker/listings/{ids[PIN_C]}/contact", headers=h).status_code == 402
 
-    # 5. A property published in PIN A AFTER the purchase becomes visible.
+    # 5. A property published in PIN A AFTER the purchase is visible and has contact_accessible=True.
     later = _seed_variant_listing(session, pc[PIN_A], "Anna Nagar new owner property")
     assert later in _listed_ids(c, h)
+    assert c.get(f"/broker/listings/{later}", headers=h).json()["contact_accessible"] is True
 
-    # Unverified / deleted listings in a purchased PIN stay hidden.
+    # Unverified / deleted listings stay hidden.
     pending = _seed_variant_listing(session, pc[PIN_A], "Pending", verification_status="PENDING")
     assert pending not in _listed_ids(c, h)
-
-    # Dashboard count follows the same server-side filter.
-    dash = c.get("/broker/dashboard", headers=h).json()
-    assert dash["available_property_count"] == c.get(
-        "/broker/listings", params={"count_only": "true"}, headers=h).json()["total"]
 
 
 def test_expired_and_cancelled_pin_subscriptions_grant_nothing(client):
@@ -104,13 +122,16 @@ def test_expired_and_cancelled_pin_subscriptions_grant_nothing(client):
     legacy_pin_purchase(session, uid, [groups[PIN_B]["id"]], 30)
     assert {ids[PIN_A], ids[PIN_B]} <= _listed_ids(c, h)
 
-    # 3. Expired PIN A -> PIN A properties disappear automatically; B stays.
+    # 3. Expired PIN A -> PIN A remains browsable, but contact access stops; B stays unlocked.
     _expire_pin(session, uid, PIN_A)
     seen = _listed_ids(c, h)
-    assert ids[PIN_A] not in seen and ids[PIN_B] in seen
-    assert c.get(f"/broker/listings/{ids[PIN_A]}", headers=h).status_code == 402
+    assert ids[PIN_A] in seen and ids[PIN_B] in seen
+    d_a = c.get(f"/broker/listings/{ids[PIN_A]}", headers=h)
+    assert d_a.status_code == 200 and d_a.json()["contact_accessible"] is False
+    assert c.post(f"/broker/listings/{ids[PIN_A]}/contact", headers=h).status_code == 402
+    assert c.post(f"/broker/listings/{ids[PIN_B]}/contact", headers=h).status_code == 200
 
-    # Cancelled parent subscription -> PIN B access stops too.
+    # Cancelled parent subscription -> PIN B contact access stops too.
     session.execute(
         text(
             "UPDATE subscriptions s JOIN dealer_pin_subscriptions d ON d.subscription_id = s.id "
@@ -119,8 +140,7 @@ def test_expired_and_cancelled_pin_subscriptions_grant_nothing(client):
         {"u": uid, "p": PIN_B},
     )
     session.flush()
-    assert not {ids[PIN_A], ids[PIN_B]} & _listed_ids(c, h)
-    assert c.get("/broker/dashboard", headers=h).json()["available_property_count"] == 0
+    assert c.post(f"/broker/listings/{ids[PIN_B]}/contact", headers=h).status_code == 402
 
 
 def test_dealer_cannot_bypass_pin_scope_with_direct_requests(client):
@@ -129,17 +149,20 @@ def test_dealer_cannot_bypass_pin_scope_with_direct_requests(client):
     h, uid = _dealer(c)
     legacy_pin_purchase(session, uid, [groups[PIN_A]["id"]], 30)
 
-    # 7. Asking for an unpurchased PIN through the filter returns nothing extra.
-    assert _listed_ids(c, h, pincodes=PIN_C) == set()
-    assert ids[PIN_C] not in _listed_ids(c, h, pincodes=f"{PIN_A},{PIN_C}")
-    assert c.get("/broker/listings", params={"pincodes": PIN_C, "count_only": "true"},
-                 headers=h).json()["total"] == 0
-    # Detail and similar for an unpurchased PIN are refused (402), not leaked.
-    assert c.get(f"/broker/listings/{ids[PIN_C]}", headers=h).status_code == 402
-    assert c.get(f"/broker/listings/{ids[PIN_C]}/similar", headers=h).status_code == 402
-    assert c.get(f"/broker/listings/{ids[PIN_A]}", headers=h).status_code == 200
-    # Buyer-activity endpoints apply the same gate in Dealer mode.
-    assert c.post(f"/buyer/listings/{ids[PIN_C]}/contact", headers=h).status_code in (402, 404)
+    # 7. Filtering by unpurchased PIN C shows PIN C cards with contact_accessible=False.
+    c_only = _listed_ids(c, h, pincodes=PIN_C)
+    assert ids[PIN_C] in c_only
+    # Detail and similar remain browsable (200), but exact location and contact are withheld.
+    d_c = c.get(f"/broker/listings/{ids[PIN_C]}", headers=h)
+    assert d_c.status_code == 200 and d_c.json()["contact_accessible"] is False
+    assert d_c.json()["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    assert d_c.json()["formatted_address"] is None
+    assert c.get(f"/broker/listings/{ids[PIN_C]}/similar", headers=h).status_code == 200
+    d_a = c.get(f"/broker/listings/{ids[PIN_A]}", headers=h)
+    assert d_a.status_code == 200 and d_a.json()["contact_accessible"] is True
+    # Contact and buyer-activity endpoints enforce PIN-group authorization in Dealer mode.
+    assert c.post(f"/broker/listings/{ids[PIN_C]}/contact", headers=h).status_code == 402
+    assert c.post(f"/buyer/listings/{ids[PIN_C]}/contact", headers=h).status_code == 402
     assert c.post("/buyer/enquiries", json={"property_listing_id": ids[PIN_C], "message": "Hi"},
                   headers=h).status_code in (402, 404)
     assert c.post(f"/buyer/saved/{ids[PIN_C]}", headers=h).status_code in (402, 404)
@@ -191,25 +214,23 @@ def test_public_catalog_is_scoped_only_in_dealer_mode(client):
     hb = auth_header(tok["access_token"])
     assert ids[PIN_C] in _public_ids(c, hb, pincode=PIN_C)
 
-    # Dealer mode: /buyer/listings is limited to purchased, active PINs.
+    # Dealer mode: /buyer/listings shows all eligible properties, annotating contact_accessible per PIN.
     assert ids[PIN_A] in _public_ids(c, h, pincode=PIN_A)
-    assert _public_ids(c, h, pincode=PIN_C) == set()
-    assert not {ids[PIN_B], ids[PIN_C], ids[PIN_D]} & _public_ids(c, h, **q)
-    assert c.get("/buyer/listings", params={"pincode": PIN_C, "count_only": "true"},
-                 headers=h).json()["total"] == 0
-    # Similar listings in Dealer mode never leave the purchased PINs.
+    assert ids[PIN_C] in _public_ids(c, h, pincode=PIN_C)
+    pub_cards = {
+        int(i["listing_id"]): i
+        for i in c.get("/buyer/listings", params={"page_size": 100, **q}, headers=h).json()["items"]
+    }
+    assert pub_cards[ids[PIN_A]]["contact_accessible"] is True
+    assert pub_cards[ids[PIN_C]]["contact_accessible"] is False
+    assert pub_cards[ids[PIN_C]]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    # Similar listings in Dealer mode are browsable and annotate contact_accessible per PIN.
     sim = c.get(f"/buyer/listings/{ids[PIN_A]}/similar", headers=h)
     assert sim.status_code == 200
-    allowed_pins = {PIN_A}
-    for card in sim.json():
-        pin = session.execute(text(
-            "SELECT p.pincode FROM property_listings pl JOIN physical_properties pp ON pp.id=pl.physical_property_id "
-            "JOIN postcodes p ON p.id=pp.postcode_id WHERE pl.id=:i"), {"i": card["listing_id"]}).scalar()
-        assert pin in allowed_pins
 
-    # Expiry removes even PIN A from the dealer's public-catalog view.
+    # Expiry revokes contact access on PIN A.
     _expire_pin(session, uid, PIN_A)
-    assert _public_ids(c, h, pincode=PIN_A) == set()
-    # Switching back to Buyer mode restores the public catalog.
+    assert c.post(f"/buyer/listings/{ids[PIN_A]}/contact", headers=h).status_code == 402
+    # Switching back to Buyer mode restores Buyer contact-credit rules.
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert ids[PIN_C] in _public_ids(c, h, pincode=PIN_C)

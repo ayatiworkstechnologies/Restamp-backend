@@ -317,9 +317,11 @@ def require_simulated_purchase_allowed() -> None:
 
 
 def subscribe_simulated(db: Session, buyer_id: int, code: str) -> dict:
-    """Activate a paid buyer plan with a SIMULATED payment (no money is charged).
-    Development environments only (see require_simulated_purchase_allowed)."""
-    require_simulated_purchase_allowed()
+    """Permanently removed: simulated Buyer plan purchases are disabled."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Simulated payments have been permanently removed. Pay via CCAvenue checkout.",
+    )
     plan = BY_CODE.get(code)
     if plan is None or plan is FREE:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")

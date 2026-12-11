@@ -653,10 +653,28 @@ def _resolve_amenity_ids(db: Session, names: list[str] | None, kind: str) -> lis
     return ids
 
 
+def _reject_cross_listing_media_urls(
+    db: Session,
+    urls: list[str],
+    *,
+    target_listing_id: int | None = None,
+) -> None:
+    """Reject any URL that is already attached to a different listing."""
+    if not urls:
+        return
+    q = db.query(PropertyMedia.id).filter(PropertyMedia.url.in_(urls))
+    if target_listing_id is not None:
+        q = q.filter(PropertyMedia.property_listing_id != target_listing_id)
+    if q.first() is not None:
+        raise ValueError("photo url belongs to another listing")
+
+
 def _normalize_media_items(
     image_urls: list[str] | None,
     photos: list[dict] | None,
     existing_urls: set[str] | None = None,
+    *,
+    target_listing_id: int | None = None,
 ) -> list[dict]:
     """Build ordered media items from per-photo metadata (preferred) or the
     legacy URL list. Cover stays index 0 by array position.
@@ -687,7 +705,7 @@ def _normalize_media_items(
         if stripped and stripped in existing_urls:
             url = stripped
         else:
-            url = validate_listing_image_url(url)
+            url = validate_listing_image_url(url, target_listing_id=target_listing_id)
         if url in seen:
             raise ValueError("duplicate photo url")
         seen.add(url)
@@ -809,7 +827,10 @@ def create_owner_listing(
     latitude, longitude = validate_coordinates(latitude, longitude)
     # Photo URLs/count/duplicates are validated before any row is written,
     # for the same reason.
-    media_items = _normalize_media_items(image_urls, photos)
+    media_items = _normalize_media_items(image_urls, photos, target_listing_id=None)
+    _reject_cross_listing_media_urls(
+        db, [item["url"] for item in media_items], target_listing_id=None
+    )
     postcode_id = _find_or_create_postcode(
         db, city, district, locality, pincode, state=state, state_code=state_code,
         google_place_id=google_place_id,
@@ -919,6 +940,7 @@ def create_owner_listing(
             category=item["category"],
             uploaded_by=owner_id,
             uploaded_at=_utcnow_naive(),
+            moderation_status="PENDING",
         )
         db.add(media)
 
@@ -1164,6 +1186,7 @@ def add_listing_photo(
         uploaded_by=owner_id,
         uploaded_at=_utcnow_naive(),
         client_upload_id=client_upload_id,
+        moderation_status="PENDING",
     )
     db.add(media)
     db.flush()  # get media.id (a duplicate client_upload_id raises IntegrityError)
@@ -1241,7 +1264,12 @@ def _reconcile_media(
         .order_by(PropertyMedia.order_index, PropertyMedia.id)
         .all()
     )
-    desired = _normalize_media_items(image_urls, photos, {row.url for row in existing})
+    existing_urls = {row.url for row in existing}
+    desired = _normalize_media_items(
+        image_urls, photos, existing_urls, target_listing_id=listing_id
+    )
+    new_urls = [item["url"] for item in desired if item["url"] not in existing_urls]
+    _reject_cross_listing_media_urls(db, new_urls, target_listing_id=listing_id)
     by_url: dict[str, list] = {}
     for row in existing:
         by_url.setdefault(row.url, []).append(row)
@@ -1258,6 +1286,7 @@ def _reconcile_media(
                 category=item["category"],
                 uploaded_by=owner_id,
                 uploaded_at=_utcnow_naive(),
+                moderation_status="PENDING",
             )
             db.add(row)
         else:
@@ -1833,13 +1862,16 @@ def _listing_is_auto_verify_eligible(db: Session, listing: PropertyListing) -> b
         return False
 
     media_rows = (
-        db.query(PropertyMedia.url, PropertyMedia.public_id)
+        db.query(PropertyMedia.url, PropertyMedia.public_id, PropertyMedia.moderation_status)
         .filter(PropertyMedia.property_listing_id == listing.id)
         .all()
     )
     if not media_rows:
         return False
-    if not all(_is_accessible_auto_verify_media(u, pid) for u, pid in media_rows):
+    approved_rows = [(u, pid) for u, pid, status in media_rows if status == "APPROVED"]
+    if not approved_rows:
+        return False
+    if not all(_is_accessible_auto_verify_media(u, pid) for u, pid in approved_rows):
         return False
     return True
 
@@ -1864,80 +1896,12 @@ def auto_verify_clock_start(listing: PropertyListing) -> datetime | None:
 def transition_verification_automatic(
     db: Session, listing_id: int
 ) -> PropertyListing | None:
-    """Apply automatic verification for a pending listing that has passed the
-    2-minute deadline. This is called by a background worker, not by an owner.
+    """Automatic 2-minute verification has been disabled.
 
-    Only transitions PENDING -> VERIFIED when the listing is still eligible:
-    - verification_status == PENDING
-    - listing_status == AVAILABLE (not archived/closed/sold/etc.)
-    - submitted_at is at least _AUTO_VERIFY_MINUTES in the past
-    - passes complete property, coordinate, and accessible photo checks
-
-    Records a verifications audit row with actor="auto" and result="PASS".
-    Idempotent: returns None if already VERIFIED, ineligible, or not due.
-    Flushes; the caller commits.
+    Listings remain PENDING until explicitly approved or rejected by an
+    authorized administrator.
     """
-    from ..models.properties import Verification
-    from datetime import timedelta
-
-    listing = (
-        db.query(PropertyListing)
-        .filter(PropertyListing.id == listing_id)
-        .with_for_update()
-        .first()
-    )
-    if listing is None:
-        return None
-
-    # Only auto-verify eligible pending listings
-    if listing.verification_status != "PENDING":
-        return None  # not pending (verified/rejected/etc.) - not eligible
-    if listing.deleted_at is not None:
-        return None  # removed listing - never auto-verify
-    if listing.listing_status != "AVAILABLE":
-        return None  # archived, sold, etc. - not eligible
-
-    # Photo uploads still in progress: never verify (see photo readiness).
-    if photo_upload_pending(listing):
-        return None
-
-    # Check if 2 minutes have passed since the clock start (submission, or
-    # the photo confirmation when later).
-    clock_start = auto_verify_clock_start(listing)
-    if clock_start is None:
-        return None
-    deadline = clock_start + timedelta(minutes=_AUTO_VERIFY_MINUTES)
-    if _utcnow_naive() < deadline:
-        return None  # not yet due
-
-    if not _listing_is_auto_verify_eligible(db, listing):
-        return None  # missing photo, coordinates, or required details - stays PENDING
-
-    # Transition to VERIFIED
-    listing.verification_status = "VERIFIED"
-    # listing_status stays AVAILABLE (already verified + available = visible)
-
-    # Audit the automatic transition
-    last_attempt = (
-        db.query(func.max(Verification.attempt_no))
-        .filter(Verification.property_listing_id == listing_id)
-        .scalar()
-    )
-    checks = {"action": "verified", "actor": "auto"}
-    attempt_no = int(last_attempt or 0) + 1
-    db.add(Verification(
-        property_listing_id=listing_id,
-        attempt_no=attempt_no,
-        ruleset_version=_VERIFICATION_RULESET,
-        checks_json=checks,
-        result="PASS",
-        triggered_at=_utcnow_naive(),
-        triggered_by=None,  # system-triggered
-    ))
-    db.flush()
-    # System action (no actor): the owner is told their listing is verified.
-    notification_svc.notify_listing_decision(db, listing, "VERIFIED", attempt_no, actor_id=None)
-    return listing
+    return None
 
 
 def transition_listing_status(
@@ -2212,19 +2176,47 @@ def _media_map(db: Session, listing_ids: list[int]) -> dict:
     rows = (
         db.query(PropertyMedia.id, PropertyMedia.property_listing_id,
                  PropertyMedia.url, PropertyMedia.category,
-                 PropertyMedia.order_index)
+                 PropertyMedia.order_index,
+                 PropertyMedia.moderation_status,
+                 PropertyMedia.moderation_reason)
         .filter(PropertyMedia.property_listing_id.in_(listing_ids))
         .order_by(PropertyMedia.property_listing_id, PropertyMedia.order_index, PropertyMedia.id)
         .all()
     )
     grouped: dict[int, list] = {}
-    for media_id, listing_id, url, category, order_index in rows:
+    for media_id, listing_id, url, category, order_index, mod_status, mod_reason in rows:
         grouped.setdefault(listing_id, []).append({
             "id": media_id, "url": url, "category": category,
             "order_index": order_index or 0,
             "is_cover": (order_index or 0) == 0,
+            "moderation_status": mod_status or "PENDING",
+            "moderation_reason": mod_reason,
         })
     return grouped
+
+
+def _rejection_reason_map(db: Session, listing_ids: list[int]) -> dict[int, str | None]:
+    """listing_id -> latest FAIL verification reason (for REJECTED listings)."""
+    from ..models.properties import Verification
+
+    if not listing_ids:
+        return {}
+    rows = (
+        db.query(Verification.property_listing_id, Verification.checks_json)
+        .filter(
+            Verification.property_listing_id.in_(listing_ids),
+            Verification.result == "FAIL",
+        )
+        .order_by(Verification.property_listing_id, Verification.attempt_no.desc(), Verification.id.desc())
+        .all()
+    )
+    out: dict[int, str | None] = {}
+    for lid, checks in rows:
+        if lid in out:
+            continue
+        reason = checks.get("reason") if isinstance(checks, dict) else None
+        out[int(lid)] = str(reason).strip() if reason else None
+    return out
 
 
 def list_owner_listings(
@@ -2236,13 +2228,14 @@ def list_owner_listings(
     rows = q.order_by(PropertyListing.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     cards = [_row_to_dict(r) for r in rows]
 
-    # Batch fetch covers, rent terms, amenities, and media (all owner-scoped
-    # to the page's own listings).
+    # Batch fetch covers, rent terms, amenities, rejection reasons, and media.
     if cards:
         listing_ids = [c["listing_id"] for c in cards]
         media_by_listing = _media_map(db, listing_ids)
         terms_by_listing = _rent_terms_map(db, listing_ids)
         amenities_by_listing = _amenities_map(db, listing_ids)
+        rejected_ids = [c["listing_id"] for c in cards if c.get("verification_status") == "REJECTED"]
+        reasons_by_listing = _rejection_reason_map(db, rejected_ids)
         for c in cards:
             photos = media_by_listing.get(c["listing_id"], [])
             c["cover_image_url"] = photos[0]["url"] if photos else None
@@ -2252,6 +2245,11 @@ def list_owner_listings(
             groups = amenities_by_listing.get(
                 c["listing_id"], {"amenities": [], "property_features": [], "other_rooms": []})
             c.update(groups)
+            c["rejection_reason"] = (
+                reasons_by_listing.get(c["listing_id"])
+                if c.get("verification_status") == "REJECTED"
+                else None
+            )
         counts = _activity_counts_map(db, owner_id, listing_ids)
         for c in cards:
             c.update(counts.get(c["listing_id"], {"enquiry_count": 0, "visit_count": 0, "call_count": 0,
@@ -2312,6 +2310,11 @@ def get_owner_listing(db: Session, owner_id: int, listing_id: int) -> dict | Non
     card.update(_amenities_map(db, [listing_id]).get(
         listing_id, {"amenities": [], "property_features": [], "other_rooms": []}))
     card.update(_activity_counts_map(db, owner_id, [listing_id])[listing_id])
+    card["rejection_reason"] = (
+        _rejection_reason_map(db, [listing_id]).get(listing_id)
+        if card.get("verification_status") == "REJECTED"
+        else None
+    )
     return card
 
 

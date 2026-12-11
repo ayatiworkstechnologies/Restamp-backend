@@ -158,10 +158,12 @@ def test_confirmed_listing_becomes_eligible_after_unchanged_delay(client, local_
     session.execute(text("UPDATE property_listings SET submitted_at='2000-01-01' WHERE id=:i"), {"i": lid})
     session.commit()
     assert c.post(f"/owner/listings/{lid}/photos/complete", headers=auth_header(tok)).status_code == 200
-    assert _auto(session, lid) is None, "confirmation restarts the 2-minute wait"
+    from tests.conftest import admin_verify
+
+    assert _auto(session, lid) is None, "auto-verify disabled"
     _backdate(session, lid, minutes=3)
-    res = _auto(session, lid)
-    assert res is not None and res.verification_status == "VERIFIED"
+    assert _auto(session, lid) is None, "remains PENDING until admin approval"
+    assert admin_verify(c, lid).status_code == 200
 
 
 # 4 ---------------------------------------------------------------------------
@@ -352,14 +354,16 @@ def test_legacy_and_cloudinary_listings_keep_previous_rules(client):
     lid = _create(c, tok)
     detail = c.get(f"/owner/listings/{lid}", headers=auth_header(tok)).json()
     assert detail["photo_upload_pending"] is False and detail["photos_expected"] is None
+    from tests.conftest import admin_verify
+
     session.execute(text(
-        "INSERT INTO property_media (property_listing_id, url, media_type, order_index, public_id) "
+        "INSERT INTO property_media (property_listing_id, url, media_type, order_index, public_id, moderation_status) "
         "VALUES (:i, 'https://res.cloudinary.com/test-cloud/image/upload/restamp/listings/1/photos/a.jpg', "
-        "'IMAGE', 0, 'restamp/listings/1/photos/a')"), {"i": lid})
+        "'IMAGE', 0, 'restamp/listings/1/photos/a', 'APPROVED')"), {"i": lid})
     session.execute(text("UPDATE property_listings SET submitted_at='2000-01-01' WHERE id=:i"), {"i": lid})
     session.commit()
-    res = _auto(session, lid)
-    assert res is not None and res.verification_status == "VERIFIED"
-    # buyers still see the historical Cloudinary photo
+    assert _auto(session, lid) is None
+    assert admin_verify(c, lid).status_code == 200
+    # buyers still see the historical approved Cloudinary photo
     d = c.get(f"/buyer/listings/{lid}").json()
     assert d["gallery"][0].startswith("https://res.cloudinary.com/")

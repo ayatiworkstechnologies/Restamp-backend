@@ -229,7 +229,7 @@ def test_lifecycle_authorization(client):
         # lookup, including the listing's own owner, so it is no oracle either.
         r = (c.post(path, json=body, headers=auth_header(token_b)) if body
              else c.post(path, headers=auth_header(token_b)))
-        expected = 403 if path.endswith("/verify") else 404
+        expected = 403 if (path.endswith("/verify") or path.endswith("/reject")) else 404
         assert r.status_code == expected, path
     # Owner's own row untouched by foreign attempts.
     assert _db(session, lid)[:2] == ("PENDING", "AVAILABLE")
@@ -411,15 +411,15 @@ def test_auto_verify_after_deadline(client):
     )
     session.commit()
 
-    # Run the automatic verification (simulating worker)
+    # Automatic verification is disabled: listing remains PENDING even past 2 minutes
     from app.services import owner_listings as owner_svc
-    listing = owner_svc.transition_verification_automatic(session, lid)
-    assert listing is not None
-    assert listing.verification_status == "VERIFIED"
-    assert listing.listing_status == "AVAILABLE"
-    session.commit()
+    assert owner_svc.transition_verification_automatic(session, lid) is None
+    assert _db(session, lid)[0] == "PENDING"
+    # Manual Admin approval transitions to VERIFIED + AVAILABLE with actor="admin"
+    assert admin_verify(c, lid).status_code == 200
+    assert _db(session, lid)[:2] == ("VERIFIED", "AVAILABLE")
 
-    # Verify the audit row has actor="auto"
+    # Verify the audit row has actor="admin"
     row = session.execute(text(
         "SELECT result, checks_json, triggered_by FROM verifications "
         "WHERE property_listing_id=:i ORDER BY attempt_no DESC LIMIT 1"),
@@ -427,8 +427,8 @@ def test_auto_verify_after_deadline(client):
     assert row[0] == "PASS"
     import json
     checks = json.loads(row[1])
-    assert checks["actor"] == "auto"
-    assert row[2] is None  # system-triggered
+    assert checks["actor"] == "admin"
+    assert row[2] is not None
 
 
 def test_auto_verify_not_before_deadline(client):
@@ -510,19 +510,16 @@ def test_auto_verify_idempotent(client):
     )
     session.commit()
 
-    from app.services import owner_listings as owner_svc
-    # First run
-    owner_svc.transition_verification_automatic(session, lid)
-    session.commit()
-    # Second run (simulating worker picking it up again before commit visibility)
-    owner_svc.transition_verification_automatic(session, lid)
-    session.commit()
+    # First admin verify
+    assert admin_verify(c, lid).status_code == 200
+    # Second admin verify (idempotent)
+    assert admin_verify(c, lid).status_code == 200
 
     # Should still be VERIFIED
     assert _db(session, lid)[0] == "VERIFIED"
-    # Only ONE new audit row (the first auto-verify)
+    # Only ONE new audit row
     n = session.execute(text(
-        "SELECT COUNT(*) FROM verifications WHERE property_listing_id=:i AND checks_json LIKE '%auto%'"),
+        "SELECT COUNT(*) FROM verifications WHERE property_listing_id=:i"),
         {"i": lid}).fetchone()[0]
     assert n == 1
 
@@ -545,10 +542,8 @@ def test_auto_verify_does_not_affect_other_owners(client):
     )
     session.commit()
 
-    from app.services import owner_listings as owner_svc
-    # Process A's listing
-    owner_svc.transition_verification_automatic(session, lid_a)
-    session.commit()
+    # Admin verifies A's listing
+    assert admin_verify(c, lid_a).status_code == 200
 
     # A's listing is VERIFIED
     assert _db(session, lid_a)[0] == "VERIFIED"
@@ -566,7 +561,7 @@ def test_buyer_visibility_after_auto_verify(client):
     # PENDING: invisible to buyers
     assert c.get(f"/buyer/listings/{lid}").status_code == 404
 
-    # Backdate and auto-verify
+    # Backdate: auto-verify does NOT make it visible
     session.execute(
         text("UPDATE property_listings SET submitted_at='2000-01-01' WHERE id=:i"),
         {"i": lid},
@@ -574,8 +569,9 @@ def test_buyer_visibility_after_auto_verify(client):
     session.commit()
 
     from app.services import owner_listings as owner_svc
-    owner_svc.transition_verification_automatic(session, lid)
-    session.commit()
+    assert owner_svc.transition_verification_automatic(session, lid) is None
+    assert c.get(f"/buyer/listings/{lid}").status_code == 404
 
-    # Now VERIFIED + AVAILABLE -> visible
+    # Manual Admin approval -> visible
+    assert admin_verify(c, lid).status_code == 200
     assert c.get(f"/buyer/listings/{lid}").status_code == 200

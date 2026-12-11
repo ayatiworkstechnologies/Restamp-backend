@@ -70,21 +70,14 @@ async def create_checkout(
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
-    """Create a Razorpay order for a plan. The amount comes from the server's
-    plan constants (never the client); agent localities are validated here.
-    503 when the provider is unconfigured; 502 when the gateway fails."""
-    result = await payments_svc.create_checkout(
-        db,
-        user_id,
-        body.kind,
-        body.code,
-        body.localities,
-        body.group_ids,
-        duration_days=body.duration_days,
-        area_ids=body.area_ids,
+    """Retired Razorpay checkout. Only CCAvenue (/payments/cca-avenue/checkout) is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_RETIRED",
+            "message": "Only CCAvenue checkout is supported. Use /payments/cca-avenue/checkout.",
+        },
     )
-    db.commit()
-    return result
 
 
 @router.post("/verify", response_model=schemas.PaymentVerifyOut)
@@ -93,36 +86,26 @@ async def verify_payment(
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
-    """Verify the checkout signature (computed with the server's secret, only
-    relayed by the client), re-check the order server-to-server, then activate
-    the plan. Idempotent: an already-confirmed payment returns its status."""
-    result = await payments_svc.verify(
-        db,
-        user_id,
-        body.razorpay_order_id,
-        body.razorpay_payment_id,
-        body.razorpay_signature,
+    """Retired Razorpay verification. Only CCAvenue (/payments/cca-avenue/*) is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_RETIRED",
+            "message": "Only CCAvenue verification is supported. Use /payments/cca-avenue/verify.",
+        },
     )
-    db.commit()
-    return result
 
 
 @router.post("/webhook", response_model=schemas.PaymentWebhookAckOut, response_model_exclude_none=True)
 async def payment_webhook(request: Request, db: Session = Depends(get_db)):
-    """Razorpay event receiver. Public (Razorpay's servers have no account):
-    the HMAC of the raw body against the webhook secret is the only gate, the
-    64 KB cap in main.py bounds the body. Idempotent per event id."""
-    body = await request.body()
-    if len(body) > _WEBHOOK_MAX_BODY_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Request body too large")
-    result = await payments_svc.handle_webhook(
-        db,
-        request.headers.get("x-razorpay-signature"),
-        body,
-        request.headers.get("x-razorpay-event-id"),
+    """Retired Razorpay webhook. Only CCAvenue (/payments/cca-avenue/webhook) is supported."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_RETIRED",
+            "message": "Only CCAvenue webhooks are supported. Use /payments/cca-avenue/webhook.",
+        },
     )
-    db.commit()
-    return result
 
 
 @router.get("/history", response_model=schemas.PaymentHistoryOut)

@@ -372,7 +372,7 @@ def test_dealer_area_access_is_separate_from_buyer_credits(client):
     assert c.get(f"/buyer/unlocks/{lid}", headers=h).json()["unlocked"] is False  # no buyer unlock granted
     # Outside its areas in Dealer mode: the Dealer gate, never buyer credits
     r = _reveal(c, h, other)
-    assert r.status_code == 402 and r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN"
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED"
     # The same account in BUYER mode uses the common buyer system
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert _reveal(c, h, other).json()["unlock_status"] == "UNLOCKED_FREE"

@@ -48,15 +48,17 @@ def bypass_activate(
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
 ):
+    """Permanently removed: only verified CCAvenue payments activate paid plans."""
     ensure_active_user(db, user_id)
-    out = sub_svc.bypass_activate(
-        db,
-        user_id,
-        body.plan_code,
-        idempotency_key=body.idempotency_key,
+    from fastapi import HTTPException, status
+
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_REQUIRED",
+            "message": "Payment bypass has been permanently removed. Pay via CCAvenue checkout.",
+        },
     )
-    db.commit()
-    return out
 
 
 @router.post("/bypass/dealer-pins", response_model=schemas.DealerPinBypassOut)
@@ -65,17 +67,17 @@ def bypass_dealer_pins(
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
 ):
-    """TEMPORARY payment bypass for Dealer per-PIN plans (no gateway).
-    403 when the bypass is off or the caller's current role is not BROKER;
-    422 for unknown/inactive PIN groups; 409 when a group is already active.
-    The price is computed server-side; idempotent per idempotency_key."""
+    """Permanently removed: only verified CCAvenue payments activate Dealer PIN areas."""
     ensure_active_user(db, user_id)
-    out = agent_plan_svc.bypass_purchase_pins(
-        db, user_id, body.duration_days, body.group_ids, idempotency_key=body.idempotency_key,
-        area_ids=body.area_ids,
+    from fastapi import HTTPException, status
+
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_REQUIRED",
+            "message": "Dealer PIN bypass has been permanently removed. Pay via CCAvenue checkout.",
+        },
     )
-    db.commit()
-    return out
 
 
 @router.get("/payments", response_model=schemas.MyPaymentsResponse)

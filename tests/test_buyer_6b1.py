@@ -75,8 +75,8 @@ def seed_listing(
     )
     for i, url in enumerate(media):
         session.execute(
-            text("INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
-                 "VALUES (:l, :u, 'image', :o)"),
+            text("INSERT INTO property_media (property_listing_id, url, media_type, order_index, moderation_status) "
+                 "VALUES (:l, :u, 'image', :o, 'APPROVED')"),
             {"l": lid, "u": url, "o": i},
         )
     session.flush()
@@ -210,7 +210,8 @@ def test_no_private_info_media_and_schema(client):
                "transaction_type", "property_type", "property_subtype", "construction_status", "description",
                "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
                "locality", "sub_locality", "city", "district", "state", "state_code",
-               "pincode", "location_label", "cover_image_url", "photo_count"}
+               "pincode", "location_label", "cover_image_url", "photo_count",
+               "contact_accessible", "contact_access_reason"}
     for item in r.json()["items"]:
         assert set(item.keys()) <= allowed, set(item.keys()) - allowed
         blob = str(item).lower()

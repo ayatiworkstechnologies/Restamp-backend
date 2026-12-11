@@ -346,20 +346,21 @@ def _isolated_failure(db: Session, type_: str, exc: Exception, duplicate: bool =
 
 
 def notify_listing_decision(db: Session, listing: PropertyListing, verification_status: str,
-                            attempt_no: int, actor_id: int | None) -> Notification | None:
+                            attempt_no: int, actor_id: int | None,
+                            reason: str | None = None) -> Notification | None:
     """LISTING_VERIFIED / LISTING_REJECTED to the listing's owner after an
-    admin decision or the automatic verification (never the owner's own
-    self-serve verify/reject: those callers do not call this). The owner is
-    resolved fail-closed: both ownership columns must agree, otherwise
-    nobody is notified. One notification per verification attempt."""
+    admin decision. The owner is resolved fail-closed: both ownership columns
+    must agree, otherwise nobody is notified. One notification per attempt."""
     physical = db.get(PhysicalProperty, listing.physical_property_id)
     if physical is None or physical.user_id != listing.user_id:
         return None
     type_ = "LISTING_VERIFIED" if verification_status == "VERIFIED" else "LISTING_REJECTED"
+    suffix = f" Reason: {reason.strip()}" if verification_status == "REJECTED" and reason and reason.strip() else ""
     return notify_safely(
         db, type_,
         recipient_id=listing.user_id, actor_id=actor_id,
         entity_id=listing.id, listing_id=listing.id,
+        body_suffix=suffix,
         dedupe_key=f"listing:{listing.id}:verification:{attempt_no}:{verification_status}",
     )
 

@@ -55,6 +55,7 @@ from ..models import (
     PhysicalProperty,
     Postcode,
     PropertyListing,
+    PropertyMedia,
     PropertyVisit,
     Taluk,
     User,
@@ -331,9 +332,105 @@ def decide_listing(
         {"listing_id": listing_id, "verification_status": current}, after,
     )
     db.flush()
-    # Only a real change reaches here (same-state repeats returned above). The
-    # admin's reason/category/notes are not copied into the notification.
-    notification_svc.notify_listing_decision(db, listing, to_status, attempt_no, actor_id=admin_id)
+    # Only a real change reaches here (same-state repeats returned above).
+    notification_svc.notify_listing_decision(db, listing, to_status, attempt_no, actor_id=admin_id, reason=reason)
+
+
+# --- media moderation ------------------------------------------------------------------
+
+
+def _media_row_to_dict(media: PropertyMedia, listing: PropertyListing | None) -> dict:
+    return {
+        "id": media.id,
+        "property_listing_id": media.property_listing_id,
+        "listing_title": listing.title if listing is not None else None,
+        "listing_verification_status": listing.verification_status if listing is not None else None,
+        "owner_user_id": listing.user_id if listing is not None else None,
+        "url": media.url,
+        "category": media.category,
+        "order_index": media.order_index or 0,
+        "mime_type": media.mime_type,
+        "byte_size": media.byte_size,
+        "moderation_status": media.moderation_status or "PENDING",
+        "moderation_reason": media.moderation_reason,
+        "moderated_by": media.moderated_by,
+        "moderated_at": media.moderated_at,
+        "uploaded_at": media.uploaded_at,
+    }
+
+
+def list_media(
+    db: Session,
+    page: int,
+    page_size: int,
+    moderation_status: str | None = "PENDING",
+    listing_id: int | None = None,
+) -> tuple[list[dict], int]:
+    q = db.query(PropertyMedia, PropertyListing).join(
+        PropertyListing, PropertyListing.id == PropertyMedia.property_listing_id
+    )
+    if moderation_status is not None:
+        q = q.filter(PropertyMedia.moderation_status == moderation_status)
+    if listing_id is not None:
+        q = q.filter(PropertyMedia.property_listing_id == listing_id)
+    total = q.count()
+    rows = (
+        q.order_by(PropertyMedia.uploaded_at.asc(), PropertyMedia.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return [_media_row_to_dict(m, l) for m, l in rows], total
+
+
+def get_media(db: Session, media_id: int) -> dict:
+    row = (
+        db.query(PropertyMedia, PropertyListing)
+        .join(PropertyListing, PropertyListing.id == PropertyMedia.property_listing_id)
+        .filter(PropertyMedia.id == media_id)
+        .first()
+    )
+    if row is None:
+        raise _not_found()
+    m, l = row
+    return _media_row_to_dict(m, l)
+
+
+def decide_media(
+    db: Session,
+    admin_id: int,
+    media_id: int,
+    to_status: str,
+    reason: str | None = None,
+) -> dict:
+    if to_status not in ("APPROVED", "REJECTED"):
+        raise ValueError("to_status must be APPROVED or REJECTED")
+    media = (
+        db.query(PropertyMedia)
+        .filter(PropertyMedia.id == media_id)
+        .with_for_update()
+        .first()
+    )
+    if media is None:
+        raise _not_found()
+    prev_status = media.moderation_status or "PENDING"
+    prev_reason = media.moderation_reason
+    now = _utcnow_naive()
+    media.moderation_status = to_status
+    media.moderation_reason = reason.strip() if (to_status == "REJECTED" and reason) else None
+    media.moderated_by = admin_id
+    media.moderated_at = now
+    record_audit(
+        db,
+        admin_id,
+        f"ADMIN_MEDIA_{to_status}",
+        "property_media",
+        {"media_id": media_id, "listing_id": media.property_listing_id, "moderation_status": prev_status, "moderation_reason": prev_reason},
+        {"media_id": media_id, "listing_id": media.property_listing_id, "moderation_status": to_status, "moderation_reason": media.moderation_reason},
+    )
+    db.flush()
+    listing = db.get(PropertyListing, media.property_listing_id)
+    return _media_row_to_dict(media, listing)
 
 
 # --- users -----------------------------------------------------------------------------

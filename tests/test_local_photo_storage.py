@@ -98,7 +98,7 @@ def test_local_upload_writes_file_with_https_url(client, local_mode):
     # Same PhotoUploadOut fields as before; URL is absolute https on BASE.
     assert set(body) == {"id", "url", "category", "mime_type", "byte_size", "order_index", "is_cover",
                          # Idempotent retry key echo (j6k7l8m9n0o1).
-                         "client_upload_id", "replayed"}
+                         "client_upload_id", "replayed", "moderation_status", "moderation_reason"}
     m = _URL_RE.match(body["url"])
     assert m and int(m.group(1)) == lid
     assert "127.0.0.1" not in body["url"] and "testserver" not in body["url"]
@@ -392,6 +392,8 @@ def test_legacy_cloudinary_photo_visible_to_buyers_unchanged(client, local_mode)
     session.execute(text(
         "UPDATE property_listings SET verification_status='VERIFIED', "
         "listing_status='AVAILABLE' WHERE id=:i"), {"i": lid})
+    session.execute(text(
+        "UPDATE property_media SET moderation_status='APPROVED' WHERE property_listing_id=:i"), {"i": lid})
     session.commit()
     r = c.get(f"/buyer/listings/{lid}")
     assert r.status_code == 200, r.text

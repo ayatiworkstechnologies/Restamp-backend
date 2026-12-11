@@ -169,7 +169,7 @@ def test_enquiry_rejects_non_buyer_roles(client):
     r = c.post(
         "/buyer/enquiries", json=_enquiry_body(lid), headers=auth_header(broker["access_token"])
     )
-    assert r.status_code == 402 and r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN", r.text
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED", r.text
 
     # No row was written for the refused attempts.
     r = c.get("/buyer/enquiries", headers=auth_header(otoken))
@@ -195,7 +195,7 @@ def test_visit_rejects_non_buyer_roles(client):
     r = c.post(
         "/buyer/visits", json=_visit_body(lid), headers=auth_header(broker["access_token"])
     )
-    assert r.status_code == 402 and r.json()["detail"]["code"] == "AGENT_AREA_NOT_IN_PLAN", r.text
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED", r.text
 
 
 # --- Enquiry creation ------------------------------------------------------

@@ -551,15 +551,8 @@ def is_production() -> bool:
 
 
 def payment_bypass_enabled() -> bool:
-    """TEMPORARY business decision (approved): in local/development/test
-    environments, users may activate a plan by pressing Continue on the
-    payment page without paying (subscription source/payment provider BYPASS,
-    never counted as paid). Never allowed in production (always returns False
-    when is_production() is True, even if RESTAMP_PAYMENT_BYPASS=1 is set).
-    In development, RESTAMP_PAYMENT_BYPASS=0 turns it off at once."""
-    if is_production():
-        return False
-    return os.environ.get("RESTAMP_PAYMENT_BYPASS", "1").strip() != "0"
+    """Payment bypass has been permanently removed. Only CCAvenue is supported."""
+    return False
 
 
 def _positive_env_int(name: str, default: int) -> int:
@@ -652,8 +645,8 @@ def parse_demo_cidrs(raw: str | None) -> tuple:
 
 
 def demo_payment_enabled() -> bool:
-    """True only when RESTAMP_DEMO_PAYMENT_ENABLED is set to exact "1"."""
-    return settings.DEMO_PAYMENT_ENABLED == "1"
+    """Demo payment mode has been permanently removed. Only CCAvenue is supported."""
+    return False
 
 
 def area_seeding_enabled() -> bool:

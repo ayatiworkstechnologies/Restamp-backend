@@ -273,6 +273,8 @@ class ListingCard(BaseModel):
     location_label: str
     cover_image_url: str | None
     photo_count: int = 0
+    contact_accessible: bool | None = None
+    contact_access_reason: str | None = None
 
 
 class ListingsResponse(BaseModel):
@@ -334,6 +336,8 @@ class ListingPhotoOut(BaseModel):
     category: str | None = None
     order_index: int = 0
     is_cover: bool = False
+    moderation_status: str = "APPROVED"
+    moderation_reason: str | None = None
 
 
 class ListingDetail(ListingCard):
@@ -1499,6 +1503,7 @@ class OwnerListingOut(BaseModel):
     # confirmed (the listing cannot be auto-verified in that state).
     photo_upload_pending: bool = False
     photos_expected: int | None = None
+    rejection_reason: str | None = None
     rent_terms: RentTermsOut | None = None
     amenities: list[str] = Field(default_factory=list)
     property_features: list[str] = Field(default_factory=list)
@@ -1534,6 +1539,8 @@ class PhotoUploadOut(BaseModel):
     # already been stored (a retry after a lost response), nothing new saved.
     client_upload_id: str | None = None
     replayed: bool = False
+    moderation_status: str = "PENDING"
+    moderation_reason: str | None = None
 
 
 class DraftCreate(BaseModel):
@@ -1703,6 +1710,43 @@ class AdminRejectIn(BaseModel):
     @classmethod
     def _category(cls, v):
         return _admin_text(v)
+
+
+class AdminMediaOut(BaseModel):
+    id: int
+    property_listing_id: int
+    listing_title: str | None = None
+    listing_verification_status: str | None = None
+    owner_user_id: int | None = None
+    url: str
+    category: str | None = None
+    order_index: int = 0
+    mime_type: str | None = None
+    byte_size: int | None = None
+    moderation_status: str
+    moderation_reason: str | None = None
+    moderated_by: int | None = None
+    moderated_at: datetime | None = None
+    uploaded_at: datetime | None = None
+
+
+class AdminMediaListOut(BaseModel):
+    items: list[AdminMediaOut]
+    page: int
+    page_size: int
+    total: int
+
+
+class AdminMediaRejectIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason(cls, v: str) -> str:
+        trimmed = v.strip()
+        if len(trimmed) < 3:
+            raise ValueError("reason must be at least 3 characters")
+        return trimmed
 
 
 class AdminUserRow(BaseModel):
@@ -2347,11 +2391,8 @@ class AdminPushDeliveriesResponse(BaseModel):
 # Fields mirror services/payments.py exactly; secrets never appear here.
 # ---------------------------------------------------------------------------
 class PaymentConfigOut(BaseModel):
-    provider: Literal["razorpay", "none"]
-    razorpay_key_id: str | None = None  # PUBLIC checkout key only
-    # TEMPORARY payment bypass (config.payment_bypass_enabled; never true in
-    # production). When true, apps activate Buyer / Owner / Dealer plans via
-    # /subscriptions/bypass(/dealer-pins) instead of the gateway.
+    provider: Literal["ccavenue", "none"]
+    razorpay_key_id: str | None = None
     bypass_enabled: bool = False
     demo_mode: bool = False
 

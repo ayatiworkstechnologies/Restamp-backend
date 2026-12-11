@@ -211,6 +211,56 @@ def admin_reject_listing(
     return admin_svc.get_listing(db, listing_id)
 
 
+# --- media moderation ------------------------------------------------------------------
+
+
+@router.get("/media", response_model=schemas.AdminMediaListOut)
+def admin_list_media(
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("properties.view")),
+    moderation_status: Literal["PENDING", "APPROVED", "REJECTED"] | None = Query(default="PENDING"),
+    listing_id: int | None = Query(default=None, ge=1),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
+    items, total = admin_svc.list_media(
+        db, page, page_size, moderation_status=moderation_status, listing_id=listing_id
+    )
+    return schemas.AdminMediaListOut(items=items, page=page, page_size=page_size, total=total)
+
+
+@router.get("/media/{media_id}", response_model=schemas.AdminMediaOut)
+def admin_get_media(
+    media_id: int,
+    db: Session = Depends(get_db),
+    _admin: int = Depends(require_admin_permission("properties.view")),
+):
+    return admin_svc.get_media(db, media_id)
+
+
+@router.post("/media/{media_id}/approve", response_model=schemas.AdminMediaOut)
+def admin_approve_media(
+    media_id: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("properties.approve")),
+):
+    out = admin_svc.decide_media(db, admin_id, media_id, "APPROVED")
+    db.commit()
+    return out
+
+
+@router.post("/media/{media_id}/reject", response_model=schemas.AdminMediaOut)
+def admin_reject_media(
+    media_id: int,
+    body: schemas.AdminMediaRejectIn,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("properties.reject")),
+):
+    out = admin_svc.decide_media(db, admin_id, media_id, "REJECTED", reason=body.reason)
+    db.commit()
+    return out
+
+
 # --- users ----------------------------------------------------------------------------
 
 @router.get("/users", response_model=schemas.AdminUsersResponse)

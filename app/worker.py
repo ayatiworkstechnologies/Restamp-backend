@@ -44,74 +44,12 @@ def _worker_disabled() -> bool:
 
 
 async def _process_due_listings() -> int:
-    """Process all pending listings that are due for automatic verification.
+    """Automatic 2-minute property verification has been removed.
 
-    Returns the number of listings that were auto-verified.
+    All property listings remain PENDING until explicitly approved or rejected
+    by an authorized administrator.
     """
-    db: Session = SessionLocal()
-    try:
-        from datetime import timedelta
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        # Find listings where submitted_at + 2 minutes <= now
-        cutoff = now - timedelta(minutes=owner_svc._AUTO_VERIFY_MINUTES)
-
-        due_listings = (
-            db.query(PropertyListing.id)
-            .join(PhysicalProperty, PropertyListing.physical_property_id == PhysicalProperty.id)
-            .filter(
-                PropertyListing.verification_status == "PENDING",
-                PropertyListing.listing_status == "AVAILABLE",
-                PropertyListing.deleted_at.is_(None),
-                PropertyListing.submitted_at.is_not(None),
-                PropertyListing.submitted_at <= cutoff,
-                PropertyListing.price_paise > 0,
-                PhysicalProperty.latitude.is_not(None),
-                PhysicalProperty.longitude.is_not(None),
-                exists().where(PropertyMedia.property_listing_id == PropertyListing.id),
-                # Photo readiness: a listing whose declared uploads are not
-                # confirmed is never picked (and cannot starve the batch);
-                # once confirmed, the same 2-minute wait runs from the
-                # confirmation. transition_verification_automatic re-checks
-                # all of this under the row lock.
-                or_(
-                    PropertyListing.photos_expected.is_(None),
-                    PropertyListing.photos_confirmed_at <= cutoff,
-                ),
-            )
-            .order_by(PropertyListing.submitted_at.asc(), PropertyListing.id.asc())
-            .limit(BATCH_SIZE)
-            .all()
-        )
-
-        if not due_listings:
-            return 0
-
-        listing_ids = [row[0] for row in due_listings]
-        log.info("Auto-verifying %d due listings: %s", len(listing_ids), listing_ids)
-
-        verified_count = 0
-        for listing_id in listing_ids:
-            try:
-                listing = owner_svc.transition_verification_automatic(db, listing_id)
-                if listing is not None:
-                    verified_count += 1
-            except Exception as exc:
-                log.exception("Failed to auto-verify listing %d: %s", listing_id, exc)
-                # Continue with other listings
-
-        if verified_count:
-            db.commit()
-            log.info("Auto-verified %d listings", verified_count)
-        else:
-            db.rollback()
-
-        return verified_count
-    except Exception as exc:
-        log.exception("Error in auto-verification worker: %s", exc)
-        db.rollback()
-        return 0
-    finally:
-        db.close()
+    return 0
 
 
 async def _worker_loop(stop_event: asyncio.Event) -> None:
@@ -395,10 +333,7 @@ async def worker_lifespan():
     stop_event = asyncio.Event()
     tasks = []
     warn_if_multi_worker()
-    if _worker_disabled():
-        log.info("Auto-verification worker disabled (RESTAMP_DISABLE_AUTO_VERIFY=1)")
-    else:
-        tasks.append(asyncio.create_task(_worker_loop(stop_event)))
+    log.info("Automatic property verification disabled; properties require manual admin approval")
     if _email_worker_disabled():
         log.info("Email outbox worker disabled (RESTAMP_DISABLE_EMAIL_WORKER=1)")
     else:

@@ -28,6 +28,7 @@ Errors are static strings; the submitted URL is never echoed.
 from __future__ import annotations
 
 import ipaddress
+import re
 from urllib.parse import urlsplit
 
 from ..config import is_production, settings
@@ -38,8 +39,11 @@ MAX_URL_LENGTH = 500
 
 _CLOUDINARY_HOST = "res.cloudinary.com"
 _INVALID = "photo url must be an approved HTTPS image URL"
+_CROSS_LISTING = "photo url belongs to another listing"
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain")
 _ENCODED_TRAVERSAL = ("%2e", "%2f", "%5c")
+_CLOUDINARY_LISTING_PATH_RE = re.compile(r"/listings/(\d+)/photos/")
+_LOCAL_MEDIA_LISTING_PATH_RE = re.compile(r"^/media/(\d+)/")
 
 
 def dev_media_url_prefixes() -> list[str]:
@@ -64,7 +68,21 @@ def _has_traversal(path: str) -> bool:
     return any(seg in ("..", ".") for seg in path.split("/")) or any(t in low for t in _ENCODED_TRAVERSAL)
 
 
-def validate_listing_image_url(value: object) -> str:
+def _check_path_listing_ownership(path: str, target_listing_id: int | None) -> None:
+    """Reject Cloudinary or local media paths that belong to a different listing."""
+    m_local = _LOCAL_MEDIA_LISTING_PATH_RE.match(path or "")
+    if m_local:
+        path_lid = int(m_local.group(1))
+        if target_listing_id is None or path_lid != int(target_listing_id):
+            raise ValueError(_CROSS_LISTING)
+    m_cloud = _CLOUDINARY_LISTING_PATH_RE.search(path or "")
+    if m_cloud and target_listing_id is not None:
+        path_lid = int(m_cloud.group(1))
+        if path_lid != int(target_listing_id):
+            raise ValueError(_CROSS_LISTING)
+
+
+def validate_listing_image_url(value: object, *, target_listing_id: int | None = None) -> str:
     """Return the trimmed URL when it is an approved image URL, else raise
     ValueError (the router maps it to 422)."""
     if value is None or not str(value).strip():
@@ -79,8 +97,10 @@ def validate_listing_image_url(value: object) -> str:
 
     for prefix in dev_media_url_prefixes():
         if url.startswith(prefix) and len(url) > len(prefix):
-            if _has_traversal(urlsplit(url).path):
+            path = urlsplit(url).path
+            if _has_traversal(path):
                 raise ValueError(_INVALID)
+            _check_path_listing_ownership(path, target_listing_id)
             return url
 
     try:
@@ -113,4 +133,5 @@ def validate_listing_image_url(value: object) -> str:
         raise ValueError(_INVALID)
     if len(parts.path) <= len(f"/{cloud}/image/upload/"):
         raise ValueError(_INVALID)
+    _check_path_listing_ownership(parts.path, target_listing_id)
     return url

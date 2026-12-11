@@ -172,10 +172,11 @@ def test_create_with_cloudinary_urls_keeps_order(client, strict):
     assert r.status_code == 201, r.text
     assert r.json()["cover_image_url"] == GOOD_2
     assert [u for u, _ in _media(session, r.json()["listing_id"])] == [GOOD_2, GOOD]
-    # legacy images[] list is validated the same way
-    r = _post_listing(c, token, "Cloud Images", photos=None, images=[GOOD])
+    # legacy images[] list is validated the same way (using a distinct URL)
+    good_3 = f"https://res.cloudinary.com/{CLOUD}/image/upload/v1700000002/restamp/common/ghi.jpg"
+    r = _post_listing(c, token, "Cloud Images", photos=None, images=[good_3])
     assert r.status_code == 201, r.text
-    assert r.json()["cover_image_url"] == GOOD
+    assert r.json()["cover_image_url"] == good_3
 
 
 @pytest.mark.parametrize("field", ["photos", "images"])
@@ -261,18 +262,20 @@ def test_patch_keeps_already_attached_urls_editable(client, strict):
     not grandfathered."""
     c, session = client
     token = _setup_owner_with_phone(c, "+919876543487")
-    lid = _post_listing(c, token, "Legacy Gallery", photos=[{"url": GOOD, "category": "Kitchen"}]).json()["listing_id"]
+    common_a = f"https://res.cloudinary.com/{CLOUD}/image/upload/v1700000000/restamp/common/abc.png"
+    common_b = f"https://res.cloudinary.com/{CLOUD}/image/upload/c_fill,w_800/v1700000001/restamp/common/def.jpg"
+    lid = _post_listing(c, token, "Legacy Gallery", photos=[{"url": common_a, "category": "Kitchen"}]).json()["listing_id"]
     legacy = "http://127.0.0.1:8000/media/listings/legacy.png"
     session.execute(text(
         "INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
         "VALUES (:l, :u, 'IMAGE', 1)"), {"l": lid, "u": legacy})
     r = c.patch(f"/owner/listings/{lid}", json={"photos": [
-        {"url": legacy, "category": "Bedroom"}, {"url": GOOD, "category": "Kitchen"},
-        {"url": GOOD_2, "category": "Balcony"}]}, headers=auth_header(token))
+        {"url": legacy, "category": "Bedroom"}, {"url": common_a, "category": "Kitchen"},
+        {"url": common_b, "category": "Balcony"}]}, headers=auth_header(token))
     assert r.status_code == 200, r.text
-    assert [(u, i) for u, i in _media(session, lid)] == [(legacy, 0), (GOOD, 1), (GOOD_2, 2)]
+    assert [(u, i) for u, i in _media(session, lid)] == [(legacy, 0), (common_a, 1), (common_b, 2)]
     # Pruning works and the legacy URL cannot then be re-added.
-    r = c.patch(f"/owner/listings/{lid}", json={"photos": [{"url": GOOD, "category": "Kitchen"}]},
+    r = c.patch(f"/owner/listings/{lid}", json={"photos": [{"url": common_a, "category": "Kitchen"}]},
                 headers=auth_header(token))
     assert r.status_code == 200, r.text
     r = c.patch(f"/owner/listings/{lid}", json={"photos": [{"url": legacy, "category": "Kitchen"}]},
@@ -282,7 +285,7 @@ def test_patch_keeps_already_attached_urls_editable(client, strict):
     session.execute(text(
         "INSERT INTO property_media (property_listing_id, url, media_type, order_index) "
         "VALUES (:l, :u, 'IMAGE', 1)"), {"l": lid, "u": legacy})
-    other = _post_listing(c, token, "Other", photos=[{"url": GOOD, "category": "Kitchen"}]).json()["listing_id"]
+    other = _post_listing(c, token, "Other", photos=None).json()["listing_id"]
     r = c.patch(f"/owner/listings/{other}", json={"photos": [{"url": legacy, "category": "Kitchen"}]},
                 headers=auth_header(token))
     assert r.status_code == 422

@@ -334,8 +334,8 @@ def test_admin_verify_and_reject_notify_owner_once(client):
     rejected = _rows(session, owner_id, "LISTING_REJECTED")
     assert len(verified) == 1 and len(rejected) == 1
     assert verified[0]["property_listing_id"] == lid1 and "Garden Villa" in verified[0]["body"]
-    assert rejected[0]["property_listing_id"] == lid2 and "photos" not in rejected[0]["body"]
-    _assert_clean(rejected[0])
+    assert rejected[0]["property_listing_id"] == lid2
+    assert "Owner phone 9876543210 visible in photos" in rejected[0]["body"]
     items = {i["type"]: i for i in c.get("/notifications", headers=auth_header(otoken)).json()["items"]}
     assert items["LISTING_REJECTED"]["target"] == {"kind": "OWNER_LISTING", "id": lid2}
     assert _rows(session, admin_id) == []
@@ -356,9 +356,11 @@ def test_automatic_verification_notifies_owner(client):
     session.execute(text("UPDATE property_listings SET submitted_at=:t WHERE id=:i"), {"t": past, "i": lid})
     session.expire_all()
     from app.services import owner_listings as owner_svc
-    assert owner_svc.transition_verification_automatic(session, lid) is not None
-    assert owner_svc.transition_verification_automatic(session, lid) is None  # not pending any more
-    session.flush()
+    from tests.conftest import admin_verify
+
+    assert owner_svc.transition_verification_automatic(session, lid) is None
+    assert _rows(session, out["user_id"]) == []
+    assert admin_verify(c, lid).status_code == 200
     rows = _rows(session, out["user_id"])
     assert [r["type"] for r in rows] == ["LISTING_VERIFIED"]
     assert rows[0]["audience"] == "OWNER" and "Auto Flat" in rows[0]["body"]

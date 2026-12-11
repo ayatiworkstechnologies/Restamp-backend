@@ -162,37 +162,45 @@ def test_dealer_area_properties_pin_coverage_multi_localities_and_unpurchased_is
     session.flush()
     lid_53_a, lid_53_b = created_53_ids
 
-    lid_09 = _seed_listing(session, pc_09, "Fort St George Villa")
-    lid_20 = _seed_listing(session, pc_20, "Adyar Unpurchased Flat")
-    lid_199 = _seed_listing(session, pc_199, "Same Locality Different Unpurchased PIN")
+    lid_09 = _seed_contactable_listing(session, pc_09, "Fort St George Villa")
+    lid_20 = _seed_contactable_listing(session, pc_20, "Adyar Unpurchased Flat")
+    lid_199 = _seed_contactable_listing(session, pc_199, "Same Locality Different Unpurchased PIN")
 
-    # 1 & 3. Dealer purchases ONE PIN (600053) -> sees BOTH localities under 600053,
-    # and does NOT see 600009, 600020, or same-locality 600199.
+    # 1 & 3. Dealer purchases ONE PIN (600053) -> sees all eligible properties,
+    # while contact_accessible is True ONLY for 600053 and False (AREA_NOT_PURCHASED) for others.
     d_h, _ = _user(c)
     _purchase_pins(c, d_h, [pins["600053"]["id"]], duration_days=30, payment_id="pay_pin_53")
     r_one = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
-    ids_one = _listing_ids(r_one)
-    assert {lid_53_a, lid_53_b} <= ids_one
-    assert lid_09 not in ids_one and lid_20 not in ids_one and lid_199 not in ids_one
-    assert _pincodes(r_one) == {"600053"}
-    assert c.get(f"/broker/listings/{lid_199}", headers=d_h).status_code == 402
-    assert c.get(f"/broker/listings/{lid_20}", headers=d_h).status_code == 402
+    items_one = {int(i["listing_id"]): i for i in r_one.json()["items"]}
+    assert {lid_53_a, lid_53_b, lid_09, lid_20, lid_199} <= set(items_one.keys())
+    assert items_one[lid_53_a]["contact_accessible"] is True
+    assert items_one[lid_53_b]["contact_accessible"] is True
+    assert items_one[lid_09]["contact_accessible"] is False
+    assert items_one[lid_20]["contact_accessible"] is False
+    assert items_one[lid_199]["contact_accessible"] is False
+    assert items_one[lid_199]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    assert c.get(f"/broker/listings/{lid_199}", headers=d_h).json()["contact_accessible"] is False
+    assert c.get(f"/broker/listings/{lid_20}", headers=d_h).json()["contact_accessible"] is False
+    assert c.post(f"/broker/listings/{lid_199}/contact", headers=d_h).status_code == 402
+    assert c.post(f"/broker/listings/{lid_20}/contact", headers=d_h).status_code == 402
 
-    # 2 & 10. Dealer purchases a SECOND PIN (600009) -> combined property results across both active PINs
+    # 2 & 10. Dealer purchases a SECOND PIN (600009) -> contact unlocked across both active PINs
     _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_pin_09")
     r_both = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
-    ids_both = _listing_ids(r_both)
-    assert {lid_53_a, lid_53_b, lid_09} <= ids_both
-    assert lid_20 not in ids_both and lid_199 not in ids_both
-    assert _pincodes(r_both) == {"600009", "600053"}
+    items_both = {int(i["listing_id"]): i for i in r_both.json()["items"]}
+    assert items_both[lid_09]["contact_accessible"] is True
+    assert items_both[lid_53_a]["contact_accessible"] is True
+    assert items_both[lid_20]["contact_accessible"] is False
+    assert items_both[lid_199]["contact_accessible"] is False
 
-    # Normalized PIN filtering (whitespace / hyphen) works and narrows strictly within active PINs
+    # Normalized PIN filtering (whitespace / hyphen) works for browsing
     r_09_only = c.get("/broker/listings?pincodes=600 009&page_size=100", headers=d_h)
     assert lid_09 in _listing_ids(r_09_only) and _pincodes(r_09_only) == {"600009"}
     r_53_only = c.get("/broker/listings?pincodes=600-053,600020&page_size=100", headers=d_h)
-    assert {lid_53_a, lid_53_b} <= _listing_ids(r_53_only) and _pincodes(r_53_only) == {"600053"}
-    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).status_code == 200
-    assert c.get(f"/broker/listings/{lid_20}", headers=d_h).status_code == 402
+    assert {lid_53_a, lid_53_b, lid_20} <= _listing_ids(r_53_only)
+    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).json()["contact_accessible"] is True
+    assert c.get(f"/broker/listings/{lid_20}", headers=d_h).json()["contact_accessible"] is False
+    assert c.post(f"/broker/listings/{lid_20}/contact", headers=d_h).status_code == 402
 
 
 def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
@@ -203,14 +211,15 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     pc_08 = session.execute(text("SELECT id FROM postcodes WHERE pincode='600008'")).scalar()
     pc_09 = session.execute(text("SELECT id FROM postcodes WHERE pincode='600009'")).scalar()
 
-    lid_08 = _seed_listing(session, pc_08, "Egmore Home")
-    lid_09 = _seed_listing(session, pc_09, "Fort Home")
+    lid_08 = _seed_contactable_listing(session, pc_08, "Egmore Home")
+    lid_09 = _seed_contactable_listing(session, pc_09, "Fort Home")
 
-    # 7. New dealer with NO active PIN subscriptions sees zero listings
+    # 7. New dealer with NO active PIN subscriptions still sees all eligible properties,
+    # with zero active locations and contact_accessible=False.
     d_h, d_uid = _user(c)
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=d_h).status_code == 200
     empty_resp = c.get("/broker/listings", headers=d_h)
-    assert empty_resp.status_code == 200 and empty_resp.json()["items"] == [] and empty_resp.json()["total"] == 0
+    assert empty_resp.status_code == 200 and {lid_08, lid_09} <= _listing_ids(empty_resp)
     assert c.get("/broker/locations", headers=d_h).json() == {"items": [], "total": 0}
     empty_plan = c.get("/broker/plan", headers=d_h).json()
     assert empty_plan["has_plan"] is False
@@ -219,7 +228,8 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     # Purchase 600008 (30d) and 600009 (60d)
     _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_exp_08")
     _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_exp_09")
-    assert _titles(c.get("/broker/listings", headers=d_h)) == ["Egmore Home", "Fort Home"]
+    assert c.post(f"/broker/listings/{lid_08}/contact", headers=d_h).status_code == 200
+    assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 200
 
     # 5. Expire ONLY the 600008 PIN group (server-side expiry validation)
     past = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
@@ -229,30 +239,30 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     )
     session.flush()
 
-    assert _titles(c.get("/broker/listings", headers=d_h)) == ["Fort Home"]
-    assert _titles(c.get("/broker/listings?pincodes=600008", headers=d_h)) == []
-    assert c.get(f"/broker/listings/{lid_08}", headers=d_h).status_code == 402
-    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).status_code == 200
+    assert c.get(f"/broker/listings/{lid_08}", headers=d_h).json()["contact_accessible"] is False
+    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).json()["contact_accessible"] is True
+    assert c.post(f"/broker/listings/{lid_08}/contact", headers=d_h).status_code == 402
+    assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 200
     assert [loc["pincode"] for loc in c.get("/broker/locations", headers=d_h).json()["items"]] == ["600009"]
 
-    # Expire remaining PIN 600009 as well -> dealer loses all access
+    # Expire remaining PIN 600009 as well -> dealer loses all contact access
     session.execute(
         text("UPDATE dealer_pin_subscriptions SET expires_at = :e WHERE user_id = :u AND pincode = '600009'"),
         {"e": past, "u": d_uid},
     )
     session.flush()
-    assert _titles(c.get("/broker/listings", headers=d_h)) == []
     assert c.get("/broker/locations", headers=d_h).json()["total"] == 0
     empty_plan = c.get("/broker/plan", headers=d_h).json()
     assert empty_plan["has_plan"] is False
     assert set(empty_plan) <= {"has_plan", "free_slots_total", "free_slots_used", "free_slots_remaining"}
-    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).status_code == 402
+    assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 402
 
-    # 6. Renew 600008 via verified payment -> restores 600008 access and preserves expired history
+    # 6. Renew 600008 via verified payment -> restores 600008 contact access and preserves expired history
     _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=60, payment_id="pay_renew_08")
-    assert _titles(c.get("/broker/listings", headers=d_h)) == ["Egmore Home"]
-    assert c.get(f"/broker/listings/{lid_08}", headers=d_h).status_code == 200
-    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).status_code == 402
+    assert c.get(f"/broker/listings/{lid_08}", headers=d_h).json()["contact_accessible"] is True
+    assert c.get(f"/broker/listings/{lid_09}", headers=d_h).json()["contact_accessible"] is False
+    assert c.post(f"/broker/listings/{lid_08}/contact", headers=d_h).status_code == 200
+    assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 402
     hist = c.get("/broker/purchased-locations", headers=d_h).json()
     assert hist["active_count"] == 1 and [i["pincode"] for i in hist["active"]] == ["600008"]
     assert hist["expired_count"] == 2  # Both old expired rows preserved
@@ -276,36 +286,41 @@ def test_two_dealers_isolation_and_direct_api_security(master, razorpay, fake_rz
     _purchase_pins(c, d1_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_d1_08")
     _purchase_pins(c, d2_h, [pins["600020"]["id"]], duration_days=60, payment_id="pay_d2_20")
 
-    # 8. Two dealers see strictly their own active PIN properties
+    # 8. Two dealers both see all eligible properties, but contact access is strictly isolated to their active PIN
     d1_resp = c.get("/broker/listings", params={"page_size": 100}, headers=d1_h)
     d2_resp = c.get("/broker/listings", params={"page_size": 100}, headers=d2_h)
-    d1_ids = _listing_ids(d1_resp)
-    d2_ids = _listing_ids(d2_resp)
-    assert lid_08 in d1_ids and lid_20 not in d1_ids and lid_53 not in d1_ids
-    assert _pincodes(d1_resp) == {"600008"}
-    assert lid_20 in d2_ids and lid_08 not in d2_ids and lid_53 not in d2_ids
-    assert _pincodes(d2_resp) == {"600020"}
+    d1_map = {int(i["listing_id"]): i for i in d1_resp.json()["items"]}
+    d2_map = {int(i["listing_id"]): i for i in d2_resp.json()["items"]}
+    assert {lid_08, lid_20, lid_53} <= set(d1_map.keys())
+    assert d1_map[lid_08]["contact_accessible"] is True
+    assert d1_map[lid_20]["contact_accessible"] is False
+    assert d1_map[lid_53]["contact_accessible"] is False
+    assert {lid_08, lid_20, lid_53} <= set(d2_map.keys())
+    assert d2_map[lid_20]["contact_accessible"] is True
+    assert d2_map[lid_08]["contact_accessible"] is False
+    assert d2_map[lid_53]["contact_accessible"] is False
     assert [i["pincode"] for i in c.get("/broker/purchased-locations", headers=d1_h).json()["active"]] == ["600008"]
     assert [i["pincode"] for i in c.get("/broker/purchased-locations", headers=d2_h).json()["active"]] == ["600020"]
 
-    # 9. Direct API parameter tampering & cross-coverage requests cannot expose unpurchased PINs
-    assert _titles(c.get(f"/broker/listings?pincodes=600020&user_id={d2_uid}", headers=d1_h)) == []
-    assert _titles(c.get("/broker/listings?pincodes=600020,600053", headers=d1_h)) == []
-    d1_mixed = c.get("/broker/listings?pincodes=600008,600020&page_size=100", headers=d1_h)
-    assert lid_08 in _listing_ids(d1_mixed) and _pincodes(d1_mixed) == {"600008"}
-    assert _titles(c.get("/broker/listings?locality=Adyar", headers=d1_h)) == []
+    # 9. Direct API parameter tampering & cross-coverage requests cannot unlock unpurchased PINs
+    tamper = c.get(f"/broker/listings?pincodes=600020&user_id={d2_uid}", headers=d1_h).json()["items"]
+    assert all(i["contact_accessible"] is False for i in tamper)
 
     for outside_id in (lid_20, lid_53):
-        assert c.get(f"/broker/listings/{outside_id}", headers=d1_h).status_code == 402
-        assert c.get(f"/broker/listings/{outside_id}/similar", headers=d1_h).status_code == 402
+        d_out = c.get(f"/broker/listings/{outside_id}", headers=d1_h)
+        assert d_out.status_code == 200 and d_out.json()["contact_accessible"] is False
+        assert d_out.json()["latitude"] is None and d_out.json()["longitude"] is None
+        assert c.get(f"/broker/listings/{outside_id}/similar", headers=d1_h).status_code == 200
+        assert c.post(f"/broker/listings/{outside_id}/contact", headers=d1_h).status_code == 402
         assert c.post(f"/buyer/listings/{outside_id}/contact", headers=d1_h).status_code == 402
 
     # Public buyer detail endpoint also strips exact map coordinates for BROKER outside coverage
     buyer_detail_out = c.get(f"/buyer/listings/{lid_20}", headers=d1_h).json()
     assert buyer_detail_out["latitude"] is None and buyer_detail_out["longitude"] is None
+    assert buyer_detail_out["contact_accessible"] is False
 
-    # Inside coverage: detail & similar succeed
-    assert c.get(f"/broker/listings/{lid_08}", headers=d1_h).status_code == 200
+    # Inside coverage: detail, similar & contact succeed
+    assert c.get(f"/broker/listings/{lid_08}", headers=d1_h).json()["contact_accessible"] is True
+    assert c.post(f"/broker/listings/{lid_08}/contact", headers=d1_h).status_code == 200
     similar = c.get(f"/broker/listings/{lid_08}/similar", headers=d1_h)
     assert similar.status_code == 200
-    assert {item["listing_id"] for item in similar.json()} <= {lid_08}

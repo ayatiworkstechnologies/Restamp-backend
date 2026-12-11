@@ -93,16 +93,16 @@ def list_listings(
     count_only: bool = Query(default=False),
     user_id: int | None = Depends(get_optional_user_id),
 ):
-    """Public catalog for guests and buyers. In Dealer (BROKER) mode the same
-    search is restricted server-side to the dealer's active purchased PIN
-    groups (_dealer_scope), so a direct call cannot widen dealer visibility."""
+    """Public catalog for guests, buyers, and dealers. Dealers browse all
+    eligible properties regardless of purchased PINs, with `contact_accessible`
+    and `contact_access_reason` annotated per card."""
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     cards, total = listing_svc.search_listings(
         db,
         page=page,
         page_size=0 if count_only else page_size,
-        postcode_ids=_dealer_scope(db, user_id),
+        postcode_ids=None,
         deal=deal,
         property_type=property_type,
         state=state,
@@ -121,8 +121,11 @@ def list_listings(
     )
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
+    items = listing_svc.attach_media_metadata(db, cards)
+    if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
+        items = listing_svc.attach_dealer_contact_access(db, items, broker_id=user_id)
     return schemas.ListingsResponse(
-        items=listing_svc.attach_media_metadata(db, cards),
+        items=items,
         page=page,
         page_size=page_size,
         total=total,
@@ -150,6 +153,8 @@ def get_listing(
     listing_svc.strip_exact_location(detail)
     if user_id is not None and _may_see_exact_location(db, user_id, listing_id):
         listing_svc.attach_exact_location(db, detail, listing_id)
+    if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
+        listing_svc.attach_dealer_contact_access_to_detail(db, detail, listing_id, broker_id=user_id)
     return detail
 
 
@@ -172,25 +177,12 @@ def get_similar(
     limit: int = Query(default=5, ge=1, le=5),
     user_id: int | None = Depends(get_optional_user_id),
 ):
-    scope = _dealer_scope(db, user_id)
-    cards = listing_svc.find_similar(db, listing_id, limit=limit if scope is None else 100)
+    cards = listing_svc.find_similar(db, listing_id, limit=limit)
     if cards is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    if scope is None:
-        return cards
-    # Dealer mode: only similar listings inside the purchased, active PINs.
-    from ..models import PhysicalProperty, PropertyListing
-
-    allowed = set(scope)
-    ids = [c["listing_id"] for c in cards]
-    in_scope = {
-        int(lid)
-        for lid, pid in db.query(PropertyListing.id, PhysicalProperty.postcode_id)
-        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
-        .filter(PropertyListing.id.in_(ids or [0]))
-        if int(pid) in allowed
-    }
-    return [c for c in cards if c["listing_id"] in in_scope][:limit]
+    if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
+        return listing_svc.attach_dealer_contact_access(db, cards, broker_id=user_id)
+    return cards
 
 
 @router.post("/listings/{listing_id}/contact", response_model=schemas.ListingContactRevealOut)
@@ -309,11 +301,14 @@ def subscribe_buyer_plan(
     db: Session = Depends(get_db),
     buyer_id: int = Depends(require_buyer),
 ):
-    """Activate a paid buyer plan. PAYMENT IS SIMULATED — no money is charged.
-    Development environments only: 403 in production (pay via /payments)."""
-    result = plan_svc.subscribe_simulated(db, buyer_id, code)
-    db.commit()
-    return result
+    """Permanently removed: simulated Buyer plan purchases are disabled. Pay via CCAvenue."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "PAYMENT_GATEWAY_REQUIRED",
+            "message": "Simulated payments have been permanently removed. Pay via CCAvenue checkout.",
+        },
+    )
 
 
 @router.post("/enquiries", response_model=schemas.EnquiryOut, status_code=201)
