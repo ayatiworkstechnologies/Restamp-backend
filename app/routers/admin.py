@@ -1300,6 +1300,11 @@ def admin_deactivate_location_group(
 class AgentPinPricingUpdateIn(BaseModel):
     price_per_pin_paise: int = Field(..., ge=100, le=10_000_000)
     note: str | None = Field(default=None, max_length=500)
+    publish: bool = True
+
+
+class AgentPinPricingPublishIn(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
 
 
 @router.get("/agent-pricing")
@@ -1307,8 +1312,8 @@ def admin_get_agent_pricing(
     db: Session = Depends(get_db),
     _admin: int = Depends(require_admin_permission("reports.view")),
 ):
-    """View current admin-configurable per-PIN prices (30-day and 60-day)."""
-    return {"currency": "INR", "items": agent_pricing_svc.list_pricing(db)}
+    """View current published and draft per-PIN prices (30-day and 60-day)."""
+    return {"currency": "INR", "items": agent_pricing_svc.list_pricing(db, include_draft=True)}
 
 
 @router.put("/agent-pricing/{duration_days}")
@@ -1319,10 +1324,45 @@ def admin_update_agent_pricing(
     db: Session = Depends(get_db),
     admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
 ):
-    """Update per-PIN price for 30 or 60 days. Audited; never alters existing subscriptions."""
+    """Save draft or publish per-PIN price for 30 or 60 days."""
     out = agent_pricing_svc.update_price(
-        db, admin_id, duration_days, body.price_per_pin_paise, note=body.note
+        db,
+        admin_id,
+        duration_days,
+        body.price_per_pin_paise,
+        note=body.note,
+        publish=body.publish,
     )
+    db.commit()
+    return out
+
+
+@router.post("/agent-pricing/{duration_days}/publish")
+def admin_publish_agent_pricing(
+    duration_days: int,
+    body: AgentPinPricingPublishIn | None = None,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Publish staged draft per-PIN price for 30 or 60 days."""
+    out = agent_pricing_svc.publish_price(
+        db,
+        admin_id,
+        duration_days,
+        note=body.note if body else None,
+    )
+    db.commit()
+    return out
+
+
+@router.post("/agent-pricing/{duration_days}/discard-draft")
+def admin_discard_agent_pricing_draft(
+    duration_days: int,
+    db: Session = Depends(get_db),
+    admin_id: int = Depends(require_admin_permission("settings.configure_platform")),
+):
+    """Discard staged draft per-PIN price for 30 or 60 days."""
+    out = agent_pricing_svc.discard_draft(db, admin_id, duration_days)
     db.commit()
     return out
 

@@ -30,18 +30,37 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
 
-def _tier_dict(row: AgentPinPricing) -> dict:
+def _tier_dict(row: AgentPinPricing, *, include_draft: bool = False) -> dict:
     paise = int(row.price_per_pin_paise)
-    return {
+    out = {
         "duration_days": int(row.duration_days),
         "price_per_pin_paise": paise,
         "price_per_pin_rupees": paise // 100 if paise % 100 == 0 else paise / 100,
         "currency": "INR",
         "is_active": bool(row.is_active),
         "version": int(row.version),
+        "published_at": row.published_at,
         "updated_by_user_id": int(row.updated_by_user_id) if row.updated_by_user_id is not None else None,
         "updated_at": row.updated_at,
     }
+    if include_draft:
+        draft_paise = (
+            int(row.draft_price_per_pin_paise)
+            if row.has_draft and row.draft_price_per_pin_paise is not None
+            else None
+        )
+        out.update(
+            {
+                "has_draft": bool(row.has_draft and draft_paise is not None),
+                "draft_price_per_pin_paise": draft_paise,
+                "draft_price_per_pin_rupees": (
+                    (draft_paise // 100 if draft_paise % 100 == 0 else draft_paise / 100)
+                    if draft_paise is not None
+                    else None
+                ),
+            }
+        )
+    return out
 
 
 def ensure_defaults(db: Session) -> None:
@@ -54,6 +73,8 @@ def ensure_defaults(db: Session) -> None:
                 AgentPinPricing(
                     duration_days=days,
                     price_per_pin_paise=DEFAULT_PRICES_PAISE[days],
+                    has_draft=False,
+                    published_at=_now(),
                     is_active=True,
                     version=1,
                 )
@@ -63,7 +84,7 @@ def ensure_defaults(db: Session) -> None:
         db.flush()
 
 
-def list_pricing(db: Session) -> list[dict]:
+def list_pricing(db: Session, *, include_draft: bool = False) -> list[dict]:
     ensure_defaults(db)
     rows = (
         db.query(AgentPinPricing)
@@ -71,7 +92,7 @@ def list_pricing(db: Session) -> list[dict]:
         .order_by(AgentPinPricing.duration_days)
         .all()
     )
-    return [_tier_dict(r) for r in rows]
+    return [_tier_dict(r, include_draft=include_draft) for r in rows]
 
 
 def get_tier(db: Session, duration_days: int) -> AgentPinPricing:
@@ -106,13 +127,7 @@ def calculate_total(db: Session, duration_days: int, selected_pin_count: int) ->
     return unit, selected_pin_count * unit
 
 
-def update_price(
-    db: Session,
-    admin_id: int,
-    duration_days: int,
-    price_per_pin_paise: int,
-    note: str | None = None,
-) -> dict:
+def _validate_inputs(duration_days: int, price_per_pin_paise: int) -> None:
     if duration_days not in SUPPORTED_DURATIONS:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -128,35 +143,20 @@ def update_price(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"price_per_pin_paise must be between {MIN_PRICE_PAISE} and {MAX_PRICE_PAISE}.",
         )
-    ensure_defaults(db)
-    row = (
-        db.query(AgentPinPricing)
-        .filter(AgentPinPricing.duration_days == duration_days)
-        .with_for_update()
-        .one()
-    )
-    if int(row.price_per_pin_paise) == price_per_pin_paise:
-        return {**_tier_dict(row), "changed": False}
 
-    now = _now()
-    before = {
-        "duration_days": int(row.duration_days),
-        "price_per_pin_paise": int(row.price_per_pin_paise),
-        "version": int(row.version),
-    }
-    row.price_per_pin_paise = price_per_pin_paise
-    row.version = int(row.version) + 1
-    row.updated_by_user_id = admin_id
-    row.updated_at = now
 
-    # Keep the catalogue Plan row aligned for future display without touching
-    # any existing Subscription snapshot.
+def _sync_catalogue_plan(
+    db: Session, admin_id: int, duration_days: int, price_per_pin_paise: int, now: datetime, note: str | None
+) -> None:
     plan_code = PIN_PLAN_CODE_BY_DURATION[duration_days]
     plan_row = db.query(Plan).filter(Plan.code == plan_code).first()
     if plan_row is not None:
         from . import subscriptions as sub_svc
 
         plan_row.price_paise = price_per_pin_paise
+        plan_row.has_draft = False
+        plan_row.draft_payload = None
+        plan_row.published_at = now
         plan_row.version = int(plan_row.version or 1) + 1
         plan_row.updated_at = now
         plan_row.updated_by_user_id = admin_id
@@ -169,6 +169,183 @@ def update_price(
                 changed_by_user_id=admin_id,
             )
         )
+
+
+def save_draft(
+    db: Session,
+    admin_id: int,
+    duration_days: int,
+    price_per_pin_paise: int,
+    note: str | None = None,
+) -> dict:
+    """Stage a draft per-PIN price without altering the live published price."""
+    _validate_inputs(duration_days, price_per_pin_paise)
+    ensure_defaults(db)
+    row = (
+        db.query(AgentPinPricing)
+        .filter(AgentPinPricing.duration_days == duration_days)
+        .with_for_update()
+        .one()
+    )
+    now = _now()
+    clean_note = (note or "").strip()[:500] or None
+    before = _tier_dict(row, include_draft=True)
+    row.draft_price_per_pin_paise = price_per_pin_paise
+    row.has_draft = True
+    row.updated_by_user_id = admin_id
+    row.updated_at = now
+    db.add(
+        AuditLog(
+            user_id=admin_id,
+            action="AGENT_PIN_PRICING_DRAFT_SAVED",
+            entity=f"agent_pin_pricing:{duration_days}",
+            before_json={"price_per_pin_paise": before["price_per_pin_paise"], "draft_price_per_pin_paise": before["draft_price_per_pin_paise"]},
+            after_json={"duration_days": int(row.duration_days), "draft_price_per_pin_paise": price_per_pin_paise, "note": clean_note},
+            created_at=now,
+        )
+    )
+    db.flush()
+    return {**_tier_dict(row, include_draft=True), "changed": True}
+
+
+def publish_price(
+    db: Session,
+    admin_id: int,
+    duration_days: int,
+    note: str | None = None,
+    *,
+    sync_plan: bool = True,
+) -> dict:
+    """Promote the staged draft per-PIN price to live published pricing."""
+    if duration_days not in SUPPORTED_DURATIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="duration_days must be 30 or 60.",
+        )
+    ensure_defaults(db)
+    row = (
+        db.query(AgentPinPricing)
+        .filter(AgentPinPricing.duration_days == duration_days)
+        .with_for_update()
+        .one()
+    )
+    if not row.has_draft or row.draft_price_per_pin_paise is None:
+        return {**_tier_dict(row, include_draft=True), "changed": False}
+    target_paise = int(row.draft_price_per_pin_paise)
+    _validate_inputs(duration_days, target_paise)
+    now = _now()
+    before = {
+        "duration_days": int(row.duration_days),
+        "price_per_pin_paise": int(row.price_per_pin_paise),
+        "version": int(row.version),
+    }
+    price_changed = int(row.price_per_pin_paise) != target_paise
+    row.price_per_pin_paise = target_paise
+    row.draft_price_per_pin_paise = None
+    row.has_draft = False
+    row.published_at = now
+    if price_changed:
+        row.version = int(row.version) + 1
+    row.updated_by_user_id = admin_id
+    row.updated_at = now
+    if sync_plan and price_changed:
+        _sync_catalogue_plan(db, admin_id, duration_days, target_paise, now, note)
+    clean_note = (note or "").strip()[:500] or None
+    db.add(
+        AuditLog(
+            user_id=admin_id,
+            action="AGENT_PIN_PRICING_PUBLISHED",
+            entity=f"agent_pin_pricing:{duration_days}",
+            before_json=before,
+            after_json={
+                "duration_days": int(row.duration_days),
+                "price_per_pin_paise": int(row.price_per_pin_paise),
+                "version": int(row.version),
+                "note": clean_note,
+            },
+            created_at=now,
+        )
+    )
+    db.flush()
+    return {**_tier_dict(row, include_draft=True), "changed": price_changed}
+
+
+def discard_draft(db: Session, admin_id: int, duration_days: int) -> dict:
+    if duration_days not in SUPPORTED_DURATIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="duration_days must be 30 or 60.",
+        )
+    ensure_defaults(db)
+    row = (
+        db.query(AgentPinPricing)
+        .filter(AgentPinPricing.duration_days == duration_days)
+        .with_for_update()
+        .one()
+    )
+    if not row.has_draft and row.draft_price_per_pin_paise is None:
+        return {**_tier_dict(row, include_draft=True), "changed": False}
+    now = _now()
+    before = {"draft_price_per_pin_paise": row.draft_price_per_pin_paise}
+    row.draft_price_per_pin_paise = None
+    row.has_draft = False
+    row.updated_by_user_id = admin_id
+    row.updated_at = now
+    db.add(
+        AuditLog(
+            user_id=admin_id,
+            action="AGENT_PIN_PRICING_DRAFT_DISCARDED",
+            entity=f"agent_pin_pricing:{duration_days}",
+            before_json=before,
+            after_json={"has_draft": False},
+            created_at=now,
+        )
+    )
+    db.flush()
+    return {**_tier_dict(row, include_draft=True), "changed": True}
+
+
+def update_price(
+    db: Session,
+    admin_id: int,
+    duration_days: int,
+    price_per_pin_paise: int,
+    note: str | None = None,
+    *,
+    publish: bool = True,
+    sync_plan: bool = True,
+) -> dict:
+    if not publish:
+        return save_draft(db, admin_id, duration_days, price_per_pin_paise, note=note)
+    _validate_inputs(duration_days, price_per_pin_paise)
+    ensure_defaults(db)
+    row = (
+        db.query(AgentPinPricing)
+        .filter(AgentPinPricing.duration_days == duration_days)
+        .with_for_update()
+        .one()
+    )
+    if int(row.price_per_pin_paise) == price_per_pin_paise and not row.has_draft:
+        return {**_tier_dict(row, include_draft=True), "changed": False}
+
+    now = _now()
+    before = {
+        "duration_days": int(row.duration_days),
+        "price_per_pin_paise": int(row.price_per_pin_paise),
+        "version": int(row.version),
+    }
+    price_changed = int(row.price_per_pin_paise) != price_per_pin_paise
+    row.price_per_pin_paise = price_per_pin_paise
+    row.draft_price_per_pin_paise = None
+    row.has_draft = False
+    row.published_at = now
+    if price_changed:
+        row.version = int(row.version) + 1
+    row.updated_by_user_id = admin_id
+    row.updated_at = now
+
+    if sync_plan and price_changed:
+        _sync_catalogue_plan(db, admin_id, duration_days, price_per_pin_paise, now, note)
 
     clean_note = (note or "").strip()[:500] or None
     db.add(
@@ -187,4 +364,4 @@ def update_price(
         )
     )
     db.flush()
-    return {**_tier_dict(row), "changed": True}
+    return {**_tier_dict(row, include_draft=True), "changed": True}

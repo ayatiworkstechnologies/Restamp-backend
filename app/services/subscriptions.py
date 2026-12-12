@@ -280,6 +280,12 @@ def update_plan(
         plan.has_draft = True
         plan.updated_at, plan.updated_by_user_id = t, admin_id
         db.flush()
+        if plan.code in ("RESTAMP_AGENT_PIN_30", "RESTAMP_AGENT_PIN_60") and "price_paise" in merged_valid:
+            from . import agent_pricing as agent_pricing_svc
+
+            agent_pricing_svc.save_draft(
+                db, admin_id, 30 if plan.code.endswith("_30") else 60, int(merged_valid["price_paise"]), note=clean_note
+            )
         _audit(db, admin_id, "PLAN_DRAFT_SAVED", f"plan:{plan.id}", before, {"draft_payload": merged_valid, "change_note": clean_note})
         return plan_to_dict(plan, _active_counts(db).get(plan.id, 0))
 
@@ -300,6 +306,13 @@ def update_plan(
     plan.version = (plan.version or 1) + 1
     plan.updated_at, plan.updated_by_user_id = t, admin_id
     db.flush()
+    if plan.code in ("RESTAMP_AGENT_PIN_30", "RESTAMP_AGENT_PIN_60") and plan.status == "ACTIVE":
+        from . import agent_pricing as agent_pricing_svc
+
+        agent_pricing_svc.update_price(
+            db, admin_id, 30 if plan.code.endswith("_30") else 60, int(plan.price_paise),
+            note=clean_note, publish=True, sync_plan=False,
+        )
     db.add(PlanVersion(plan_id=plan.id, version=plan.version, snapshot=_snapshot(plan),
                        change_note=clean_note or ("Published" if promote_draft else None), changed_by_user_id=admin_id))
     action = "PLAN_PUBLISHED" if promote_draft else ("PLAN_DRAFT_SAVED" if plan.status == "DRAFT" else "PLAN_UPDATED")
@@ -334,6 +347,13 @@ def publish_plan(db: Session, admin_id: int, plan_id: int, note: str | None = No
     plan.version = (plan.version or 1) + 1
     plan.updated_at, plan.updated_by_user_id = t, admin_id
     db.flush()
+    if plan.code in ("RESTAMP_AGENT_PIN_30", "RESTAMP_AGENT_PIN_60") and plan.status == "ACTIVE":
+        from . import agent_pricing as agent_pricing_svc
+
+        agent_pricing_svc.update_price(
+            db, admin_id, 30 if plan.code.endswith("_30") else 60, int(plan.price_paise),
+            note=clean_note, publish=True, sync_plan=False,
+        )
     db.add(PlanVersion(plan_id=plan.id, version=plan.version, snapshot=_snapshot(plan),
                        change_note=clean_note, changed_by_user_id=admin_id))
     _audit(db, admin_id, "PLAN_PUBLISHED", f"plan:{plan.id}", before, _snapshot(plan))
