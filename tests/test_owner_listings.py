@@ -20,14 +20,14 @@ def _setup_owner(client) -> tuple[dict, str]:
     token_out = register_phone(client, "+919876543210")
     token = token_out["access_token"]
 
-    # Upgrade role to OWNER
+    # Upgrade role to OWNER via real posting plan fixture
+    grant_test_posting_plan(client, auth_header(token))
     r = client.post(
         "/users/me/role",
         json={"role": "OWNER"},
         headers=auth_header(token),
     )
     assert r.status_code == 200, r.text
-    grant_test_posting_plan(client, auth_header(token))
     # Re-verify profile or use token (role is evaluated from DB / token)
     return token_out, token
 
@@ -166,8 +166,8 @@ def _setup_owner_with_phone(client, phone: str) -> str:
     """Register a fresh user on a dedicated phone and upgrade to OWNER."""
     token_out = register_phone(client, phone)
     token = token_out["access_token"]
-    r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(client, auth_header(token))
+    r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return token
 

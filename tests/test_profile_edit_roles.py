@@ -1,7 +1,7 @@
 """Regression tests for consistent profile editing across Buyer, Owner, and Dealer roles."""
 from sqlalchemy import text
 
-from tests.conftest import auth_header, register_phone
+from tests.conftest import auth_header, grant_test_role, register_phone
 
 
 def test_edit_profile_works_across_buyer_owner_and_dealer_roles(client):
@@ -9,6 +9,8 @@ def test_edit_profile_works_across_buyer_owner_and_dealer_roles(client):
     phone = "+916000009101"
     tok = register_phone(c, phone)
     h = auth_header(tok["access_token"])
+    for role in ("BUYER", "OWNER", "BROKER"):
+        grant_test_role(c, tok["user_id"], role)
 
     # 1. Buyer role
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
@@ -51,6 +53,8 @@ def test_edit_profile_blocks_unverified_phone_override_and_invalid_names(client)
     phone = "+916000009102"
     tok = register_phone(c, phone)
     h = auth_header(tok["access_token"])
+    for role in ("BUYER", "OWNER", "BROKER"):
+        grant_test_role(c, tok["user_id"], role)
 
     # Empty / whitespace / >255 chars rejected across roles
     for role in ("BUYER", "OWNER", "BROKER"):
@@ -105,6 +109,7 @@ def test_edit_profile_preserves_email_verification_status(client):
     assert verify_res.status_code == 200, verify_res.text
     assert verify_res.json()["verified"] is True
 
+    grant_test_role(c, tok["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     after_edit = c.patch("/users/me", json={"display_name": "Meera Dealer"}, headers=h).json()
     assert after_edit["email"] == "dealer.person@example.com"

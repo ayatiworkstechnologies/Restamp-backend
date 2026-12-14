@@ -24,7 +24,7 @@ from app.config import parse_free_owner_posting_limit
 from app.db import SessionLocal, engine
 from app.services import owner_listings as owner_svc
 from app.services import subscriptions as sub_svc
-from tests.conftest import auth_header, captured_otp_code, fresh_pincode
+from tests.conftest import auth_header, captured_otp_code, fresh_pincode, grant_test_role
 from tests.test_admin import _admin
 from tests.test_owner_photos import JPEG_BYTES
 
@@ -36,7 +36,7 @@ def _phone() -> str:
     return f"+916889{_n['i']:06d}"
 
 
-def _register(c, account_type: str | None = None):
+def _register(c, account_type: str | None = None, *, grant_entitlement: bool = True):
     phone = _phone()
     assert c.post("/auth/otp/request", json={"phone": phone}).status_code == 200
     body = {"phone": phone, "code": captured_otp_code(phone)}
@@ -44,7 +44,13 @@ def _register(c, account_type: str | None = None):
         body["account_type"] = account_type
     r = c.post("/auth/otp/verify", json=body)
     assert r.status_code == 200, r.text
-    return auth_header(r.json()["access_token"]), r.json()["user_id"]
+    h = auth_header(r.json()["access_token"])
+    uid = r.json()["user_id"]
+    if grant_entitlement and account_type:
+        norm = "BROKER" if account_type == "DEALER" else account_type
+        grant_test_role(c, uid, norm)
+        c.post("/users/me/role", json={"role": norm}, headers=h)
+    return h, uid
 
 
 def _post_listing(c, h, title_prefix: str = "Free Owner"):
@@ -207,27 +213,18 @@ def test_dealer_and_buyer_permissions_unchanged(client, monkeypatch):
     monkeypatch.setenv("RESTAMP_FREE_OWNER_POSTING_LIMIT", "2")
     c, _s = client
 
-    # Buyer in BUYER mode -> 403; Buyer in OWNER mode -> 402 POSTER_PLAN_REQUIRED (NONE)
-    bh, _buid = _register(c)
+    # Unentitled Buyer or Dealer cannot self-switch to OWNER (403) and cannot post (403)
+    bh, _buid = _register(c, grant_entitlement=False)
     assert c.get("/users/me/capabilities", headers=bh).json()["can_post"] is False
     assert _post_listing(c, bh).status_code == 403
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=bh).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=bh).status_code == 403
     assert c.get("/users/me/capabilities", headers=bh).json()["can_post"] is False
-    r_buyer_owner = _post_listing(c, bh)
-    assert r_buyer_owner.status_code == 402
-    assert r_buyer_owner.json()["detail"]["code"] == "POSTER_PLAN_REQUIRED"
-    assert r_buyer_owner.json()["detail"]["poster_plan_status"] == "NONE"
 
-    # Dealer in BROKER mode -> 403; Dealer in OWNER mode without Owner plan -> 402 POSTER_PLAN_REQUIRED
     dh, _duid = _register(c, "DEALER")
     assert c.get("/users/me/capabilities", headers=dh).json()["can_post"] is False
     assert _post_listing(c, dh).status_code == 403
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 403
     assert c.get("/users/me/capabilities", headers=dh).json()["can_post"] is False
-    r_dealer_owner = _post_listing(c, dh)
-    assert r_dealer_owner.status_code == 402
-    assert r_dealer_owner.json()["detail"]["code"] == "POSTER_PLAN_REQUIRED"
-    assert r_dealer_owner.json()["detail"]["poster_plan_status"] == "NONE"
 
 
 def test_photo_upload_respects_ownership_and_validation_for_free_owner(client, monkeypatch, tmp_path):

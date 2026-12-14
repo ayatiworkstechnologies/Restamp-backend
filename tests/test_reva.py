@@ -186,7 +186,11 @@ def test_reva_chat_transport_body_cap(client):
 
 def test_reva_chat_rate_limit_shared_storage(client):
     """Per-IP fixed window counts across requests; header carries Retry-After."""
-    c, _ = client
+    from sqlalchemy import text
+
+    c, session = client
+    session.execute(text("DELETE FROM rate_limit_windows WHERE bucket_key LIKE 'chat:%'"))
+    session.flush()
     with patch.object(settings, "CHAT_RPM_PER_IP", 2), patch.object(settings, "CHAT_RPH_PER_IP", 100):
         assert c.post("/chat", json={"message": "one"}).status_code == 200
         assert c.post("/chat", json={"message": "two"}).status_code == 200

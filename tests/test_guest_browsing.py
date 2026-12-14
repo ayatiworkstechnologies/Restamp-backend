@@ -4,7 +4,16 @@ restamp_dev only. No real SMS/network calls.
 """
 import json
 
-from tests.conftest import seed_verified, admin_verify, grant_test_posting_plan, auth_header, register_phone, fresh_pincode
+from tests.conftest import (
+    admin_verify,
+    auth_header,
+    fixture_admin_headers,
+    fresh_pincode,
+    grant_test_posting_plan,
+    grant_test_role,
+    register_phone,
+    seed_verified,
+)
 
 OWNER_PHONE = "+919840123456"
 LISTING_PHONE = "+919840654321"
@@ -17,8 +26,8 @@ def _owner(c):
     _SEQ["n"] += 1
     out = register_phone(c, OWNER_PHONE)
     token = out["access_token"]
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(c, auth_header(token))
+    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return token
 
@@ -45,6 +54,9 @@ def _create(c, token, deal, title=None):
     assert r.status_code == 201, r.text
     lid = r.json()["listing_id"]
     seed_verified(c, lid)  # setup only (verification itself: admin-only)
+    ah = fixture_admin_headers(c)
+    for item in c.get("/admin/media", params={"listing_id": lid}, headers=ah).json()["items"]:
+        c.post(f"/admin/media/{item['id']}/approve", headers=ah)
     return lid
 
 
@@ -215,8 +227,10 @@ def test_enquiry_403_means_wrong_role(client):
     assert r.status_code == 200 and r.json()["own_listing"] is True, r.text
     # BROKER (agent) passes the role gate but is area-limited: with no plan
     # area the enquiry is refused with the upgrade code, not the role error.
-    broker = register_phone(c, "+919100888803")["access_token"]
-    c.post("/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker))
+    broker_reg = register_phone(c, "+919100888803")
+    broker = broker_reg["access_token"]
+    grant_test_role(c, broker_reg["user_id"], "BROKER")
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker)).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(broker))
     assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED", r.text
@@ -224,13 +238,16 @@ def test_enquiry_403_means_wrong_role(client):
     # role gate now passes. `lid` is this account's OWN listing, so the
     # request reaches the self-enquiry rule (422, added in the 2026-10-30
     # security review) instead of the 403 role refusal.
-    c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(token))
+    uid_owner = c.get("/users/me/role", headers=auth_header(token)).json()["user_id"]
+    grant_test_role(c, uid_owner, "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(token)).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(token))
     assert r.status_code == 422, r.text
     assert r.json() == {"detail": "Cannot enquire on your own listing"}, r.text
     # The broker switching to BUYER gets the full buyer path on that listing.
-    c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(broker))
+    grant_test_role(c, broker_reg["user_id"], "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(broker)).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(broker))
     assert r.status_code in (200, 201), r.text

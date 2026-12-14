@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from app.services import agent_plans as plan_svc
 from app.services import localities as loc_svc
-from tests.conftest import register_master_groups_for_localities, auth_header, register_phone
+from tests.conftest import register_master_groups_for_localities, auth_header, ccavenue_checkout_and_verify, register_phone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "..", "scripts", "agent_picker_localities.txt")
@@ -164,7 +164,18 @@ def test_agent_rules_unchanged_after_loading_the_picker_catalog(client):
         if (lambda res: res and len(res[0].postcode_ids) == 1)(loc_svc.resolve(session, [n]))
     ]
     assert len(names) >= 6
-    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": names[:3]}, headers=h).status_code == 200
+    gids = [
+        int(row[0])
+        for row in session.execute(
+            text(
+                "SELECT DISTINCT g.id FROM agent_location_groups g "
+                "JOIN postcodes p ON p.pincode=g.pincode JOIN localities l ON l.id=p.locality_id "
+                "WHERE l.name IN :names"
+            ).bindparams(__import__("sqlalchemy").bindparam("names", expanding=True)),
+            {"names": list(names[:3])},
+        ).fetchall()
+    ]
+    assert ccavenue_checkout_and_verify(c, h, {"kind": "agent", "code": "agent-starter", "group_ids": gids})[1]["activated"] is True
     payments = session.execute(text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": uid}).scalar()
     end = session.execute(text("SELECT end_date FROM subscriptions WHERE user_id=:u AND status='ACTIVE'"),
                           {"u": uid}).scalar()
@@ -279,6 +290,5 @@ def test_reviewed_catalog_gives_agents_the_approved_localities_only(client):
     _n["i"] += 1
     tok = register_phone(c, f"+916773{_n['i']:06d}")
     h = auth_header(tok["access_token"])
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": wanted + ["ECR"]}, headers=h)
-    assert r.status_code == 200, r.text
-    assert sorted(r.json()["localities"]) == sorted(wanted) and r.json()["unmatched_localities"] == ["ECR"]
+    _, v = ccavenue_checkout_and_verify(c, h, {"kind": "agent", "code": "agent-starter", "localities": wanted + ["ECR"]})
+    assert sorted(v["localities"]) == sorted(wanted) and v["unmatched_localities"] == ["ECR"]

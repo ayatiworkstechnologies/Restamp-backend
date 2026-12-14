@@ -47,8 +47,8 @@ AYATIWORKS_DETAILS_FIXTURE = {
 def _owner(c, phone: str) -> dict[str, str]:
     tok = register_phone(c, phone)["access_token"]
     h = auth_header(tok)
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     grant_test_posting_plan(c, h)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     return h
 
 

@@ -28,9 +28,9 @@ from tests.test_owner_photos import JPEG_BYTES, PNG_1PX, _mock_cloud
 
 def _setup_owner(client, phone: str) -> str:
     tok = register_phone(client, phone)["access_token"]
+    grant_test_posting_plan(client, auth_header(tok))
     r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(tok))
     assert r.status_code == 200, r.text
-    grant_test_posting_plan(client, auth_header(tok))
     return tok
 
 

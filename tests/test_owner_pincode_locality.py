@@ -15,7 +15,13 @@ from sqlalchemy import text
 
 from app.services import localities as loc_svc
 from app.services.owner_listings import PINCODE_LOCALITY_MISMATCH
-from tests.conftest import grant_test_posting_plan, auth_header, fresh_pincode, register_phone
+from tests.conftest import (
+    auth_header,
+    free_chennai_service_pincode,
+    fresh_pincode,
+    grant_test_posting_plan,
+    register_phone,
+)
 
 _n = {"i": 0}
 
@@ -24,8 +30,8 @@ def _owner(c):
     _n["i"] += 1
     tok = register_phone(c, f"+916775{_n['i']:06d}")
     h = auth_header(tok["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     grant_test_posting_plan(c, h)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     return h
 
 
@@ -102,7 +108,7 @@ def test_spelling_variants_and_aliases_of_the_owning_locality_are_accepted(clien
     c, session = client
     h = _owner(c)
     run = uuid.uuid4().hex[:5].upper()
-    name, pin = f"Q{run}. Nagar", fresh_pincode(c)
+    name, pin = f"Q{run}. Nagar", free_chennai_service_pincode(session)
     alias = f"Qalias{run}pet"
     loc_svc.load_master(session, [loc_svc.MasterRow(name, pin, (alias,))])
     session.flush()

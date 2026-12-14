@@ -94,18 +94,17 @@ def grant_role(db: Session, user_id: int, role: str, *, source: str = "SYSTEM") 
 
 
 def get_available_roles(db: Session, user_id: int) -> list[str]:
-    """Authoritative roles the account holds for login routing and role selection.
+    """Authoritative entitled roles the account holds for login routing and Switch Role.
 
-    Combines:
-    - the account's initial registered role (earliest RoleHistory row, or
-      poster_type / current_role fallback), and
-    - roles unlocked by this user's own purchased or assigned plans
-      (excluding RESTAMP_BUYER_FREE, which never forces Buyer onto an
-      Owner-only or Dealer-only account), plus ContactCreditLedger purchases
-      which grant BUYER.
+    Entitlements come ONLY from:
+    - persisted `user_roles` grants excluding provisional `REGISTRATION` rows
+      (covers BACKFILL for existing accounts, PAYMENT, SUBSCRIPTION, TRIAL, ADMIN),
+    - `users.poster_type` (OWNER/BROKER, set only by backfill/payment/admin activation),
+    - ACTIVE/EXPIRED paid subscriptions (excluding RESTAMP_BUYER_FREE), and
+    - ContactCreditLedger purchases (which grant BUYER).
 
-    App mode switches alone never grant new roles, and one user's purchases
-    never grant roles to another user.
+    Selecting a role during onboarding NEVER grants an entitlement. App mode
+    switches alone never grant new roles, and unentitled new users receive `[]`.
     """
     user = db.get(User, user_id)
     if user is None:
@@ -114,27 +113,16 @@ def get_available_roles(db: Session, user_id: int) -> list[str]:
     roles: set[str] = set()
     persisted_roles = (
         db.query(UserRole.role)
-        .filter(UserRole.user_id == user_id, UserRole.role.in_(USER_ROLES))
+        .filter(
+            UserRole.user_id == user_id,
+            UserRole.role.in_(USER_ROLES),
+            UserRole.source != "REGISTRATION",
+        )
         .all()
     )
     for (persisted_role,) in persisted_roles:
         if persisted_role in USER_ROLES:
             roles.add(persisted_role)
-
-    first_hist = (
-        db.query(RoleHistory.role)
-        .filter(RoleHistory.user_id == user_id)
-        .order_by(RoleHistory.id.asc())
-        .first()
-    )
-    if first_hist and first_hist[0] in USER_ROLES:
-        roles.add(first_hist[0])
-    elif user.poster_type in ("OWNER", "BROKER"):
-        roles.add(user.poster_type)
-    else:
-        cur = get_current_role(db, user_id)
-        if cur in USER_ROLES:
-            roles.add(cur)
 
     if user.poster_type in ("OWNER", "BROKER"):
         roles.add(user.poster_type)
@@ -167,8 +155,36 @@ def get_available_roles(db: Session, user_id: int) -> list[str]:
     if has_credit_purchase:
         roles.add("BUYER")
 
-    ordered = [r for r in USER_ROLES if r in roles]
-    return ordered or ["BUYER"]
+    return [r for r in USER_ROLES if r in roles]
+
+
+def get_pending_role(db: Session, user_id: int) -> str | None:
+    """Return the selected/pending onboarding role when the account has no
+    purchased role entitlement yet, otherwise None."""
+    if get_available_roles(db, user_id):
+        return None
+    latest = (
+        db.query(RoleHistory.role)
+        .filter(RoleHistory.user_id == user_id)
+        .order_by(RoleHistory.id.desc())
+        .first()
+    )
+    if latest and latest[0] in USER_ROLES:
+        return latest[0]
+    return None
+
+
+def resolve_effective_active_role(db: Session, user: User, avail: list[str] | None = None) -> str | None:
+    """Return the active role ONLY when it is genuinely entitled on this account."""
+    entitled = get_available_roles(db, user.id) if avail is None else avail
+    if not entitled:
+        return None
+    cur = get_current_role(db, user.id)
+    if cur in entitled:
+        return cur
+    if user.poster_type in entitled:
+        return user.poster_type
+    return entitled[0]
 
 
 def complete_registration(
@@ -237,10 +253,6 @@ def complete_registration(
     elif email is not None:
         cleaned_email = email.strip()
         user.email = cleaned_email if cleaned_email else None
-    if norm_role in ("OWNER", "BROKER"):
-        user.poster_type = norm_role
-    else:
-        user.poster_type = None
 
     if not has_phone and cleaned_phone:
         try:
@@ -256,31 +268,28 @@ def complete_registration(
                 )
             raise
 
-    current = db.get(UserCurrentRole, user_id)
-    if current is None:
-        db.add(UserCurrentRole(user_id=user_id, role=norm_role))
-    else:
-        current.role = norm_role
-
-    has_paid_sub = (
-        db.query(Subscription.id)
-        .join(Plan, Plan.id == Subscription.plan_id)
-        .filter(
-            Subscription.user_id == user_id,
-            Plan.code != BUYER_FREE_PLAN_CODE,
+    existing_avail = get_available_roles(db, user_id)
+    if not existing_avail:
+        # Registration selection only records the pending plan choice; never grant
+        # an entitlement or poster_type or active role before verified payment.
+        user.poster_type = None
+        db.query(UserCurrentRole).filter(UserCurrentRole.user_id == user_id).delete(
+            synchronize_session=False
         )
-        .first()
-        is not None
-    )
-    if not has_paid_sub:
         db.query(RoleHistory).filter(RoleHistory.user_id == user_id).delete(
             synchronize_session=False
         )
-        db.query(UserRole).filter(UserRole.user_id == user_id).delete(
-            synchronize_session=False
-        )
+        db.query(UserRole).filter(
+            UserRole.user_id == user_id, UserRole.source == "REGISTRATION"
+        ).delete(synchronize_session=False)
+    else:
+        target_active = norm_role if norm_role in existing_avail else existing_avail[0]
+        current = db.get(UserCurrentRole, user_id)
+        if current is None:
+            db.add(UserCurrentRole(user_id=user_id, role=target_active))
+        else:
+            current.role = target_active
     db.add(RoleHistory(user_id=user_id, role=norm_role))
-    grant_role(db, user_id, norm_role, source="REGISTRATION")
     db.flush()
     if user.email:
         from . import email as email_svc
@@ -301,18 +310,18 @@ def complete_registration(
 def create_user(
     db: Session, display_name: str, avatar_url: str | None = None, poster_type: str | None = None
 ) -> User:
-    """Create the ONE canonical account. `poster_type` (OWNER/BROKER) is the
-    declared registration account type: it sets the exclusive poster type and
-    the starting mode, and grants no posting right (that needs a plan)."""
+    """Create the ONE canonical account without granting any unpaid role.
+
+    Optional `poster_type` (OWNER/BROKER) is stored only as a pending role
+    hint in `role_history` — never in `poster_type`, `user_roles`, or
+    `user_current_role` until payment or admin activation grants it."""
     if poster_type not in (None, "OWNER", "BROKER"):
         raise ValueError("invalid poster_type")
-    user = User(display_name=display_name, avatar_url=avatar_url, status="active", poster_type=poster_type)
+    user = User(display_name=display_name, avatar_url=avatar_url, status="active", poster_type=None)
     db.add(user)
     db.flush()  # assign id without committing (caller owns the transaction)
-    mode = poster_type or "BUYER"
-    db.add(UserCurrentRole(user_id=user.id, role=mode))
-    db.add(RoleHistory(user_id=user.id, role=mode))
-    grant_role(db, user.id, mode, source="REGISTRATION")
+    if poster_type in ("OWNER", "BROKER"):
+        db.add(RoleHistory(user_id=user.id, role=poster_type))
     return user
 
 
@@ -351,18 +360,22 @@ def build_me_out(db: Session, user: User):
     phone = next((r.provider_identifier for r in identities if r.provider == "phone"), None)
     email_state = email_svc.get_status(db, int(user.id))
     resolved_email = email_state["email"] if email_state["email"] is not None else user.email
+    avail = get_available_roles(db, user.id)
+    effective_role = resolve_effective_active_role(db, user, avail)
+    pending_role = get_pending_role(db, user.id)
     return schemas.MeOut(
         id=user.id,
         display_name=user.display_name,
         phone=phone,
         email=resolved_email,
         email_verified=bool(email_state["verified"]),
-        role=get_current_role(db, user.id),
+        role=effective_role,
         providers=providers,
         is_admin=is_admin(db, user.id),
         profile_completed=is_profile_completed(user, db),
-        available_roles=get_available_roles(db, user.id),
+        available_roles=avail,
         capabilities=capabilities.capabilities(db, user.id),
+        pending_role=pending_role,
         owner_payment_prompt_seen_at=user.owner_payment_prompt_seen_at,
         dealer_payment_prompt_seen_at=user.dealer_payment_prompt_seen_at,
     )
@@ -384,7 +397,8 @@ def mark_first_login_complete(db: Session, user_id: int, role: str) -> User:
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     avail = get_available_roles(db, user_id)
-    if role not in avail:
+    pending = get_pending_role(db, user_id)
+    if role not in avail and role != pending:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Not authorized for {role} role",
@@ -415,10 +429,16 @@ def list_role_history(db: Session, user_id: int) -> list[RoleHistory]:
 
 
 def set_current_role(db: Session, user_id: int, role: str) -> str:
-    """Switch current role; appends history. ADMIN is rejected here by design."""
+    """Switch active role only among roles the account is entitled to hold."""
     if role not in USER_ROLES:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Unknown role")
     get_user(db, user_id)
+    avail = get_available_roles(db, user_id)
+    if role not in avail:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{role} role requires an active plan or purchase first",
+        )
     current = db.get(UserCurrentRole, user_id)
     if current is None:
         db.add(UserCurrentRole(user_id=user_id, role=role))

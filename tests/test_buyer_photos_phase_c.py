@@ -1,5 +1,19 @@
 """Phase C regression: Buyer & Dealer detail photo metadata + category preservation."""
-from tests.conftest import admin_verify, auth_header, fresh_pincode, grant_test_posting_plan, register_phone
+from tests.conftest import (
+    admin_verify,
+    auth_header,
+    fixture_admin_headers,
+    fresh_pincode,
+    grant_test_posting_plan,
+    register_phone,
+)
+
+
+def _approve_listing_media(c, lid: int) -> None:
+    ah = fixture_admin_headers(c)
+    items = c.get("/admin/media", params={"listing_id": lid}, headers=ah).json()["items"]
+    for item in items:
+        assert c.post(f"/admin/media/{item['id']}/approve", headers=ah).status_code == 200
 from tests.test_owner_photos import PNG_1PX, _mock_cloud, _upload
 
 _SEQ = {"n": 0}
@@ -18,8 +32,8 @@ def test_buyer_detail_preserves_uploaded_photo_categories_and_cover(client, tmp_
     _SEQ["n"] += 1
     out = register_phone(c, f"+91918900{_SEQ['n']:04d}")
     token = out["access_token"]
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
     grant_test_posting_plan(c, auth_header(token))
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
 
     create_res = c.post(
         "/owner/listings",
@@ -44,6 +58,7 @@ def test_buyer_detail_preserves_uploaded_photo_categories_and_cover(client, tmp_
         assert up.status_code == 201, up.text
 
     assert admin_verify(c, lid).status_code == 200
+    _approve_listing_media(c, lid)
 
     detail = c.get(f"/buyer/listings/{lid}")
     assert detail.status_code == 200, detail.text
@@ -65,8 +80,8 @@ def test_buyer_detail_keeps_legacy_uncategorized_photos_null_category(client, mo
     _SEQ["n"] += 1
     out = register_phone(c, f"+91918900{_SEQ['n']:04d}")
     token = out["access_token"]
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
     grant_test_posting_plan(c, auth_header(token))
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
 
     create_res = c.post(
         "/owner/listings",
@@ -90,6 +105,7 @@ def test_buyer_detail_keeps_legacy_uncategorized_photos_null_category(client, mo
     assert create_res.status_code == 201, create_res.text
     lid = create_res.json()["listing_id"]
     assert admin_verify(c, lid).status_code == 200
+    _approve_listing_media(c, lid)
 
     body = c.get(f"/buyer/listings/{lid}").json()
     assert body["photo_count"] == 2

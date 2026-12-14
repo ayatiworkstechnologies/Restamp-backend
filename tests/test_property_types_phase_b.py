@@ -11,8 +11,8 @@ def _owner(c):
     _SEQ["n"] += 1
     out = register_phone(c, f"+91918800{_SEQ['n']:04d}")
     token = out["access_token"]
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
     grant_test_posting_plan(c, auth_header(token))
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token)).status_code == 200
     return token
 
 

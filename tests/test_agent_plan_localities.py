@@ -13,7 +13,13 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import register_master_group, auth_header, make_postcode, register_phone
+from tests.conftest import (
+    auth_header,
+    ccavenue_checkout_and_verify,
+    make_postcode,
+    register_master_group,
+    register_phone,
+)
 
 _n = {"i": 0}
 
@@ -58,13 +64,24 @@ GRANTS = "SELECT COUNT(*) FROM broker_postcode_access_current WHERE broker_user_
 HISTORY = "SELECT COUNT(*) FROM broker_postcode_access_history WHERE broker_user_id=:u"
 
 
+def _gids_for_pids(session, pids):
+    return [
+        int(session.execute(text("SELECT id FROM agent_location_groups WHERE postcode_id=:p"), {"p": pid}).scalar())
+        for pid in pids
+    ]
+
+
 def _starter_with_three(c, session):
     h, uid = _agent(c)
     places = _places(session, 6)
     names = [n for n, _ in places]
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": names[:3]}, headers=h)
-    assert r.status_code == 200, r.text
-    assert r.json()["locality_limit"] == 5 and len(_bare(r.json()["localities"])) == 3
+    gids = _gids_for_pids(session, [pid for _, pid in places[:3]])
+    _, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "agent-starter", "group_ids": gids, "duration_days": 30}
+    )
+    assert vr["activated"] is True
+    plan = c.get("/broker/plan", headers=h).json()
+    assert plan["locality_limit"] == 5 and len(_bare(plan["localities"])) == 3
     return h, uid, names, places
 
 
@@ -182,9 +199,12 @@ def test_agents_are_isolated(client):
     c, session = client
     h, uid, names, _ = _starter_with_three(c, session)
     other_h, other_uid = _agent(c)
-    other_names = [n for n, _ in _places(session, 2)]
-    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": other_names[:1]},
-                  headers=other_h).status_code == 200
+    other_places = _places(session, 2)
+    other_names = [n for n, _ in other_places]
+    other_gids = _gids_for_pids(session, [other_places[0][1]])
+    assert ccavenue_checkout_and_verify(
+        c, other_h, {"kind": "agent", "code": "agent-starter", "group_ids": other_gids, "duration_days": 30}
+    )[1]["activated"] is True
     before = _count(session, GRANTS, uid)
     assert c.post("/broker/plan/localities", json={"localities": [other_names[1]]}, headers=other_h).status_code == 200
     assert _count(session, GRANTS, uid) == before
@@ -196,9 +216,14 @@ def test_spelling_variants_resolve_to_the_same_locality(client):
     h, uid = _agent(c)
     run = uuid.uuid4().hex[:5].upper()
     places = _places(session, 1, names=[f"Q{run} Nagar"])
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [f"Q{run}. Nagar"]}, headers=h)
-    assert r.status_code == 200 and _bare(r.json()["localities"]) == [places[0][0]]
+    gids = _gids_for_pids(session, [places[0][1]])
+    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [f"Q{run}. Nagar"]}, headers=h).status_code == 410
+    assert ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "agent-starter", "group_ids": gids, "duration_days": 30}
+    )[1]["activated"] is True
+    assert _bare(c.get("/broker/plan", headers=h).json()["localities"]) == [places[0][0]]
     # Re-adding it under another spelling is a duplicate, not a new locality.
-    again = c.post("/broker/plan/localities", json={"localities": [f"q{run}nagar"]}, headers=h)
-    assert again.status_code == 200 and _bare(again.json()["added_localities"]) == []
-    assert again.json()["localities_remaining"] == 4
+    for variant in (f"Q{run}. Nagar", f"q{run}nagar"):
+        again = c.post("/broker/plan/localities", json={"localities": [variant]}, headers=h)
+        assert again.status_code == 200 and _bare(again.json()["added_localities"]) == []
+        assert again.json()["localities_remaining"] == 4

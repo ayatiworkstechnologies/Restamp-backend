@@ -10,13 +10,12 @@ Rollback-isolated; counts asserted as deltas.
 """
 from sqlalchemy import text
 
-from tests.conftest import auth_header
+from tests.conftest import auth_header, ccavenue_checkout_and_verify
 from tests.test_admin import _admin, _user
 
 
-def _subscribe(c, h, code="RESTAMP_BUYER_PLUS"):
-    r = c.post(f"/buyer/plans/{code}/subscribe", headers=h)
-    assert r.status_code == 200, r.text
+def _subscribe(c, h, monkeypatch, code="RESTAMP_BUYER_PLUS"):
+    ccavenue_checkout_and_verify(c, h, {"kind": "buyer", "code": code}, monkeypatch)
 
 
 def test_billing_reads_require_admin(client):
@@ -41,34 +40,36 @@ def test_billing_reads_need_reports_view(client):
     assert c.get("/admin/payments", headers=h2).status_code == 200
 
 
-def test_simulated_subscription_is_flagged_never_a_real_payment(client):
+def test_simulated_subscription_is_flagged_never_a_real_payment(client, monkeypatch):
     c, session = client
     ah, _ = _admin(c, session)
     bh, buyer_id = _user(c, "BUYER")
-    _subscribe(c, bh)
+    # Retired simulated endpoint refuses with 410
+    assert c.post("/buyer/plans/RESTAMP_BUYER_PLUS/subscribe", headers=bh).status_code == 410
+    _subscribe(c, bh, monkeypatch)
 
     subs = c.get(f"/admin/subscriptions?user_id={buyer_id}", headers=ah).json()
     assert subs["total"] == 1
     row = subs["items"][0]
     assert row["plan_code"] == "RESTAMP_BUYER_PLUS"
     assert row["status"] == "ACTIVE"
-    assert row["simulated"] is True and row["payment_provider"] == "SIMULATED"
-    assert row["user_id"] == buyer_id and row["end_date"] is not None
+    assert row["simulated"] is False and row["payment_provider"] == "CCAVENUE"
+    assert row["user_id"] == buyer_id and row["end_date"] is None
 
     pays = c.get(f"/admin/payments?user_id={buyer_id}", headers=ah).json()
     assert pays["total"] == 1
     p = pays["items"][0]
-    assert p["simulated"] is True and p["provider"] == "SIMULATED"
-    assert p["provider_payment_id"] is None  # a SIM-… id is never shown as a transaction id
+    assert p["simulated"] is False and p["provider"] == "CCAVENUE"
+    assert p["provider_payment_id"] is not None
     assert p["amount_paise"] == row["price_paise"]
     assert set(p) .isdisjoint({"idempotency_key", "provider_order_id"})
 
 
-def test_expired_status_is_derived_and_filters_work(client):
+def test_expired_status_is_derived_and_filters_work(client, monkeypatch):
     c, session = client
     ah, _ = _admin(c, session)
     bh, buyer_id = _user(c, "BUYER")
-    _subscribe(c, bh)
+    _subscribe(c, bh, monkeypatch)
     session.execute(text("UPDATE subscriptions SET end_date = NOW() - INTERVAL 1 DAY WHERE user_id=:u"), {"u": buyer_id})
     session.flush()
 
@@ -81,12 +82,12 @@ def test_expired_status_is_derived_and_filters_work(client):
     assert c.get("/admin/payments?page_size=101", headers=ah).status_code == 422
 
 
-def test_pagination_and_reads_never_write(client):
+def test_pagination_and_reads_never_write(client, monkeypatch):
     c, session = client
     ah, _ = _admin(c, session)
     bh, buyer_id = _user(c, "BUYER")
-    _subscribe(c, bh, "RESTAMP_BUYER_PLUS")
-    _subscribe(c, bh, "RESTAMP_BUYER_PRO")
+    _subscribe(c, bh, monkeypatch, "RESTAMP_BUYER_PLUS")
+    _subscribe(c, bh, monkeypatch, "RESTAMP_BUYER_PRO")
     before = session.execute(text("SELECT COUNT(*) FROM audit_logs")).scalar()
 
     p1 = c.get(f"/admin/subscriptions?user_id={buyer_id}&page_size=1&page=1", headers=ah).json()

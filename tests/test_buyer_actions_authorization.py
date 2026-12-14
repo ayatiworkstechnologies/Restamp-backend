@@ -31,7 +31,15 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import seed_verified, admin_verify, grant_test_posting_plan, auth_header, register_phone, fresh_pincode
+from tests.conftest import (
+    admin_verify,
+    auth_header,
+    fresh_pincode,
+    grant_test_posting_plan,
+    grant_test_role,
+    register_phone,
+    seed_verified,
+)
 
 _SEQ = {"n": 0}
 FUTURE = lambda days=7: (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
@@ -47,17 +55,20 @@ def _owner(c, phone=None):
     """An account in OWNER mode (e.g. it just posted a property)."""
     out = _register(c, phone)
     token = out["access_token"]
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(c, auth_header(token))
+    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     assert r.json()["role"] == "OWNER", r.text
     return out, token
 
 
 def _buyer(c, phone=None):
-    """An account whose current role is BUYER (the default for new users)."""
+    """An account whose current role is BUYER (entitled in test setup)."""
     out = _register(c, phone)
-    r = c.get("/users/me/role", headers=auth_header(out["access_token"]))
+    h = auth_header(out["access_token"])
+    grant_test_role(c, out["user_id"], "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
+    r = c.get("/users/me/role", headers=h)
     assert r.status_code == 200, r.text
     assert r.json()["role"] == "BUYER", r.text
     return out
@@ -162,6 +173,7 @@ def test_enquiry_rejects_non_buyer_roles(client):
     assert r.json() == {"detail": "Cannot enquire on your own listing"}, r.text
 
     broker = _register(c)
+    grant_test_role(c, broker["user_id"], "BROKER")
     r = c.post(
         "/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker["access_token"])
     )
@@ -191,7 +203,8 @@ def test_visit_rejects_non_buyer_roles(client):
 
     # Agents (BROKER) pass the role gate but need the listing's area in their plan.
     broker = _register(c)
-    c.post("/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker["access_token"]))
+    grant_test_role(c, broker["user_id"], "BROKER")
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=auth_header(broker["access_token"])).status_code == 200
     r = c.post(
         "/buyer/visits", json=_visit_body(lid), headers=auth_header(broker["access_token"])
     )
@@ -391,7 +404,8 @@ def test_role_switch_restores_buyer_access(client):
     assert r.status_code == 201, r.text
     assert c.get("/buyer/visits", headers=h).status_code == 200
 
-    # The sanctioned self-serve switch.
+    # The sanctioned self-serve switch (requires BUYER role entitlement).
+    grant_test_role(c, account["user_id"], "BUYER")
     r = c.post("/users/me/role", json={"role": "BUYER"}, headers=h)
     assert r.status_code == 200, r.text
     assert r.json()["role"] == "BUYER", r.text

@@ -14,7 +14,7 @@ from openpyxl import load_workbook
 from sqlalchemy import text
 
 from app.services import location_master as lm
-from tests.conftest import fixture_admin_headers
+from tests.conftest import ccavenue_checkout_and_verify, enable_ccavenue, fixture_admin_headers
 from tests.test_location_master import _add, _by_pin, _groups, _link, _user, master  # noqa: F401  (fixture)
 
 _PUBLIC_ITEM_KEYS = {
@@ -243,7 +243,7 @@ def test_checkout_validation_writes_no_postcode(master):
     assert _pc_count(session, pin) == 0
 
 
-def test_over_limit_choice_creates_no_postcodes(master):
+def test_over_limit_choice_creates_no_postcodes(master, monkeypatch):
     c, session, _ = master
     pins = session.execute(text(
         "SELECT g.id, g.pincode FROM agent_location_groups g WHERE g.postcode_id IS NULL "
@@ -252,7 +252,9 @@ def test_over_limit_choice_creates_no_postcodes(master):
     if len(pins) < 6:
         return
     h, _ = _user(c)
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": [p[0] for p in pins]}, headers=h)
+    enable_ccavenue(monkeypatch)
+    r = c.post("/payments/cca-avenue/checkout",
+               json={"kind": "agent", "code": "agent-starter", "group_ids": [p[0] for p in pins]}, headers=h)
     assert r.status_code == 422  # 6 PIN groups > Starter's 5
     assert all(_pc_count(session, p[1]) == 0 for p in pins)
 
@@ -291,7 +293,7 @@ def test_owner_locality_of_another_pin_still_mismatches(master):
 
 # ------------------------------------------------------- renewal grandfathering ---
 
-def test_renewing_existing_multi_pin_coverage_is_grandfathered(master):
+def test_renewing_existing_multi_pin_coverage_is_grandfathered(master, monkeypatch):
     """Two PINs under ONE locality used one slot before the PIN rule. Renewing
     exactly that coverage must pass; adding new coverage on top must not."""
     from app.models import Postcode
@@ -317,12 +319,15 @@ def test_renewing_existing_multi_pin_coverage_is_grandfathered(master):
     session.flush()
     by_pin = _by_pin(c)
     same = [by_pin[p]["id"] for p in pins]  # 6 PIN groups, 5 previous-rule slots
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": same}, headers=h)
-    assert r.status_code == 200, r.text
-    assert sorted(r.json()["group_ids"]) == sorted(same)
+    _, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "agent-starter", "group_ids": same}, monkeypatch=monkeypatch
+    )
+    assert vr["activated"] is True
+    assert sorted(c.get("/broker/plan", headers=h).json()["group_ids"]) == sorted(same)
     # New coverage during renewal still counts per PIN: one extra group is refused.
     extra = next(g["id"] for p, g in by_pin.items() if p not in pins)
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": same + [extra]}, headers=h)
+    r = c.post("/payments/cca-avenue/checkout",
+               json={"kind": "agent", "code": "agent-starter", "group_ids": same + [extra]}, headers=h)
     assert r.status_code == 422
     # And via add-localities on the active plan.
     assert c.post("/broker/plan/localities", json={"group_ids": [extra]}, headers=h).status_code == 422

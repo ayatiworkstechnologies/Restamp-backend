@@ -11,18 +11,14 @@ from app.services import payments as payments_svc
 from tests.conftest import (
     auth_header,
     captured_otp_code,
+    ccavenue_checkout_and_verify,
+    enable_ccavenue,
     fixture_admin_headers,
     grant_test_posting_plan,
+    grant_test_role,
     make_postcode,
 )
 from tests.test_admin import _admin
-from tests.test_payments import (  # noqa: F401  (pytest fixtures)
-    _captured_payload,
-    _checkout_sig,
-    _webhook,
-    fake_rzp,
-    razorpay,
-)
 from tests.test_viewed_properties import _seed_listing
 
 _n = {"i": 0, "p": 0}
@@ -70,13 +66,10 @@ def _price_pack(c, price=49900):
     return r.json()
 
 
-def _buy_pack(c, h, pay_id):
-    co = c.post("/payments/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"})
-    assert co.status_code == 200, co.text
-    co = co.json()
-    r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                    "razorpay_payment_id": pay_id,
-                                                    "razorpay_signature": _checkout_sig(co["razorpay_order_id"], pay_id)})
+def _buy_pack(c, h, pay_id=None, *, monkeypatch=None):
+    co, r = ccavenue_checkout_and_verify(
+        c, h, {"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"}, monkeypatch=monkeypatch, tracking_id=pay_id
+    )
     return co, r
 
 
@@ -126,7 +119,10 @@ def test_unlocks_survive_login_mode_switch_time_and_subscriptions(client):
     h2, uid2 = _login(c, phone)
     assert uid2 == uid and _summary(c, h2)["free_unlocks_used"] == 1
     assert _reveal(c, h2, lids[0]).json()["unlock_status"] == "ALREADY_UNLOCKED"
-    # Mode switches (Owner mode is the starting mode here)
+    # Mode switches (Owner mode granted in setup; BUYER granted for mode-switch check)
+    grant_test_role(c, uid, "BUYER")
+    grant_test_role(c, uid, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h2).status_code == 200
     for mode in ("BUYER", "OWNER"):
         assert c.post("/users/me/role", json={"role": mode}, headers=h2).status_code == 200
         assert _reveal(c, h2, lids[0]).json()["unlock_status"] == "ALREADY_UNLOCKED"
@@ -165,13 +161,15 @@ def test_invalid_and_own_listings_consume_nothing(client):
 # --- 5.3 purchased credits -------------------------------------------------------------
 
 
-def test_pack_not_purchasable_until_priced_and_admin_only_price(client, razorpay, fake_rzp):
+def test_pack_not_purchasable_until_priced_and_admin_only_price(client, monkeypatch):
     c, session = client
+    enable_ccavenue(monkeypatch)
     h, uid, _ = _user(c)
     s = _summary(c, h)
     assert s["pack"]["credits"] == 25 and s["pack"]["available"] is False and s["pack"]["price_paise"] is None
-    r = c.post("/payments/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"})
-    assert r.status_code == 404 and fake_rzp.calls == []
+    assert c.post("/payments/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"}).status_code == 410
+    r = c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"})
+    assert r.status_code == 404
     # Price is admin-only (configure_platform)
     body = {"price_paise": 49900, "active": True}
     assert c.put("/admin/contact-credits/pack", json=body).status_code == 401
@@ -187,37 +185,47 @@ def test_pack_not_purchasable_until_priced_and_admin_only_price(client, razorpay
     plans = c.get("/subscriptions/plans").json()["items"]
     assert all(p["code"] != "RESTAMP_CONTACT_CREDITS_25" for p in plans)
     # Wrong code under the credits kind
-    assert c.post("/payments/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_BUYER_PLUS"}).status_code == 404
+    assert c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_BUYER_PLUS"}).status_code == 404
 
 
-def test_purchase_adds_25_once_and_credit_unlocks(client, razorpay, fake_rzp):
+def test_purchase_adds_25_once_and_credit_unlocks(client, monkeypatch):
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     _price_pack(c, 49900)
     lids = _listings(session, 5)
     h, uid, _ = _user(c)
     for lid in lids[:3]:
         assert _reveal(c, h, lid).status_code == 200
-    # Bad signature: nothing added
-    co = c.post("/payments/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"}).json()
-    assert co["amount_paise"] == 49900 and co["plan"]["kind"] == "credits"
-    bad = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                      "razorpay_payment_id": "pay_P3X", "razorpay_signature": "0" * 64})
+    # Bad encrypted response: nothing added
+    co = c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"}).json()
+    assert co["amount_paise"] == 49900
+    bad = c.post("/payments/cca-avenue/verify", headers=h, json={"enc_resp": "invalid-hex"})
     assert bad.status_code == 400 and _summary(c, h)["credit_balance"] == 0
-    # Failed payment webhook: nothing added
-    assert _webhook(c, {"event": "payment.failed", "payload": {"payment": {"entity": {
-        "id": "pay_P3F", "order_id": co["razorpay_order_id"], "amount": 49900, "status": "failed"}}}}).status_code == 200
+    # Failed payment S2S verification: nothing added
+    async def _fail_s2s(oid):
+        return {"order_status": "Failure", "reference_no": "CCAF-P3F", "order_amt": "499.00", "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _fail_s2s)
+    fail_enc = cca_svc.encrypt(
+        f"order_id={co['order_id']}&order_status=Failure&tracking_id=CCAF-P3F",
+        _settings.CCAVENUE_WORKING_KEY,
+    )
+    assert c.post("/payments/cca-avenue/verify", headers=h, json={"enc_resp": fail_enc}).json()["activated"] is False
     assert _summary(c, h)["credit_balance"] == 0
-    # Verified: +25 exactly once (verify retry + webhook replays)
-    r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                    "razorpay_payment_id": "pay_P3A",
-                                                    "razorpay_signature": _checkout_sig(co["razorpay_order_id"], "pay_P3A")})
-    assert r.status_code == 200 and r.json()["activated"] is True and r.json()["credits_added"] == 25
-    again = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                        "razorpay_payment_id": "pay_P3A",
-                                                        "razorpay_signature": _checkout_sig(co["razorpay_order_id"], "pay_P3A")})
-    assert again.json()["activated"] is False and again.json()["credits_added"] == 0
-    for evt in ("evt_p3_1", "evt_p3_2"):
-        assert _webhook(c, _captured_payload(co["razorpay_order_id"], 49900, "pay_P3A"), evt).status_code == 200
+    # Verified CCAvenue checkout + verify: +25 exactly once (replay stays idempotent)
+    co2, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "credits", "code": "RESTAMP_CONTACT_CREDITS_25"}, monkeypatch=monkeypatch, tracking_id="CCA-P3A"
+    )
+    assert vr["activated"] is True and vr["credits_added"] == 25
+    rep_enc = cca_svc.encrypt(
+        f"order_id={co2['order_id']}&order_status=Success&tracking_id=CCA-P3A",
+        _settings.CCAVENUE_WORKING_KEY,
+    )
+    again = c.post("/payments/cca-avenue/verify", headers=h, json={"enc_resp": rep_enc})
+    assert again.status_code == 200 and again.json()["activated"] is False and again.json()["credits_added"] == 0
     assert _summary(c, h)["credit_balance"] == 25
     assert session.execute(text("SELECT COUNT(*) FROM contact_credit_ledger WHERE user_id=:u AND entry_type='PURCHASE'"),
                            {"u": uid}).scalar() == 1
@@ -246,7 +254,8 @@ def test_credits_never_expire_and_survive_poster_expiry(client):
         session.execute(text("UPDATE subscriptions SET end_date = NOW() - INTERVAL 1 DAY WHERE user_id=:u"), {"u": uid})
         session.flush()
         assert _summary(c, h)["credit_balance"] == 2
-        c.post("/users/me/role", json={"role": "BUYER"}, headers=h)
+        grant_test_role(c, uid, "BUYER")
+        assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
         r = _reveal(c, h, lids[0])
         assert r.json()["unlock_status"] == "UNLOCKED_CREDIT" and r.json()["credit_balance"] == 1
 
@@ -326,18 +335,15 @@ def test_unlimited_legacy_plan_has_no_cap(client):
     assert {_reveal(c, h, lid).json()["unlock_status"] for lid in lids} == {"UNLOCKED_PLAN"}
 
 
-def test_legacy_plan_bought_with_verified_payment(client, razorpay, fake_rzp):
+def test_legacy_plan_bought_with_verified_payment(client, monkeypatch):
     c, session = client
     if session.execute(text("SELECT COUNT(*) FROM plans WHERE code='RESTAMP_BUYER_PLUS'")).scalar() == 0:
         pytest.skip("RESTAMP_BUYER_PLUS not seeded")
     lids = _listings(session, 4)
     h, uid, _ = _user(c)
-    co = c.post("/payments/checkout", headers=h, json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}).json()
-    r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                    "razorpay_payment_id": "pay_P3L",
-                                                    "razorpay_signature": _checkout_sig(co["razorpay_order_id"], "pay_P3L")})
-    assert r.status_code == 200 and r.json()["activated"] is True
-    assert r.json()["credits_added"] == 10
+    assert c.post("/payments/checkout", headers=h, json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}).status_code == 410
+    _, vr = ccavenue_checkout_and_verify(c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, monkeypatch=monkeypatch)
+    assert vr["activated"] is True and vr["credits_added"] == 10
     s = _summary(c, h)
     assert s["free_unlocks_remaining"] == 3 and s["credit_balance"] == 10 and s["total_credits_remaining"] == 13
     # Spend the 3 free lifetime unlocks first, then consume from the 10 purchased credits.
@@ -352,6 +358,8 @@ def test_legacy_plan_bought_with_verified_payment(client, razorpay, fake_rzp):
 
 def _dealer_covering(c, session, lid):
     h, uid, _ = _user(c, "DEALER")
+    grant_test_role(c, uid, "BROKER")
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     pc = session.execute(text("SELECT pp.postcode_id FROM property_listings l JOIN physical_properties pp "
                               "ON pp.id = l.physical_property_id WHERE l.id=:l"), {"l": lid}).scalar()
     session.execute(text("INSERT INTO broker_postcode_access_current (broker_user_id, postcode_id, granted_by) "
@@ -374,6 +382,7 @@ def test_dealer_area_access_is_separate_from_buyer_credits(client):
     r = _reveal(c, h, other)
     assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED"
     # The same account in BUYER mode uses the common buyer system
+    grant_test_role(c, uid, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert _reveal(c, h, other).json()["unlock_status"] == "UNLOCKED_FREE"
     assert _summary(c, h)["free_unlocks_used"] == 1
@@ -383,6 +392,8 @@ def test_conversion_never_turns_locality_access_into_credits(client):
     c, session = client
     lid = _listings(session, 1)[0]
     h, uid = _dealer_covering(c, session, lid)
+    session.execute(text("UPDATE users SET poster_type='BROKER' WHERE id=:u"), {"u": uid})
+    session.flush()
     ah = fixture_admin_headers(c)
     r = c.post(f"/admin/users/{uid}/poster-type", headers=ah, json={"poster_type": "OWNER", "reason": "convert"})
     assert r.status_code == 200, r.text

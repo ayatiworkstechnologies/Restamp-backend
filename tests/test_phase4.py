@@ -3,7 +3,7 @@ Google rules, ownership, token expiry, schema regression. Rollback-isolated (con
 import pytest
 from sqlalchemy import text
 
-from tests.conftest import auth_header, make_postcode, mint_admin_headers, register_phone
+from tests.conftest import auth_header, grant_test_role, make_postcode, mint_admin_headers, register_phone
 
 
 def test_app_startup_and_health(client):
@@ -39,11 +39,14 @@ def test_role_assignment_and_history(client):
     c, _ = client
     tok = register_phone(c, "+916000000002")
     h = auth_header(tok["access_token"])
-    assert c.get("/users/me/role", headers=h).json()["role"] == "BUYER"
+    assert c.get("/users/me/role", headers=h).json()["role"] is None
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+    grant_test_role(c, tok["user_id"], "OWNER")
+    grant_test_role(c, tok["user_id"], "BUYER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).json()["role"] == "OWNER"
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).json()["role"] == "BUYER"
     hist = c.get("/users/me/history", headers=h).json()
-    assert [x["role"] for x in hist] == ["BUYER", "OWNER", "BUYER"]
+    assert [x["role"] for x in hist] == ["OWNER", "BUYER"]
     assert c.post("/users/me/role", json={"role": "ADMIN"}, headers=h).status_code == 422
 
 
@@ -51,12 +54,17 @@ def test_owner_broker_exclusivity(client):
     c, _ = client
     tok = register_phone(c, "+916000000003")
     h = auth_header(tok["access_token"])
+    assert c.get("/buyer/welcome", headers=h).status_code == 403
+    grant_test_role(c, tok["user_id"], "BUYER")
+    grant_test_role(c, tok["user_id"], "OWNER")
+    grant_test_role(c, tok["user_id"], "BROKER")
+    c.post("/users/me/role", json={"role": "BUYER"}, headers=h)
     assert c.get("/buyer/welcome", headers=h).status_code == 200
     assert c.get("/owner/vault", headers=h).status_code == 403
     assert c.get("/broker/scope", headers=h).status_code == 403
     c.post("/users/me/role", json={"role": "OWNER"}, headers=h)
     assert c.get("/owner/vault", headers=h).status_code == 200
-    # Phase 1 (approved): buyer capability exists in every mode.
+    # Entitled Buyer stays accessible alongside active Owner/Broker modes.
     assert c.get("/buyer/welcome", headers=h).status_code == 200
     assert c.get("/broker/scope", headers=h).status_code == 403
     c.post("/users/me/role", json={"role": "BROKER"}, headers=h)
@@ -70,6 +78,8 @@ def test_owner_switch_preserves_property_history(client):
     tok = register_phone(c, "+916000000004")
     h = auth_header(tok["access_token"])
     uid = tok["user_id"]
+    grant_test_role(c, uid, "OWNER")
+    grant_test_role(c, uid, "BUYER")
     c.post("/users/me/role", json={"role": "OWNER"}, headers=h)
     pc = make_postcode(session)
     session.execute(
@@ -93,6 +103,8 @@ def test_ownership_enforcement(client):
     a = register_phone(c, "+916000000005")
     b = register_phone(c, "+916000000006")
     ha, hb = auth_header(a["access_token"]), auth_header(b["access_token"])
+    grant_test_role(c, a["user_id"], "OWNER")
+    grant_test_role(c, b["user_id"], "OWNER")
     c.post("/users/me/role", json={"role": "OWNER"}, headers=ha)
     c.post("/users/me/role", json={"role": "OWNER"}, headers=hb)
     pc = make_postcode(session)
@@ -113,7 +125,7 @@ def test_auth_success_and_me(client):
     me = c.get("/auth/me", headers=auth_header(tok["access_token"]))
     assert me.status_code == 200
     body = me.json()
-    assert body["id"] == tok["user_id"] and body["role"] == "BUYER"
+    assert body["id"] == tok["user_id"] and body["role"] is None and body["pending_role"] is None
     assert body["is_admin"] is False
 
 
@@ -245,7 +257,7 @@ def test_schema_regression_29_tables(client):
                   "WHERE TABLE_SCHEMA = DATABASE()")
         ).fetchall()
     } - {"alembic_version"}
-    assert len(tables) == 76  # 69 + free_plan_allowances, dealer_free_pin_grants (t6u7v8w9x0y1) + invoice_templates, invoices, invoice_deliveries (u7v8w9x0y1z2) + admin_notification_campaigns, admin_notification_deliveries (v8w9x0y1z2a3)
+    assert len(tables) == 77  # 76 + user_roles (z2a3b4c5d6e7)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "rent_terms" in tables

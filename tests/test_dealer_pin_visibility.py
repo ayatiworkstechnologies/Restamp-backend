@@ -17,7 +17,13 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import auth_header, fresh_pincode, grant_test_posting_plan, register_phone
+from tests.conftest import (
+    auth_header,
+    fresh_pincode,
+    grant_test_posting_plan,
+    grant_test_role,
+    register_phone,
+)
 from tests.test_dealer_dashboard_count import _ensure_postcode_for_pins, _seed_variant_listing
 from tests.test_dealer_pin_subscriptions import legacy_pin_purchase
 from tests.test_location_master import _by_pin
@@ -30,6 +36,7 @@ def _dealer(c):
     _n["i"] += 1
     tok = register_phone(c, f"+916778{_n['i']:06d}")
     h = auth_header(tok["access_token"])
+    grant_test_role(c, tok["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     return h, int(tok["user_id"])
 
@@ -173,8 +180,8 @@ def test_owner_lists_without_any_dealer_purchase(client):
     c, session = client
     tok = register_phone(c, "+916779000001")
     h = auth_header(tok["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     grant_test_posting_plan(c, h)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     body = {"latitude": 13.0827, "longitude": 80.2707, "title": "Owner Flat", "transaction_type": "RENT",
             "property_type": "APARTMENT", "price_rupees": 20000, "city": "Chennai"}
     # A PIN no dealer has bought (outside the master): accepted.
@@ -232,5 +239,6 @@ def test_public_catalog_is_scoped_only_in_dealer_mode(client):
     _expire_pin(session, uid, PIN_A)
     assert c.post(f"/buyer/listings/{ids[PIN_A]}/contact", headers=h).status_code == 402
     # Switching back to Buyer mode restores Buyer contact-credit rules.
+    grant_test_role(c, uid, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert ids[PIN_C] in _public_ids(c, h, pincode=PIN_C)

@@ -20,7 +20,16 @@ from sqlalchemy import text
 
 from app import config, schemas
 from app.services import localities as loc_svc
-from tests.conftest import register_master_groups_for_localities, grant_test_posting_plan, auth_header, fresh_pincode, register_phone, mint_admin_headers
+from tests.conftest import (
+    auth_header,
+    ccavenue_checkout_and_verify,
+    free_chennai_service_pincode,
+    fresh_pincode,
+    grant_test_posting_plan,
+    mint_admin_headers,
+    register_master_groups_for_localities,
+    register_phone,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _n = {"i": 0}
@@ -83,7 +92,11 @@ def test_operator_scripts_refuse_and_change_nothing(tmp_path, capsys):
 
 def test_aliases_are_ignored_while_paused(client, monkeypatch):
     c, session = client
-    name, pin, alias = f"Pausepet {uuid.uuid4().hex[:5]}", fresh_pincode(c), f"Pausealias{uuid.uuid4().hex[:5]}"
+    name, pin, alias = (
+        f"Pausepet {uuid.uuid4().hex[:5]}",
+        free_chennai_service_pincode(session),
+        f"Pausealias{uuid.uuid4().hex[:5]}",
+    )
     loc_svc.load_master(session, [loc_svc.MasterRow(name, pin, (alias,))])
     session.flush()
     assert loc_svc.resolve(session, [alias])[0].status == "unknown"
@@ -107,11 +120,13 @@ def test_pincode_rule_is_back_to_600001_600118(client):
 def test_owner_pincode_fix_and_agent_add_locations_stay_active(client):
     c, session = client
     ho, _ = _user(c)
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     grant_test_posting_plan(c, ho)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     run = uuid.uuid4().hex[:5]
-    name, pin, other = f"Activepet {run}", fresh_pincode(c), f"Otherpet {run}"
-    loc_svc.load_master(session, [loc_svc.MasterRow(name, pin), loc_svc.MasterRow(other, fresh_pincode(c))])
+    pin1 = free_chennai_service_pincode(session)
+    pin2 = [p for p in (str(x) for x in range(600001, 600119)) if p != pin1 and not session.execute(text("SELECT 1 FROM postcodes WHERE pincode=:p"), {"p": p}).fetchone()][0]
+    name, pin, other = f"Activepet {run}", pin1, f"Otherpet {run}"
+    loc_svc.load_master(session, [loc_svc.MasterRow(name, pin), loc_svc.MasterRow(other, pin2)])
     session.flush()
     # Both PINs become published master PIN groups (Dealer grant gate); a
     # typed, non-Google locality on a master PIN stays strict (422 below).
@@ -123,6 +138,12 @@ def test_owner_pincode_fix_and_agent_add_locations_stay_active(client):
     r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "locality": name, "pincode": new_pin}, headers=ho)
     assert r.status_code == 201 and r.json()["pincode"] == new_pin  # never replaced by the catalog's pincode
     ha, _ = _user(c)
-    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [name]}, headers=ha).status_code == 200
+    # Retired direct subscribe endpoint stays 410; checkout via CCAvenue grants the PIN group.
+    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [name]}, headers=ha).status_code == 410
+    gid1 = session.execute(text("SELECT id FROM agent_location_groups WHERE pincode=:p"), {"p": pin}).scalar()
+    _, vr = ccavenue_checkout_and_verify(
+        c, ha, {"kind": "agent", "code": "agent-starter", "group_ids": [int(gid1)], "duration_days": 30}
+    )
+    assert vr["activated"] is True
     r = c.post("/broker/plan/localities", json={"localities": [other.lower()]}, headers=ha)
     assert r.status_code == 200 and [re.sub(r" - \d{6}$", "", x) for x in r.json()["added_localities"]] == [other]

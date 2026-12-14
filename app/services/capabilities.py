@@ -269,6 +269,7 @@ def convert_poster_type(db: Session, admin_id: int, user_id: int, new_type: str,
                   BrokerPostcodeAccessHistory.revoked_at: now,
                   BrokerPostcodeAccessHistory.revoked_by: admin_id}, synchronize_session=False)
     user.poster_type = new_type
+    users_roles.grant_role(db, user_id, new_type, source="ADMIN")
     mode_row = db.get(UserCurrentRole, user_id)
     mode_reset = mode_row is not None and mode_row.role == old
     if mode_reset:
@@ -295,11 +296,14 @@ def switch_mode(db: Session, user_id: int, mode: str) -> str:
 
 def capabilities(db: Session, user_id: int) -> dict:
     """The account's capabilities as the backend enforces them."""
-    poster_type = get_poster_type(db, user_id)
+    user = db.get(User, user_id)
+    poster_type = user.poster_type if user is not None else None
     avail = users_roles.get_available_roles(db, user_id)
-    active_mode = users_roles.get_current_role(db, user_id)
+    pending_role = users_roles.get_pending_role(db, user_id)
+    active_mode = users_roles.resolve_effective_active_role(db, user, avail) if user is not None else None
     owner_plan = _posting_plan(db, user_id, "OWNER")
     dealer_plan = _posting_plan(db, user_id, "BROKER")
+    has_buyer = "BUYER" in avail
     has_owner = "OWNER" in avail or owner_plan is not None
     has_dealer = "BROKER" in avail or dealer_plan is not None
 
@@ -341,13 +345,15 @@ def capabilities(db: Session, user_id: int) -> dict:
         "OWNER" if has_owner else ("BROKER" if has_dealer else None)
     )
     free_limit = free_owner_allowance(db, user_id)
-    switchable = ["BUYER"]
+    switchable = []
+    if has_buyer:
+        switchable.append("BUYER")
     if has_owner:
         switchable.append("OWNER")
     if has_dealer:
         switchable.append("BROKER")
     return {
-        "buyer": True,
+        "buyer": has_buyer,
         "poster_type": eff_poster_type,
         "owner": has_owner,
         "dealer": has_dealer,
@@ -357,7 +363,8 @@ def capabilities(db: Session, user_id: int) -> dict:
         # Owner testing allowance) may post properties.
         "can_post": (owner_plan is not None and not owner_plan[2]) or free_limit > 0,
         "active_mode": active_mode,
-        "allowed_modes": ["BUYER", "OWNER", "BROKER"],
+        "allowed_modes": switchable,
         "available_roles": avail,
         "switchable_roles": switchable,
+        "pending_role": pending_role,
     }

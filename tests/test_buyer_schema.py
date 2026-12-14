@@ -24,7 +24,8 @@ def test_table_count_is_29():
     # Free-plan allowances (t6u7v8w9x0y1): + free_plan_allowances, dealer_free_pin_grants.
     # Invoices (u7v8w9x0y1z2): + invoice_templates, invoices, invoice_deliveries.
     # Notifications (v8w9x0y1z2a3): + admin_notification_campaigns, admin_notification_deliveries.
-    assert len(MD.tables) == 73  # 66 + free_plan_allowances, dealer_free_pin_grants (t6u7v8w9x0y1) + invoice_templates, invoices, invoice_deliveries (u7v8w9x0y1z2) + admin_notification_campaigns, admin_notification_deliveries (v8w9x0y1z2a3)
+    # User roles (z2a3b4c5d6e7): + user_roles.
+    assert len(MD.tables) == 74  # 73 + user_roles (z2a3b4c5d6e7)
     assert "notifications" in MD.tables
     assert "rate_limit_windows" in MD.tables
     assert "enquiry_messages" in MD.tables and "lead_notes" in MD.tables
@@ -110,7 +111,7 @@ def test_price_index_and_fk_counts():
     idx = [i.name for i in MD.tables["property_listings"].indexes]
     assert "idx_property_listings_price_paise" in idx
     total_fk = sum(len(list(c.foreign_keys)) for t in MD.tables.values() for c in t.columns)
-    assert total_fk == 125  # 105 + free_plan_allowances (1) + dealer_free_pin_grants (3) + invoice_templates (1) + invoices (4) + invoice_deliveries (3) + admin_notification_campaigns (3) + admin_notification_deliveries (5)
+    assert total_fk == 127  # 126 + user_roles (1)
 
 
 def test_forbidden_schema_absent():
@@ -122,7 +123,7 @@ def test_forbidden_schema_absent():
     # approved RENT design (Task 7); only a bare `phone` column stays forbidden.
     col_names = {c.name for tbl in MD.tables.values() for c in tbl.columns}
     assert "phone" not in col_names
-    assert "saved_properties" in MD.tables and len(MD.tables) == 73
+    assert "saved_properties" in MD.tables and len(MD.tables) == 74
     for tbl in MD.tables.values():
         for c in tbl.columns:
             assert type(c.type).__name__ != "Numeric"  # no DECIMAL money

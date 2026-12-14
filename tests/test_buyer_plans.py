@@ -11,7 +11,7 @@ Contract:
 """
 from sqlalchemy import text
 
-from tests.conftest import auth_header
+from tests.conftest import auth_header, ccavenue_checkout_and_verify, grant_test_role
 from tests.test_owner_leads import audit_count, fresh_buyer, seed_owner_listing
 
 
@@ -72,14 +72,14 @@ def test_simulated_purchase_lifts_quota(client):
         {"u": buyer["user_id"]},
     )
 
-    r = c.post("/buyer/plans/RESTAMP_BUYER_PLUS/subscribe", headers=h)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["plan_name"] == "RESTAMP PLUS" and body["lead_limit"] == 10 and body["simulated"] is True
+    # Retired simulated endpoint refuses; CCAvenue checkout + callback lifts quota.
+    assert c.post("/buyer/plans/RESTAMP_BUYER_PLUS/subscribe", headers=h).status_code == 410
+    _, body = ccavenue_checkout_and_verify(c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"})
+    assert body["activated"] is True and body["credits_added"] == 10
     pay = session.execute(
         text("SELECT provider, status, amount_paise FROM payments WHERE user_id=:u"), {"u": buyer["user_id"]}
     ).fetchall()
-    assert [tuple(p) for p in pay] == [("SIMULATED", "SUCCESS", 149900)]
+    assert [tuple(p) for p in pay] == [("CCAVENUE", "SUCCESS", 149900)]
 
     assert _reveal(c, h, lids[3]).status_code == 200
 
@@ -87,8 +87,8 @@ def test_simulated_purchase_lifts_quota(client):
 def test_free_and_unknown_codes_cannot_be_purchased(client):
     c, _ = client
     h = auth_header(fresh_buyer(c)["access_token"])
-    assert c.post("/buyer/plans/RESTAMP_BUYER_FREE/subscribe", headers=h).status_code == 404
-    assert c.post("/buyer/plans/NOPE/subscribe", headers=h).status_code == 404
+    assert c.post("/buyer/plans/RESTAMP_BUYER_FREE/subscribe", headers=h).status_code == 410
+    assert c.post("/buyer/plans/NOPE/subscribe", headers=h).status_code == 410
 
 
 def test_owner_viewing_own_listing_gets_number_without_lead_or_quota(client):
@@ -99,7 +99,8 @@ def test_owner_viewing_own_listing_gets_number_without_lead_or_quota(client):
     c, session = client
     lid, owner_id, phone = seed_owner_listing(session)
     h, uid = owner_header(c, phone)
-    c.post("/users/me/role", json={"role": "BUYER"}, headers=h)
+    grant_test_role(c, uid, "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     r = _reveal(c, h, lid)
     assert r.status_code == 200, r.text
     assert r.json()["phone"] == phone

@@ -286,7 +286,9 @@ def test_email_onboarding_requires_phone_rejects_duplicates_and_preserves_roles(
     assert me["phone"] == "+919876543288"
     assert me["email"] == "decoy@example.com"
     assert me["email_verified"] is True
-    assert me["role"] == "BROKER"
+    assert me["role"] is None
+    assert me["pending_role"] == "BROKER"
+    assert me["available_roles"] == []
     assert set(me["providers"]) == {"email", "phone"}
     assert len(_outbox(session, new_uid, "ACCOUNT_WELCOME")) == 1
 
@@ -310,7 +312,8 @@ def test_email_onboarding_requires_phone_rejects_duplicates_and_preserves_roles(
     assert ver_re.status_code == 200
     assert ver_re.json()["user_id"] == new_uid
     assert ver_re.json()["profile_completed"] is True
-    assert ver_re.json()["role"] == "BROKER"
+    assert ver_re.json()["role"] is None
+    assert ver_re.json()["pending_role"] == "BROKER"
     me_re = c.get("/auth/me", headers=auth_header(ver_re.json()["access_token"]))
     assert me_re.status_code == 200
     assert me_re.json()["phone"] == "+919876543288"
@@ -331,7 +334,9 @@ def test_phone_onboarding_allows_optional_email(client, mail):
     assert me["profile_completed"] is True
     assert me["phone"] == "+919876543277"
     assert me["email"] is None
-    assert me["role"] == "OWNER"
+    assert me["role"] is None
+    assert me["pending_role"] == "OWNER"
+    assert me["available_roles"] == []
 
 
 # --- 3. All email templates CLI test script & safety checks ---

@@ -39,7 +39,7 @@ import app.services.owner_listings as owner_listings
 import app.services.users_roles as users_roles
 from app.db import SessionLocal
 from app.models import AdminAccount, AuthIdentity, District, User
-from tests.conftest import grant_test_posting_plan, _allocate_pincode, auth_header, register_phone
+from tests.conftest import grant_test_posting_plan, _allocate_pincode, auth_header, fresh_pincode, register_phone
 
 
 _TAG = None  # refreshed per test via _tag()
@@ -77,8 +77,8 @@ def _owner_token(c) -> str:
     """Unique phone -> owner token (mirrors test_owner_listings._setup_owner)."""
     phone = "+9198" + f"{int(uuid.uuid4().hex[:8], 16) % 10**8:08d}"
     token = register_phone(c, phone)["access_token"]
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(c, auth_header(token))
+    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return token
 
@@ -96,7 +96,7 @@ _LISTING_PAYLOAD = {
 
 
 def _create_listing(c, token: str, **extra) -> int:
-    payload = {**_LISTING_PAYLOAD, **extra}
+    payload = {**_LISTING_PAYLOAD, "pincode": fresh_pincode(c), **extra}
     r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
     assert r.status_code == 201, r.text
     return r.json()["listing_id"]
@@ -287,7 +287,7 @@ def test_create_listing_unknown_amenity_detail_is_static(client):
     r = c.post(
         "/owner/listings",
         headers=auth_header(token),
-        json={"latitude": 13.0827, "longitude": 80.2707, **_LISTING_PAYLOAD, "amenities": [f"Nope {marker}"]},
+        json={"latitude": 13.0827, "longitude": 80.2707, **_LISTING_PAYLOAD, "pincode": fresh_pincode(c), "amenities": [f"Nope {marker}"]},
     )
     assert r.status_code == 422, r.text
     assert marker not in r.text  # client input is never reflected

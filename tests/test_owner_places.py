@@ -16,7 +16,7 @@ import pytest
 from app.config import settings
 from app.services import google_places as places_svc
 from app.services import rate_limit as rl_svc
-from tests.conftest import auth_header, register_phone
+from tests.conftest import auth_header, grant_test_role, register_phone
 from tests.test_owner_update import _setup_owner_with_phone
 
 SECRET_KEY = "server-test-key-SHOULD-NEVER-LEAK-123"
@@ -72,6 +72,8 @@ def test_guests_and_buyers_cannot_use_the_proxy(client, google):
     assert c.get("/owner/places/autocomplete", params={"q": "T Nagar"}).status_code == 401
     buyer = register_phone(c, "+919560100001")
     h = auth_header(buyer["access_token"])
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 403
+    grant_test_role(c, h, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert c.get("/owner/places/autocomplete", params={"q": "T Nagar"}, headers=h).status_code == 403
     assert c.get("/owner/places/reverse-geocode", params={"latitude": 13, "longitude": 80}, headers=h).status_code == 403

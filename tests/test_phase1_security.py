@@ -120,9 +120,16 @@ def test_otp_registration_and_profile_setup_still_work(client):
 
 
 def test_owner_broker_self_serve_preserved(client):
+    from tests.conftest import grant_test_role
+
     c, _ = client
     tok = register_phone(c, "+916000000302")
     h = auth_header(tok["access_token"])
+    # Unentitled switches are refused; entitled role switches succeed.
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 403
+    grant_test_role(c, tok["user_id"], "OWNER")
+    grant_test_role(c, tok["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     assert c.post("/users/me/role", json={"role": "ADMIN"}, headers=h).status_code == 422

@@ -106,11 +106,11 @@ def test_all_seven_role_combinations_supported(client):
         me = c.get("/auth/me", headers=headers).json()
         assert set(me["available_roles"]) == set(roles)
         caps = c.get("/users/me/capabilities", headers=headers).json()
-        assert caps["buyer"] is True
+        assert caps["buyer"] is ("BUYER" in roles)
         assert caps["owner"] is ("OWNER" in roles)
         assert caps["dealer"] is ("BROKER" in roles)
-        assert set(caps["allowed_modes"]) == {"BUYER", "OWNER", "BROKER"}
-        expected_switchable = {"BUYER"} | (set(roles) & {"OWNER", "BROKER"})
+        assert set(caps["allowed_modes"]) == set(roles)
+        expected_switchable = set(roles)
         assert set(caps["switchable_roles"]) == expected_switchable
 
 
@@ -122,10 +122,10 @@ def test_owner_purchases_dealer_and_both_coexist_with_buyer(client, monkeypatch)
     group = register_master_group(db, pc)
     db.commit()
 
-    # 1. Register as OWNER and purchase Owner plan
+    # 1. Start unpaid and purchase Owner plan (role switch BEFORE purchase is forbidden)
     tok = register_phone(c, _phone(100))
     headers = auth_header(tok["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=headers).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=headers).status_code == 403
     owner_ck = c.post(
         "/payments/cca-avenue/checkout",
         json={"kind": "owner", "code": "RESTAMP_OWNER_SUPER", "return_url": "https://restamp.in/payments/cca-avenue/result"},
@@ -162,18 +162,30 @@ def test_owner_purchases_dealer_and_both_coexist_with_buyer(client, monkeypatch)
     assert dealer_st_dup.status_code == 200
     assert dealer_st_dup.json()["status"] == "SUCCESS"
 
-    # 3. Verify coexistence: OWNER + BROKER both active, Buyer features accessible
+    # 3. Verify Owner + Dealer coexistence; unpurchased BUYER stays absent until bought
     me = c.get("/auth/me", headers=headers).json()
     assert "OWNER" in me["available_roles"]
     assert "BROKER" in me["available_roles"]
+    assert "BUYER" not in me["available_roles"]
     assert me["capabilities"]["owner"] is True
     assert me["capabilities"]["dealer"] is True
-    assert me["capabilities"]["buyer"] is True
+    assert me["capabilities"]["buyer"] is False
 
-    assert c.get("/buyer/welcome", headers=headers).status_code == 200
+    assert c.get("/buyer/welcome", headers=headers).status_code == 403
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=headers).status_code == 200
     broker_plan = c.get("/broker/plan", headers=headers).json()
     assert broker_plan["has_plan"] is True
+
+    # Purchasing Buyer adds BUYER cleanly without losing OWNER or BROKER
+    buyer_ck = c.post(
+        "/payments/cca-avenue/checkout",
+        json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS", "return_url": "https://restamp.in/payments/cca-avenue/result"},
+        headers=headers,
+    )
+    assert buyer_ck.status_code == 200
+    _mock_s2s(monkeypatch, order_status="Successful", tracking_id="TXN_BUY_1", amount_paise=buyer_ck.json()["amount_paise"])
+    assert c.get(f"/payments/cca-avenue/status?order_id={buyer_ck.json()['order_id']}", headers=headers).json()["activated"] is True
+    assert c.get("/buyer/welcome", headers=headers).status_code == 200
 
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=headers).status_code == 200
     subs = c.get("/subscriptions/me", headers=headers).json()
@@ -191,11 +203,11 @@ def test_dealer_purchases_owner_and_independent_expiry_renewal(client, monkeypat
     g2 = register_master_group(db, pc2)
     db.commit()
 
-    # 1. Register as BROKER and purchase Dealer PIN 1
+    # 1. Start unpaid and purchase Dealer PIN 1
     tok = register_phone(c, _phone(101))
     headers = auth_header(tok["access_token"])
     uid = c.get("/auth/me", headers=headers).json()["id"]
-    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=headers).status_code == 200
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=headers).status_code == 403
 
     d1 = c.post(
         "/payments/cca-avenue/checkout",
@@ -272,12 +284,24 @@ def test_buyer_purchases_owner_and_dealer_profile_roundtrip_and_entitlements(cli
     group = register_master_group(db, pc)
     db.commit()
 
-    # 1. Start as BUYER
+    # 1. Unpaid account purchases Buyer plan via CCAvenue first
     tok = register_phone(c, _phone(102))
     headers = auth_header(tok["access_token"])
     me0 = c.get("/auth/me", headers=headers).json()
     uid = me0["id"]
-    assert me0["role"] == "BUYER"
+    assert me0["role"] is None
+    assert me0["available_roles"] == []
+    b_ck = c.post(
+        "/payments/cca-avenue/checkout",
+        json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS", "return_url": "https://restamp.in/payments/cca-avenue/result"},
+        headers=headers,
+    )
+    assert b_ck.status_code == 200
+    _mock_s2s(monkeypatch, order_status="Successful", tracking_id="TXN_B_ONLY", amount_paise=b_ck.json()["amount_paise"])
+    assert c.get(f"/payments/cca-avenue/status?order_id={b_ck.json()['order_id']}", headers=headers).json()["activated"] is True
+    me_buyer = c.get("/auth/me", headers=headers).json()
+    assert me_buyer["role"] == "BUYER"
+    assert me_buyer["available_roles"] == ["BUYER"]
 
     # 2. Buyer purchases Owner plan (no POSTER_TYPE_CONFLICT)
     o_ck = c.post(

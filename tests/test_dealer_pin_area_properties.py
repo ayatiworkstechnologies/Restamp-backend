@@ -18,16 +18,13 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import auth_header, grant_test_posting_plan, register_phone
+from tests.conftest import auth_header, ccavenue_checkout_and_verify, grant_test_posting_plan, grant_test_role, register_phone
 from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
-    _checkout_sig,
     _link,
     _seed_listing,
     _user,
-    fake_rzp,
     master,
-    razorpay,
 )
 
 _owner_seq = {"i": 0}
@@ -37,8 +34,8 @@ def _owner_headers(c):
     _owner_seq["i"] += 1
     tok = register_phone(c, f"+916911{_owner_seq['i']:06d}")
     h = auth_header(tok["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     grant_test_posting_plan(c, h)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     return h, tok["user_id"]
 
 
@@ -69,30 +66,21 @@ def _seed_contactable_listing(session, postcode_id: int, title: str) -> int:
     return int(lid)
 
 
-def _purchase_pins(c, headers, group_ids: list[int], *, duration_days: int = 30, payment_id: str) -> dict:
-    co = c.post(
-        "/payments/checkout",
-        json={
+def _purchase_pins(c, headers, group_ids: list[int], *, duration_days: int = 30, payment_id: str, monkeypatch) -> dict:
+    _, ver = ccavenue_checkout_and_verify(
+        c,
+        headers,
+        {
             "kind": "agent",
             "code": "RESTAMP_AGENT_PIN",
             "duration_days": duration_days,
             "group_ids": [int(g) for g in group_ids],
         },
-        headers=headers,
+        monkeypatch,
+        tracking_id=payment_id,
     )
-    assert co.status_code == 200, co.text
-    oid = co.json()["razorpay_order_id"]
-    ver = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid,
-            "razorpay_payment_id": payment_id,
-            "razorpay_signature": _checkout_sig(oid, payment_id),
-        },
-        headers=headers,
-    )
-    assert ver.status_code == 200 and ver.json()["activated"] is True, ver.text
-    return ver.json()
+    assert ver["activated"] is True, ver
+    return ver
 
 
 def _listing_ids(resp) -> set[int]:
@@ -111,7 +99,7 @@ def _titles(resp) -> list[str]:
 
 
 def test_dealer_area_properties_pin_coverage_multi_localities_and_unpurchased_isolation(
-    master, razorpay, fake_rzp
+    master, monkeypatch
 ):
     """Covers scenarios 1, 2, 3, 4, and 10."""
     c, session, _ = master
@@ -169,7 +157,7 @@ def test_dealer_area_properties_pin_coverage_multi_localities_and_unpurchased_is
     # 1 & 3. Dealer purchases ONE PIN (600053) -> sees all eligible properties,
     # while contact_accessible is True ONLY for 600053 and False (AREA_NOT_PURCHASED) for others.
     d_h, _ = _user(c)
-    _purchase_pins(c, d_h, [pins["600053"]["id"]], duration_days=30, payment_id="pay_pin_53")
+    _purchase_pins(c, d_h, [pins["600053"]["id"]], duration_days=30, payment_id="pay_pin_53", monkeypatch=monkeypatch)
     r_one = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
     items_one = {int(i["listing_id"]): i for i in r_one.json()["items"]}
     assert {lid_53_a, lid_53_b, lid_09, lid_20, lid_199} <= set(items_one.keys())
@@ -185,7 +173,7 @@ def test_dealer_area_properties_pin_coverage_multi_localities_and_unpurchased_is
     assert c.post(f"/broker/listings/{lid_20}/contact", headers=d_h).status_code == 402
 
     # 2 & 10. Dealer purchases a SECOND PIN (600009) -> contact unlocked across both active PINs
-    _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_pin_09")
+    _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_pin_09", monkeypatch=monkeypatch)
     r_both = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
     items_both = {int(i["listing_id"]): i for i in r_both.json()["items"]}
     assert items_both[lid_09]["contact_accessible"] is True
@@ -203,7 +191,7 @@ def test_dealer_area_properties_pin_coverage_multi_localities_and_unpurchased_is
     assert c.post(f"/broker/listings/{lid_20}/contact", headers=d_h).status_code == 402
 
 
-def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
+def test_dealer_expiry_renewal_and_empty_state(master, monkeypatch):
     """Covers scenarios 5, 6, and 7."""
     c, session, _ = master
     pins = _by_pin(c)
@@ -217,6 +205,7 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     # 7. New dealer with NO active PIN subscriptions still sees all eligible properties,
     # with zero active locations and contact_accessible=False.
     d_h, d_uid = _user(c)
+    grant_test_role(c, d_uid, "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=d_h).status_code == 200
     empty_resp = c.get("/broker/listings", headers=d_h)
     assert empty_resp.status_code == 200 and {lid_08, lid_09} <= _listing_ids(empty_resp)
@@ -226,8 +215,8 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     assert set(empty_plan) <= {"has_plan", "free_slots_total", "free_slots_used", "free_slots_remaining"}
 
     # Purchase 600008 (30d) and 600009 (60d)
-    _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_exp_08")
-    _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_exp_09")
+    _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_exp_08", monkeypatch=monkeypatch)
+    _purchase_pins(c, d_h, [pins["600009"]["id"]], duration_days=60, payment_id="pay_exp_09", monkeypatch=monkeypatch)
     assert c.post(f"/broker/listings/{lid_08}/contact", headers=d_h).status_code == 200
     assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 200
 
@@ -258,7 +247,7 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     assert c.post(f"/broker/listings/{lid_09}/contact", headers=d_h).status_code == 402
 
     # 6. Renew 600008 via verified payment -> restores 600008 contact access and preserves expired history
-    _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=60, payment_id="pay_renew_08")
+    _purchase_pins(c, d_h, [pins["600008"]["id"]], duration_days=60, payment_id="pay_renew_08", monkeypatch=monkeypatch)
     assert c.get(f"/broker/listings/{lid_08}", headers=d_h).json()["contact_accessible"] is True
     assert c.get(f"/broker/listings/{lid_09}", headers=d_h).json()["contact_accessible"] is False
     assert c.post(f"/broker/listings/{lid_08}/contact", headers=d_h).status_code == 200
@@ -268,7 +257,7 @@ def test_dealer_expiry_renewal_and_empty_state(master, razorpay, fake_rzp):
     assert hist["expired_count"] == 2  # Both old expired rows preserved
 
 
-def test_two_dealers_isolation_and_direct_api_security(master, razorpay, fake_rzp):
+def test_two_dealers_isolation_and_direct_api_security(master, monkeypatch):
     """Covers scenarios 8 and 9."""
     c, session, _ = master
     pins = _by_pin(c)
@@ -283,8 +272,8 @@ def test_two_dealers_isolation_and_direct_api_security(master, razorpay, fake_rz
 
     d1_h, d1_uid = _user(c)
     d2_h, d2_uid = _user(c)
-    _purchase_pins(c, d1_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_d1_08")
-    _purchase_pins(c, d2_h, [pins["600020"]["id"]], duration_days=60, payment_id="pay_d2_20")
+    _purchase_pins(c, d1_h, [pins["600008"]["id"]], duration_days=30, payment_id="pay_d1_08", monkeypatch=monkeypatch)
+    _purchase_pins(c, d2_h, [pins["600020"]["id"]], duration_days=60, payment_id="pay_d2_20", monkeypatch=monkeypatch)
 
     # 8. Two dealers both see all eligible properties, but contact access is strictly isolated to their active PIN
     d1_resp = c.get("/broker/listings", params={"page_size": 100}, headers=d1_h)

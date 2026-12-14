@@ -15,7 +15,7 @@ import json
 
 from sqlalchemy import text
 
-from tests.conftest import admin_verify, auth_header, captured_otp_code, fresh_pincode, make_postcode
+from tests.conftest import admin_verify, auth_header, captured_otp_code, ccavenue_checkout_and_verify, fresh_pincode, grant_test_role, make_postcode
 from tests.test_admin import _admin
 from tests.test_payments import (  # noqa: F401  (pytest fixtures)
     FakeRazorpay,
@@ -94,13 +94,18 @@ def test_owner_posting_without_a_plan(client):
     c, session = client
     session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     session.flush()
-    h, _uid = _register(c, "OWNER")
+    h, uid = _register(c, "OWNER")
+    # Unentitled account cannot switch to OWNER before purchasing a plan.
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+    assert _post(c, h).status_code == 403
+    grant_test_role(c, uid, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     _plan_required(_post(c, h), "INACTIVE")
     assert c.get("/owner/listings", headers=h).status_code == 200  # reading is never paid
-    # A Buyer-only account in OWNER mode is refused the same way.
+    # A Buyer-only account cannot switch to OWNER or post without purchase.
     bh, _ = _register(c)
-    c.post("/users/me/role", json={"role": "OWNER"}, headers=bh)
-    _plan_required(_post(c, bh), "NONE")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=bh).status_code == 403
+    assert _post(c, bh).status_code == 403
 
 
 def test_owner_posting_with_active_plan_and_limit(client):
@@ -108,6 +113,7 @@ def test_owner_posting_with_active_plan_and_limit(client):
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=1)).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     caps = _caps(c, h)
     assert caps["poster_plan_status"] == "ACTIVE" and caps["can_post"] is True
     assert _post(c, h).status_code == 201
@@ -121,6 +127,7 @@ def test_owner_expired_plan_blocks_paid_ops_keeps_everything_else(client):
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=5)).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     lid = _post(c, h).json()["listing_id"]
     assert admin_verify(c, lid).status_code == 200
     _expire(session, uid)
@@ -157,6 +164,7 @@ def test_renewal_and_upgrade_same_account(client):
     basic = _plan(c, ah, "OWNER", listing_limit=1)
     pro = _plan(c, ah, "OWNER", listing_limit=3)
     assert _assign(c, ah, uid, basic).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     lid = _post(c, h).json()["listing_id"]
     _expire(session, uid)
     _plan_required(_post(c, h))
@@ -183,9 +191,10 @@ def test_payment_bypass_grants_posting(client):
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c, "OWNER")
-    _plan_required(_post(c, h))
-    r = c.post("/subscriptions/bypass", headers=h, json={"plan_code": code})
-    assert r.status_code == 200, r.text
+    assert c.post("/subscriptions/bypass", headers=h, json={"plan_code": code}).status_code == 410
+    _, vr = ccavenue_checkout_and_verify(c, h, {"kind": "owner", "code": code})
+    assert vr["activated"] is True
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     assert _post(c, h).status_code == 201
 
 
@@ -194,17 +203,21 @@ def test_payment_bypass_grants_posting(client):
 
 def test_dealer_cannot_post_without_owner_plan_and_can_post_after_adding_owner_plan(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     h, uid = _register(c, "DEALER")
-    assert c.get("/users/me/role", headers=h).json()["role"] == "BROKER"
     assert _assign(c, ah, uid, _plan(c, ah, "BROKER", listing_limit=1)).status_code == 200
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
+    assert c.get("/users/me/role", headers=h).json()["role"] == "BROKER"
     # Dealer mode cannot post Owner listings even with an active Dealer plan.
     assert c.post("/owner/listings", headers=h, json={"latitude": 13.0827, "longitude": 80.2707, }).status_code in (403, 422)
     r_blocked = _post(c, h)
     assert r_blocked.status_code == 403
-    # Switching to OWNER mode without an Owner plan also blocks posting (402).
+    # Unentitled Dealer cannot switch to OWNER; once granted OWNER without paid plan, posting is still blocked (402).
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+    grant_test_role(c, uid, "OWNER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
-    _plan_required(_post(c, h), "NONE")
+    _plan_required(_post(c, h), "INACTIVE")
     # Adding an active Owner plan unlocks Owner property posting cleanly.
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=1)).status_code == 200
     r = _post(c, h)
@@ -217,8 +230,9 @@ def test_dealer_cannot_post_without_owner_plan_and_can_post_after_adding_owner_p
     _plan_required(_post(c, h), "INACTIVE")
     _plan_required(c.patch(f"/owner/listings/{lid}", headers=h, json={"title": "X"}))
     assert c.get(f"/owner/listings/{lid}", headers=h).status_code == 200
-    # Switching back to BUYER preserves data and keeps posting gated.
-    c.post("/users/me/role", json={"role": "BUYER"}, headers=h)
+    # Switching back to BUYER (when entitled) preserves data and keeps posting gated.
+    grant_test_role(c, uid, "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert _post(c, h).status_code == 403
 
 
@@ -229,14 +243,14 @@ def test_dealer_trial_never_authorizes_posting(client):
     # The real trial plan row, assigned by an admin (no payment).
     r = _assign(c, ah, uid, "RESTAMP_AGENT_TRIAL")
     assert r.status_code == 200, r.text
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     caps = _caps(c, h)
     assert caps["poster_plan_status"] == "TRIAL" and caps["can_post"] is False
     assert caps["poster_plan"]["is_trial"] is True
     assert _post(c, h).status_code == 403
-    # Switching to OWNER mode is allowed, and posting stays blocked (no paid Owner plan).
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
-    _plan_required(_post(c, h), "NONE")
-    assert c.post("/subscriptions/bypass", headers=h, json={"plan_code": "RESTAMP_AGENT_TRIAL"}).status_code == 404
+    # Switching to OWNER mode requires entitlement and stays blocked without a paid Owner plan.
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+    assert c.post("/subscriptions/bypass", headers=h, json={"plan_code": "RESTAMP_AGENT_TRIAL"}).status_code == 410
     # A FREE_TRIAL-provider subscription (the self-serve trial's shape) stays non-posting.
     session.execute(text("UPDATE payments p JOIN subscriptions s ON s.payment_id=p.id SET p.provider='FREE_TRIAL' "
                          "WHERE s.user_id=:u"), {"u": uid})
@@ -247,8 +261,7 @@ def test_dealer_trial_never_authorizes_posting(client):
     # Expired trial -> INACTIVE, still no posting.
     _expire(session, uid)
     assert _caps(c, h)["poster_plan_status"] == "INACTIVE"
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
-    _plan_required(_post(c, h), "NONE")
+    assert _post(c, h).status_code == 403
 
 
 def test_dealer_with_owner_plan_listing_leads_reach_owner_inbox(client):
@@ -256,6 +269,7 @@ def test_dealer_with_owner_plan_listing_leads_reach_owner_inbox(client):
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=5)).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     lid = _post(c, h).json()["listing_id"]
     assert admin_verify(c, lid).status_code == 200
     bh, _b = _register(c)
@@ -269,9 +283,11 @@ def test_dealer_with_owner_plan_listing_leads_reach_owner_inbox(client):
 
 def test_conversion_rules_audit_and_listings_kept(client):
     c, session = client
+    session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, admin_id = _admin(c, session)
     h, uid = _register(c, "OWNER")
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=5)).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     lid = _post(c, h).json()["listing_id"]
     url = f"/admin/users/{uid}/poster-type"
     # Authorization and validation
@@ -293,11 +309,9 @@ def test_conversion_rules_audit_and_listings_kept(client):
     assert audit[0] == admin_id
     after = json.loads(audit[2]) if isinstance(audit[2], str) else audit[2]
     assert after["reason"] == "Customer request" and after["poster_type"] == "BROKER"
-    # Same user, mode reset to BUYER, subscriptions untouched (no cancel/refund)
-    assert c.get("/users/me/role", headers=h).json()["role"] == "BUYER"
+    # Same user, subscriptions untouched (no cancel/refund), listings kept;
+    # Owner/Dealer can switch, and paid posting ops require an active Owner plan.
     assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE user_id=:u"), {"u": uid}).scalar() == 1
-    # Listings kept and visible to the account; Owner/Dealer can switch freely,
-    # and paid posting ops still require an active Owner plan.
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
     assert c.get(f"/owner/listings/{lid}", headers=h).status_code == 200
@@ -314,6 +328,7 @@ def test_conversion_dealer_to_owner_disables_locality_access(client):
     c, session = client
     ah, admin_id = _admin(c, session)
     h, uid = _register(c, "DEALER")
+    session.execute(text("UPDATE users SET poster_type='BROKER' WHERE id=:u"), {"u": uid})
     pc = make_postcode(session, "-p2conv")
     session.execute(text("INSERT INTO broker_postcode_access_current (broker_user_id, postcode_id, granted_by) "
                          "VALUES (:u, :p, :u)"), {"u": uid, "p": pc})
@@ -341,84 +356,106 @@ def test_conversion_refused_during_trial(client):
     assert r.status_code == 409
 
 
-# --- Razorpay owner plans ----------------------------------------------------------
+# --- CCAvenue owner plans & retired Razorpay refusal --------------------------------
 
 
-def _verify(c, h, order_id, pay_id, sig=None):
-    return c.post("/payments/verify", headers=h, json={
-        "razorpay_order_id": order_id, "razorpay_payment_id": pay_id,
-        "razorpay_signature": sig or _checkout_sig(order_id, pay_id)})
+def test_razorpay_owner_plan_verify_duplicate_and_bad_signature(client, monkeypatch):
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
 
-
-def _owner_checkout(c, h, code):
-    r = c.post("/payments/checkout", headers=h, json={"kind": "owner", "code": code})
-    assert r.status_code == 200, r.text
-    return r.json()
-
-
-def test_razorpay_owner_plan_verify_duplicate_and_bad_signature(client, razorpay, fake_rzp):
     c, session = client
     session.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c, "OWNER")
-    co = _owner_checkout(c, h, code)
-    assert co["plan"]["kind"] == "owner" and co["amount_paise"] == 99900
-    # Bad signature: 400, payment stays INITIATED, nothing activated
-    assert _verify(c, h, co["razorpay_order_id"], "pay_P2A", "0" * 64).status_code == 400
-    assert session.execute(text("SELECT status FROM payments WHERE id=:p"), {"p": co["payment_id"]}).scalar() == "INITIATED"
-    _plan_required(_post(c, h))
-    r = _verify(c, h, co["razorpay_order_id"], "pay_P2A")
-    assert r.status_code == 200 and r.json()["activated"] is True, r.text
+    # Retired Razorpay endpoints return 410
+    assert c.post("/payments/checkout", headers=h, json={"kind": "owner", "code": code}).status_code == 410
+    assert c.post(
+        "/payments/verify",
+        headers=h,
+        json={"razorpay_order_id": "ord_x", "razorpay_payment_id": "pay_x", "razorpay_signature": "0" * 64},
+    ).status_code == 410
+
+    co, vr = ccavenue_checkout_and_verify(c, h, {"kind": "owner", "code": code}, monkeypatch=monkeypatch, order_status="Failure")
+    assert vr["activated"] is False
+    assert session.execute(text("SELECT status FROM payments WHERE id=:p"), {"p": co["payment_id"]}).scalar() == "FAILED"
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 403
+
+    co2, vr2 = ccavenue_checkout_and_verify(c, h, {"kind": "owner", "code": code}, monkeypatch=monkeypatch, tracking_id="CCA-P2A")
+    assert vr2["activated"] is True
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     assert _post(c, h).status_code == 201
-    # Duplicate confirmation (verify + webhook replay): no second subscription
-    r = _verify(c, h, co["razorpay_order_id"], "pay_P2A")
-    assert r.status_code == 200 and r.json()["activated"] is False
-    assert _webhook(c, _captured_payload(co["razorpay_order_id"], 99900, "pay_P2A"), "evt_p2a").status_code == 200
+    # Replay verify stays idempotent
+    rep_enc = cca_svc.encrypt(
+        f"order_id={co2['order_id']}&order_status=Success&tracking_id=CCA-P2A",
+        _settings.CCAVENUE_WORKING_KEY,
+    )
+    rep = c.post("/payments/cca-avenue/verify", json={"enc_resp": rep_enc}, headers=h)
+    assert rep.status_code == 200 and rep.json()["activated"] is False
     assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"),
-                           {"p": co["payment_id"]}).scalar() == 1
-    src = session.execute(text("SELECT source FROM subscriptions WHERE payment_id=:p"), {"p": co["payment_id"]}).scalar()
-    assert src == "PAYMENT"
+                           {"p": co2["payment_id"]}).scalar() == 1
 
 
-def test_superseded_payment_replay_never_reactivates(client, razorpay, fake_rzp):
+def test_superseded_payment_replay_never_reactivates(client, monkeypatch):
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
+
     c, session = client
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c, "OWNER")
-    co = _owner_checkout(c, h, code)
-    assert _verify(c, h, co["razorpay_order_id"], "pay_P2B").json()["activated"] is True
+    co, vr = ccavenue_checkout_and_verify(c, h, {"kind": "owner", "code": code}, monkeypatch=monkeypatch, tracking_id="CCA-SUP")
+    assert vr["activated"] is True
     assert _assign(c, ah, uid, _plan(c, ah, "OWNER", listing_limit=9)).status_code == 200  # upgrade replaces it
-    r = _verify(c, h, co["razorpay_order_id"], "pay_P2B")
+    rep_enc = cca_svc.encrypt(
+        f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-SUP",
+        _settings.CCAVENUE_WORKING_KEY,
+    )
+    r = c.post("/payments/cca-avenue/verify", json={"enc_resp": rep_enc}, headers=h)
     assert r.status_code == 200 and r.json()["activated"] is False
     assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE user_id=:u AND status='ACTIVE'"),
                            {"u": uid}).scalar() == 1
 
 
-def test_checkout_allowed_across_dealer_and_owner_and_trial_still_404(client, razorpay, fake_rzp):
+def test_checkout_allowed_across_dealer_and_owner_and_trial_still_404(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     ah, _ = _admin(c, session)
     code = _plan(c, ah, "OWNER")
     h, _uid = _register(c, "DEALER")
-    r = c.post("/payments/checkout", headers=h, json={"kind": "owner", "code": code})
+    r = c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "owner", "code": code})
     assert r.status_code == 200, r.text
-    r = c.post("/payments/checkout", headers=h, json={"kind": "agent", "code": "RESTAMP_AGENT_TRIAL"})
+    r = c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "agent", "code": "RESTAMP_AGENT_TRIAL"})
     assert r.status_code == 404  # the trial is never purchasable
 
 
-def test_owner_plan_activates_even_if_dealer_plan_already_active(client, razorpay, fake_rzp):
+def test_owner_plan_activates_even_if_dealer_plan_already_active(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, session = client
     ah, _ = _admin(c, session)
     owner_code = _plan(c, ah, "OWNER", listing_limit=2)
     h, uid = _register(c)
-    co = _owner_checkout(c, h, owner_code)
+    enable_ccavenue(monkeypatch)
+    co = c.post("/payments/cca-avenue/checkout", headers=h, json={"kind": "owner", "code": owner_code}).json()
     # Meanwhile the account becomes a Dealer.
     assert _assign(c, ah, uid, _plan(c, ah, "BROKER")).status_code == 200
-    r = _verify(c, h, co["razorpay_order_id"], "pay_P2C")
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
+    async def _coexist_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-COEXIST", "order_amt": "999.00", "order_currncy": "INR", "order_no": oid}
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _coexist_s2s)
+    enc = cca_svc.encrypt(
+        f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-COEXIST",
+        _settings.CCAVENUE_WORKING_KEY,
+    )
+    r = c.post("/payments/cca-avenue/verify", headers=h, json={"enc_resp": enc})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["activated"] is True and body["status"] == "SUCCESS"
     caps = _caps(c, h)
     assert caps["owner"] is True and caps["dealer"] is True and caps["can_post"] is True
-    assert set(caps["available_roles"]) >= {"BUYER", "OWNER", "BROKER"}
+    assert set(caps["available_roles"]) >= {"OWNER", "BROKER"}
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200

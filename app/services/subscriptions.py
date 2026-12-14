@@ -746,6 +746,10 @@ def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str,
               provider_order_id: str | None = None) -> tuple[Subscription, list[int]]:
     t = now()
     capabilities.claim_poster_type(db, user_id, plan.role)
+    if plan.role in users_roles.USER_ROLES:
+        users_roles.grant_role(db, user_id, plan.role, source=source)
+        if users_roles.get_current_role(db, user_id) is None:
+            users_roles.set_current_role(db, user_id, plan.role)
     ended = _end_current(db, user_id, plan.role, end_reason)
     payment = Payment(user_id=user_id, provider=provider, provider_payment_id=provider_payment_id,
                       provider_order_id=provider_order_id, amount_paise=amount_paise,

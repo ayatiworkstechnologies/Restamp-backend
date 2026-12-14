@@ -65,8 +65,8 @@ def test_manual_admin_verification_workflow_and_no_auto_verify(client):
 
     owner = register_phone(c, "+919840510001")
     oh = auth_header(owner["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     grant_test_posting_plan(c, oh, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
 
     pin = fresh_pincode(c)
     lid_approve = _create_listing(c, oh, "ManualVerify Approve", pin)
@@ -96,8 +96,11 @@ def test_manual_admin_verification_workflow_and_no_auto_verify(client):
     bh = auth_header(buyer["access_token"])
     assert c.post(f"/admin/listings/{lid_approve}/verify", headers=bh).status_code == 403
 
+    from tests.conftest import grant_test_role
+
     dealer = register_phone(c, "+919840510003")
     dh = auth_header(dealer["access_token"])
+    grant_test_role(c, dealer["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     assert c.post(f"/admin/listings/{lid_approve}/verify", headers=dh).status_code == 403
 

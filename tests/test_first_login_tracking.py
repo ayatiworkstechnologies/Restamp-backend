@@ -105,8 +105,9 @@ def test_complete_registration_owner_and_first_login_idempotent_and_independent(
         assert reg.status_code == 200, reg.text
         me = reg.json()
         assert me["profile_completed"] is True
-        assert me["role"] == "OWNER"
-        assert me["available_roles"] == ["OWNER"]
+        assert me["role"] is None
+        assert me["available_roles"] == []
+        assert me["pending_role"] == "OWNER"
         # Registration alone must NOT pre-mark the payment prompt as seen.
         assert me["owner_payment_prompt_seen_at"] is None
         assert me["dealer_payment_prompt_seen_at"] is None
@@ -175,8 +176,9 @@ def test_complete_registration_dealer_and_multi_role_independence(client):
         )
         assert reg.status_code == 200, reg.text
         me = reg.json()
-        assert me["role"] == "BROKER"
-        assert me["available_roles"] == ["BROKER"]
+        assert me["role"] is None
+        assert me["available_roles"] == []
+        assert me["pending_role"] == "BROKER"
         assert me["dealer_payment_prompt_seen_at"] is None
         assert me["owner_payment_prompt_seen_at"] is None
 
@@ -188,13 +190,13 @@ def test_complete_registration_dealer_and_multi_role_independence(client):
         assert mark.json()["dealer_payment_prompt_seen_at"] is not None
         assert mark.json()["owner_payment_prompt_seen_at"] is None
 
-        # Existing refresh & role-switch flows keep working smoothly for Buyer -> BROKER.
+        # Existing refresh preserves markers cleanly; unentitled switch is refused until payment.
         ref = c.post("/auth/refresh", json={"refresh_token": tok["refresh_token"]})
         assert ref.status_code == 200, ref.text
         assert ref.json()["dealer_payment_prompt_seen_at"] is not None
         h_ref = auth_header(ref.json()["access_token"])
-        assert c.post("/users/me/role", headers=h_ref, json={"role": "BUYER"}).json()["role"] == "BUYER"
-        assert c.post("/users/me/role", headers=h_ref, json={"role": "BROKER"}).json()["role"] == "BROKER"
+        assert c.post("/users/me/role", headers=h_ref, json={"role": "BUYER"}).status_code == 403
+        assert c.post("/users/me/role", headers=h_ref, json={"role": "BROKER"}).status_code == 403
     finally:
         email_providers.set_provider_for_tests(None)
 
@@ -215,7 +217,8 @@ def test_buyer_and_legacy_mobile_phone_flow_unaffected(client):
     )
     assert reg.status_code == 200
     me = reg.json()
-    assert me["available_roles"] == ["BUYER"]
+    assert me["available_roles"] == []
+    assert me["pending_role"] == "BUYER"
     assert me["owner_payment_prompt_seen_at"] is None
     assert me["dealer_payment_prompt_seen_at"] is None
     assert c.post("/users/me/first-login-complete", headers=h, json={"role": "OWNER"}).status_code == 403

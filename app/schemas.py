@@ -66,7 +66,7 @@ class RoleSet(BaseModel):
 
 class RoleOut(BaseModel):
     user_id: int
-    role: str
+    role: str | None = None
 
 
 class FirstLoginCompleteIn(BaseModel):
@@ -132,6 +132,7 @@ class TokenOut(BaseModel):
     role: str | None
     profile_completed: bool = False
     available_roles: list[str] = Field(default_factory=list)
+    pending_role: str | None = None
     owner_payment_prompt_seen_at: datetime | None = None
     dealer_payment_prompt_seen_at: datetime | None = None
 
@@ -204,6 +205,7 @@ class CapabilitiesOut(BaseModel):
     allowed_modes: list[str]
     available_roles: list[str] = Field(default_factory=list)
     switchable_roles: list[str] = Field(default_factory=list)
+    pending_role: str | None = None
 
 
 class PosterTypeConvertIn(BaseModel):
@@ -233,6 +235,7 @@ class MeOut(BaseModel):
     profile_completed: bool = False
     available_roles: list[str] = Field(default_factory=list)
     capabilities: CapabilitiesOut | None = None
+    pending_role: str | None = None
     owner_payment_prompt_seen_at: datetime | None = None
     dealer_payment_prompt_seen_at: datetime | None = None
 

@@ -20,11 +20,19 @@ from app.services import email_providers, email_templates
 from app.services import reminders as reminders_svc
 from app.services.email_providers import EmailMessage, EmailSendError, MemoryProvider, SmtpProvider
 from scripts import test_smtp as test_smtp_script
-from tests.conftest import admin_verify, auth_header, fresh_pincode, grant_test_posting_plan, register_phone
+from tests.conftest import (
+    admin_verify,
+    auth_header,
+    ccavenue_checkout_and_verify,
+    fresh_pincode,
+    grant_test_posting_plan,
+    grant_test_role,
+    register_phone,
+)
 from tests.test_admin import _admin, _audits
 from tests.test_email import _Shared, _outbox, _run, _verify
 from tests.test_location_master import _by_pin, _link, _user as _loc_user, master  # noqa: F401
-from tests.test_payments import _checkout_sig, _user as _pay_user, fake_rzp, razorpay  # noqa: F401
+from tests.test_payments import _user as _pay_user  # noqa: F401
 from tests.test_visits import _owner
 
 
@@ -364,31 +372,41 @@ def test_email_queuing_failure_never_breaks_owner_listing_creation(client, monke
 # --- 5. Payments, Demo/Bypass Subscriptions, Dealer PIN, Admin Assign & Expiry ---
 
 
-def test_razorpay_verify_sends_payment_confirmed_once(client, razorpay, fake_rzp, mail):
+def test_razorpay_verify_sends_payment_confirmed_once(client, mail):
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
+
     c, session = client
     tok, h = _pay_user(c)
     uid = tok["user_id"]
     _verify(c, h, "payer@example.com")
 
-    r = c.post("/payments/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
-    assert r.status_code == 200, r.text
-    order_id = r.json()["razorpay_order_id"]
-    sig = _checkout_sig(order_id, "pay_EMAIL_01")
-
-    rv1 = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_EMAIL_01",
-        "razorpay_signature": sig,
-    }, headers=h)
-    assert rv1.status_code == 200 and rv1.json()["activated"] is True
+    assert c.post("/payments/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).status_code == 410
+    co, rv1 = ccavenue_checkout_and_verify(
+        c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, tracking_id="CCA-EMAIL-01"
+    )
+    assert rv1["activated"] is True
 
     # Replay must stay idempotent and must not duplicate email
-    rv2 = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_EMAIL_01",
-        "razorpay_signature": sig,
-    }, headers=h)
-    assert rv2.status_code == 200 and rv2.json()["activated"] is False
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
+    c_monkey = pytest.MonkeyPatch()
+    try:
+        enable_ccavenue(c_monkey)
+
+        async def _s2s(oid):
+            return {"order_status": "Success", "reference_no": "CCA-EMAIL-01", "order_amt": "1499.00", "order_currncy": "INR", "order_no": oid}
+
+        c_monkey.setattr(cca_svc, "fetch_order_status", _s2s)
+        rep_enc = cca_svc.encrypt(
+            f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-EMAIL-01",
+            settings.CCAVENUE_WORKING_KEY,
+        )
+        rv2 = c.post("/payments/cca-avenue/verify", json={"enc_resp": rep_enc}, headers=h)
+        assert rv2.status_code == 200 and rv2.json()["activated"] is False
+    finally:
+        c_monkey.undo()
 
     rows = _outbox(session, uid, "PAYMENT_CONFIRMED")
     assert len(rows) == 1
@@ -402,30 +420,34 @@ def test_razorpay_verify_sends_payment_confirmed_once(client, razorpay, fake_rzp
 def test_bypass_demo_dealer_pin_and_admin_assign_send_subscription_confirmed(master, mail):
     c, session, _ = master
 
-    # Buyer bypass/demo plan activation
+    # Buyer payment activation via CCAvenue (bypass endpoint retired -> 410)
     bh, buid = _loc_user(c)
     _verify(c, bh, "buyer.sub@example.com")
     # Also opt-out of optional email categories to prove mandatory ACCOUNT delivery still fires
     c.put("/users/me/email/preferences", json={"enquiries": False, "visits": False, "listings": False}, headers=bh)
 
-    r1 = c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_BUYER_PLUS", "idempotency_key": "sub-k1"}, headers=bh)
-    r2 = c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_BUYER_PLUS", "idempotency_key": "sub-k1"}, headers=bh)
-    assert r1.status_code == r2.status_code == 200
-    assert len(_outbox(session, buid, "SUBSCRIPTION_CONFIRMED")) == 1
+    assert c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_BUYER_PLUS", "idempotency_key": "sub-k1"}, headers=bh).status_code == 410
+    _, br = ccavenue_checkout_and_verify(c, bh, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"})
+    assert br["activated"] is True
+    assert len(_outbox(session, buid, "PAYMENT_CONFIRMED")) == 1
 
-    # Dealer PIN purchase activation
+    # Dealer PIN purchase activation via CCAvenue (bypass endpoint retired -> 410)
     pins = _by_pin(c)
     _link(session, "600008")
     dh, duid = _loc_user(c)
+    grant_test_role(c, duid, "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     _verify(c, dh, "dealer.pin@example.com")
-    r_pin = c.post(
+    assert c.post(
         "/subscriptions/bypass/dealer-pins",
         json={"group_ids": [pins["600008"]["id"]], "duration_days": 30, "idempotency_key": "pin-k1"},
         headers=dh,
+    ).status_code == 410
+    _, pr = ccavenue_checkout_and_verify(
+        c, dh, {"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pins["600008"]["id"]], "duration_days": 30}
     )
-    assert r_pin.status_code == 200, r_pin.text
-    assert len(_outbox(session, duid, "SUBSCRIPTION_CONFIRMED")) == 1
+    assert pr["activated"] is True
+    assert len(_outbox(session, duid, "PAYMENT_CONFIRMED")) == 1
 
     # Admin assign subscription
     ah, _ = _admin(c, session)
@@ -449,9 +471,8 @@ def test_subscription_expiry_reminder_scan_and_send_time_drop_guard(client, mail
     h = auth_header(tok["access_token"])
     _verify(c, h, "expiring@example.com")
 
-    # Activate real paid BUYER plan via bypass so payment_id/subscription invariants match production
-    r_sub = c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_BUYER_PLUS", "idempotency_key": "exp-k1"}, headers=h)
-    assert r_sub.status_code == 200, r_sub.text
+    # Activate real paid BUYER plan via CCAvenue so payment_id/subscription invariants match production
+    assert ccavenue_checkout_and_verify(c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"})[1]["activated"] is True
     sub = session.query(Subscription).filter(Subscription.user_id == uid, Subscription.status == "ACTIVE").one()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     sub.end_date = now + timedelta(days=2)

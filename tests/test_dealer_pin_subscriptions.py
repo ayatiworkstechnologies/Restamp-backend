@@ -21,14 +21,12 @@ from sqlalchemy import text
 
 from app.models import AgentLocationGroup, Payment
 from app.services import agent_plans as ap
+from tests.conftest import ccavenue_checkout_and_verify, enable_ccavenue
 from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
-    _checkout_sig,
     _link,
     _user,
-    fake_rzp,
     master,
-    razorpay,
 )
 
 
@@ -53,7 +51,7 @@ def legacy_pin_purchase(session, user_id: int, group_ids: list[int], days: int =
     return int(pay.id)
 
 
-def test_legacy_pin_subscription_preserved_and_compatible(master, razorpay, fake_rzp):
+def test_legacy_pin_subscription_preserved_and_compatible(master, monkeypatch):
     c, session, _ = master
     pins = _by_pin(c)
     _link(session, "600008", "600009")
@@ -67,10 +65,13 @@ def test_legacy_pin_subscription_preserved_and_compatible(master, razorpay, fake
     assert c.get("/broker/purchased-areas", headers=h).status_code == 410
     assert c.get("/locations/dealer-areas", headers=h).status_code == 410
 
-    # Deprecated area_ids purchases return 410 Gone
+    # Deprecated area_ids and retired razorpay/simulated routes return 410 Gone
+    enable_ccavenue(monkeypatch)
     assert c.post("/payments/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
                                               "area_ids": [1]}, headers=h).status_code == 410
     assert c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"area_ids": [1]}, headers=h).status_code == 410
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
+                                                         "area_ids": [1]}, headers=h).status_code == 410
 
     # Active PIN group shows ACTIVE / not selectable and cannot be double-purchased (409)
     covered_gid = [pins["600008"]["id"]]
@@ -78,15 +79,16 @@ def test_legacy_pin_subscription_preserved_and_compatible(master, razorpay, fake
                                             headers=h).json()["items"]}
     assert status_map[covered_gid[0]]["subscription_status"] == "ACTIVE"
     assert status_map[covered_gid[0]]["selectable"] is False
-    orders = len(fake_rzp.orders)
-    r = c.post("/payments/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
-                                           "group_ids": covered_gid}, headers=h)
-    assert r.status_code == 409 and len(fake_rzp.orders) == orders
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30,
+                                                      "group_ids": covered_gid}, headers=h)
+    assert r.status_code == 409
 
-    # Another PIN group is purchasable
+    # Another PIN group is purchasable via CCAvenue
     other_gid = [pins["600009"]["id"]]
-    r = c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": other_gid}, headers=h)
-    assert r.status_code == 200, r.text
+    _, res = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": other_gid}, monkeypatch
+    )
+    assert res["activated"] is True
 
     # Existing row unchanged by the new purchase
     after = session.execute(text(
@@ -100,31 +102,41 @@ def test_legacy_pin_subscription_preserved_and_compatible(master, razorpay, fake
     session.flush()
     hist = c.get("/broker/purchased-locations", headers=h).json()
     assert hist["expired_count"] == 2 and hist["active_count"] == 0
-    r = c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": covered_gid}, headers=h)
-    assert r.status_code == 200, r.text
+    r = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": covered_gid}, monkeypatch
+    )[1]
+    assert r["activated"] is True
 
 
-def test_pending_legacy_pin_order_still_activates_once(master, razorpay, fake_rzp):
+def test_pending_legacy_pin_order_still_activates_once(master, monkeypatch):
+    from app.config import settings
+    from app.services import cca_avenue as cca_svc
+
     c, session, _ = master
     pins = _by_pin(c)
     _link(session, "600020")
     h, uid = _user(c)
+    enable_ccavenue(monkeypatch)
     plan = ap.resolve_pin_plan("RESTAMP_AGENT_PIN_30", 30)
-    order_id = "order_legacy_pending_1"
-    pay = Payment(user_id=uid, provider="razorpay", provider_order_id=order_id, amount_paise=20000,
+    order_id = "order_cca_pending_1"
+    pay = Payment(user_id=uid, provider="CCAVENUE", provider_order_id=order_id, amount_paise=20000,
                   currency="INR", status="INITIATED", plan_id=ap._plan_row(session, plan).id,
-                  idempotency_key=uuid.uuid4().hex)
+                  idempotency_key=uuid.uuid4().hex,
+                  checkout_metadata={"user_id": str(uid), "kind": "agent", "plan_code": plan.code,
+                                     "group_ids": str(pins["600020"]["id"]), "duration_days": 30,
+                                     "pin_count": 1, "unit_price_paise": 20000, "total_price_paise": 20000})
     session.add(pay)
     session.flush()
-    fake_rzp.orders[order_id] = {"amount": 20000, "notes": {
-        "kind": "agent", "plan_code": plan.code, "user_id": str(uid),
-        "group_ids": str(pins["600020"]["id"]), "duration_days": "30", "pin_count": "1",
-        "unit_price_paise": "20000", "total_price_paise": "20000"}}
-    body = {"razorpay_order_id": order_id, "razorpay_payment_id": "pay_legacy_1",
-            "razorpay_signature": _checkout_sig(order_id, "pay_legacy_1")}
-    v = c.post("/payments/verify", json=body, headers=h)
+
+    async def _s2s(oid: str):
+        return {"order_status": "Success", "reference_no": "CCA_LEG_1", "order_amt": "200.00",
+                "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _s2s)
+    enc = cca_svc.encrypt(f"order_id={order_id}&tracking_id=CCA_LEG_1&order_status=Success", settings.CCAVENUE_WORKING_KEY)
+    v = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h)
     assert v.status_code == 200 and v.json()["activated"] is True, v.text
-    again = c.post("/payments/verify", json=body, headers=h)
+    again = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h)
     assert again.status_code == 200 and again.json()["activated"] is False
     assert session.execute(text("SELECT COUNT(*) FROM dealer_pin_subscriptions WHERE user_id=:u"),
                            {"u": uid}).scalar() == 1

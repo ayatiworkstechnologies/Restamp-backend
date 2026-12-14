@@ -71,6 +71,7 @@ def create_listing(
     if not city:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="district is required")
+    sp = db.begin_nested()
     try:
         listing = owner_svc.create_owner_listing(
             db=db,
@@ -131,8 +132,10 @@ def create_listing(
         )
     except ValueError as e:
         # Service-level validation (unknown amenity, unresolvable district,
-        # bad media): nothing is committed — router commits only on success.
+        # bad media): roll back only this savepoint — never a full rollback.
+        sp.rollback()
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
+    sp.commit()
     db.commit()
     db.refresh(listing)
 

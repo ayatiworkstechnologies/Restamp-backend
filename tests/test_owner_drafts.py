@@ -6,11 +6,13 @@
 - DELETE /owner/drafts/{id} (discard, 404 cross-owner)
 """
 from sqlalchemy import text
-from tests.conftest import auth_header, register_phone
+from tests.conftest import auth_header, grant_test_role, register_phone
 
 
 def _setup_owner(c, phone: str) -> str:
-    token = register_phone(c, phone)["access_token"]
+    tok = register_phone(c, phone)
+    token = tok["access_token"]
+    grant_test_role(c, tok["user_id"], "OWNER")
     r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return token

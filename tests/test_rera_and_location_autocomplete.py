@@ -22,8 +22,8 @@ _SEQ = {"n": 0}
 def _owner(c):
     _SEQ["n"] += 1
     tok = register_phone(c, f"+91915500{_SEQ['n']:04d}")["access_token"]
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(tok)).status_code == 200
     grant_test_posting_plan(c, auth_header(tok))
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(tok)).status_code == 200
     return tok
 
 

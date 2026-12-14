@@ -195,8 +195,8 @@ def test_get_requests_never_write(client):
 def test_cover_image_only_for_live_listing(client):
     c, session = client
     owner_id, oh, buyer_id, bh, lid = _pair(c)
-    session.execute(text("INSERT INTO property_media (property_listing_id, media_type, url, order_index) "
-                         "VALUES (:l, 'IMAGE', 'https://t.test/cover.jpg', 0)"), {"l": lid})
+    session.execute(text("INSERT INTO property_media (property_listing_id, media_type, url, order_index, moderation_status) "
+                         "VALUES (:l, 'IMAGE', 'https://t.test/cover.jpg', 0, 'APPROVED')"), {"l": lid})
     assert c.post("/buyer/enquiries", json={"property_listing_id": lid}, headers=bh).status_code == 201
     item = c.get("/notifications", headers=oh).json()["items"][0]
     assert item["cover_image_url"] == "https://t.test/cover.jpg" and item["property_listing_id"] == lid
@@ -298,9 +298,12 @@ def test_notification_rolls_back_with_its_business_transaction(client):
 
 
 def test_failed_business_request_leaves_no_notification(client):
+    from tests.conftest import grant_test_role
+
     c, session = client
     owner_id, oh, buyer_id, bh, lid = _pair(c)
     # Enquiring on your own listing is refused (422) before any lead exists.
+    grant_test_role(c, owner_id, "BUYER")
     r = c.post("/users/me/role", json={"role": "BUYER"}, headers=oh)
     assert r.status_code == 200
     assert c.post("/buyer/enquiries", json={"property_listing_id": lid}, headers=oh).status_code == 422

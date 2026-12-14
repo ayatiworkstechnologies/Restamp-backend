@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import auth_header, register_phone
+from tests.conftest import auth_header, grant_test_role, register_phone
 from tests.test_owner_leads import fresh_buyer, owner_header, seed_owner_listing
 
 _n = {"i": 0}
@@ -43,7 +43,9 @@ def _buyer(c, name=None):
 
 def _owner_in_buyer_mode(c, phone):
     """The listing's own owner, switched to buyer mode (as the app does)."""
-    h = auth_header(register_phone(c, phone)["access_token"])
+    tok = register_phone(c, phone)
+    h = auth_header(tok["access_token"])
+    grant_test_role(c, tok["user_id"], "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     return h
 
@@ -105,7 +107,9 @@ def test_contact_needs_an_authorized_buyer_or_agent(client):
     lid, _, _ = _listing(session, "Guarded Owner")
     assert c.post(f"/buyer/listings/{lid}/contact").status_code == 401
     _n["i"] += 1
-    ho = auth_header(register_phone(c, f"+916774{_n['i']:06d}")["access_token"])
+    reg = register_phone(c, f"+916774{_n['i']:06d}")
+    ho = auth_header(reg["access_token"])
+    grant_test_role(c, reg["user_id"], "OWNER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     # Phase 1 (approved): buyer capability exists in every mode.
     assert c.post(f"/buyer/listings/{lid}/contact", headers=ho).status_code == 200
@@ -214,7 +218,9 @@ def test_visit_authorization_is_unchanged(client):
     lid, _, _ = _listing(session, "Auth Owner")
     assert c.post("/buyer/visits", json={"property_listing_id": lid, "scheduled_at": FUTURE}).status_code == 401
     _n["i"] += 1
-    ho = auth_header(register_phone(c, f"+916774{_n['i']:06d}")["access_token"])
+    reg = register_phone(c, f"+916774{_n['i']:06d}")
+    ho = auth_header(reg["access_token"])
+    grant_test_role(c, reg["user_id"], "OWNER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     r = c.post("/buyer/visits", json={"property_listing_id": lid, "scheduled_at": FUTURE}, headers=ho)
     # Phase 1 (approved): buyer capability exists in every mode.

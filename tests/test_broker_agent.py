@@ -20,7 +20,7 @@ from sqlalchemy import text
 
 from app.services import brokers as broker_svc
 from app.services import listings as listing_svc
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import auth_header, grant_test_role, make_postcode, register_phone
 
 _n = {"i": 0}
 PATHS = ("/broker/profile", "/broker/dashboard", "/broker/locations", "/broker/listings")
@@ -35,6 +35,7 @@ def _user(c, role):
     tok = register_phone(c, _phone())
     h = auth_header(tok["access_token"])
     if role != "BUYER":
+        grant_test_role(c, tok["user_id"], role)
         assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     return h, tok["user_id"]
 
@@ -106,7 +107,7 @@ def test_suspended_agent_is_refused(client):
 
 def test_new_agent_has_no_coverage_and_sees_nothing(client):
     c, session = client
-    _listing(session, make_postcode(session, "-ag-free"), "Visible Elsewhere")
+    lid = _listing(session, make_postcode(session, "-ag-free"), "Visible Elsewhere")
     h, uid = _user(c, "BROKER")
     profile = c.get("/broker/profile", headers=h).json()
     assert profile == {"user_id": uid, "display_name": profile["display_name"], "role": "BROKER",
@@ -116,9 +117,13 @@ def test_new_agent_has_no_coverage_and_sees_nothing(client):
                     "subscription": None, "new_lead_count": None, "earnings": None,
                     "unavailable": ["coverage_limit", "subscription", "new_leads", "earnings"]}
     assert c.get("/broker/locations", headers=h).json() == {"items": [], "total": 0}
-    r = c.get("/broker/listings", headers=h)
-    assert r.status_code == 200 and r.json()["items"] == [] and r.json()["total"] == 0
-    assert c.get("/broker/listings?count_only=true", headers=h).json()["total"] == 0
+    # Dealer Home Page browses all eligible properties, with contact locked for unpurchased PINs.
+    r = c.get("/broker/listings", params={"q": "Visible Elsewhere"}, headers=h)
+    assert r.status_code == 200
+    match = [i for i in r.json()["items"] if i["listing_id"] == lid]
+    assert len(match) == 1
+    assert match[0]["contact_accessible"] is False
+    assert match[0]["contact_access_reason"] == "AREA_NOT_PURCHASED"
 
 
 def test_locations_list_own_unexpired_grants(client):
@@ -155,32 +160,45 @@ def test_listings_follow_buyer_visibility_inside_coverage(client):
     covered = make_postcode(session, "-ag-cov")
     expired = make_postcode(session, "-ag-exp")
     outside = make_postcode(session, "-ag-out")
+    cov_pin = session.execute(text("SELECT pincode FROM postcodes WHERE id=:p"), {"p": covered}).scalar()
     _grant(session, uid, covered, g)
     _grant(session, uid, expired, g,
            expires_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).replace(tzinfo=None))
-    _listing(session, covered, "Covered Visible", deal="RENT", bedrooms=2)
-    _listing(session, covered, "Covered Visible Two", bedrooms=3)
+    lid_cov1 = _listing(session, covered, "Covered Visible", deal="RENT", bedrooms=2)
+    lid_cov2 = _listing(session, covered, "Covered Visible Two", bedrooms=3)
     _listing(session, covered, "Covered Pending", verification="PENDING")
     _listing(session, covered, "Covered Rejected", verification="REJECTED")
     _listing(session, covered, "Covered Closed", status="CLOSED")
     _listing(session, covered, "Covered Deleted", deleted=True)
-    _listing(session, expired, "Expired Grant Visible")
-    _listing(session, outside, "Outside Visible")
+    lid_exp = _listing(session, expired, "Expired Grant Visible")
+    lid_out = _listing(session, outside, "Outside Visible")
 
-    r = c.get("/broker/listings", headers=h)
+    r = c.get("/broker/listings", params={"pincodes": cov_pin}, headers=h)
     assert r.status_code == 200
     assert _titles(r) == ["Covered Visible", "Covered Visible Two"]
     assert r.json()["total"] == 2 and r.json()["page"] == 1 and r.json()["page_size"] == 20
-    assert set(r.json()["items"][0]) == set(c.get("/buyer/listings").json()["items"][0])  # same card shape
+    assert set(r.json()["items"][0]) >= set(c.get("/buyer/listings").json()["items"][0])  # includes buyer card fields
     assert c.get("/broker/dashboard", headers=h).json()["available_property_count"] == 2
+    # Unfiltered Dealer browse includes eligible expired/outside listings with contact locked, never ineligible ones.
+    all_items = {i["listing_id"]: i for i in c.get("/broker/listings", params={"page_size": 100}, headers=h).json()["items"]}
+    assert all_items[lid_cov1]["contact_accessible"] is True
+    assert all_items[lid_cov2]["contact_accessible"] is True
+    assert all_items[lid_exp]["contact_accessible"] is False
+    assert all_items[lid_exp]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    assert all_items[lid_out]["contact_accessible"] is False
+    assert all_items[lid_out]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    titles_all = {i["title"] for i in all_items.values()}
+    assert not ({"Covered Pending", "Covered Rejected", "Covered Closed", "Covered Deleted"} & titles_all)
     # Buyer filters, paging and count_only behave as on /buyer/listings.
-    assert _titles(c.get("/broker/listings?deal=RENT", headers=h)) == ["Covered Visible"]
-    assert _titles(c.get("/broker/listings?bedrooms_min=3", headers=h)) == ["Covered Visible Two"]
-    assert _titles(c.get("/broker/listings?q=Two", headers=h)) == ["Covered Visible Two"]
-    assert _titles(c.get("/broker/listings?q=Outside", headers=h)) == []
-    paged = c.get("/broker/listings?page=2&page_size=1", headers=h).json()
+    assert _titles(c.get(f"/broker/listings?deal=RENT&pincodes={cov_pin}", headers=h)) == ["Covered Visible"]
+    assert _titles(c.get(f"/broker/listings?bedrooms_min=3&pincodes={cov_pin}", headers=h)) == ["Covered Visible Two"]
+    assert _titles(c.get(f"/broker/listings?q=Two&pincodes={cov_pin}", headers=h)) == ["Covered Visible Two"]
+    assert _titles(c.get(f"/broker/listings?q=Outside&pincodes={cov_pin}", headers=h)) == []
+    paged = c.get(f"/broker/listings?page=2&page_size=1&pincodes={cov_pin}", headers=h).json()
     assert len(paged["items"]) == 1 and paged["total"] == 2
-    assert c.get("/broker/listings?count_only=true", headers=h).json() == {"items": [], "page": 1, "page_size": 20, "total": 2}
+    assert c.get(f"/broker/listings?count_only=true&pincodes={cov_pin}", headers=h).json() == {
+        "items": [], "page": 1, "page_size": 20, "total": 2
+    }
     assert c.get("/broker/listings?min_price_paise=10&max_price_paise=5", headers=h).status_code == 422
     assert c.get("/broker/listings?page_size=101", headers=h).status_code == 422
 
@@ -197,10 +215,13 @@ def test_grant_expiring_exactly_now_is_inactive(client, monkeypatch):
     p_later = make_postcode(session, "-ag-b1")
     _grant(session, uid, p_now, g, expires_at=now)
     _grant(session, uid, p_later, g, expires_at=now + timedelta(seconds=1))
-    _listing(session, p_now, "Boundary Expired")
-    _listing(session, p_later, "Boundary Active")
+    lid_exp = _listing(session, p_now, "Boundary Expired")
+    lid_act = _listing(session, p_later, "Boundary Active")
     assert [i["postcode_id"] for i in c.get("/broker/locations", headers=h).json()["items"]] == [p_later]
-    assert _titles(c.get("/broker/listings", headers=h)) == ["Boundary Active"]
+    items = {i["listing_id"]: i for i in c.get("/broker/listings", params={"q": "Boundary"}, headers=h).json()["items"]}
+    assert items[lid_act]["contact_accessible"] is True
+    assert items[lid_exp]["contact_accessible"] is False
+    assert items[lid_exp]["contact_access_reason"] == "AREA_NOT_PURCHASED"
     assert c.get("/broker/dashboard", headers=h).json()["covered_location_count"] == 1
     assert c.get("/broker/profile", headers=h).json()["covered_location_count"] == 1
 
@@ -214,10 +235,14 @@ def test_agents_are_isolated_from_each_other(client):
     pb = make_postcode(session, "-ag-b")
     _grant(session, a, pa, g)
     _grant(session, b, pb, g)
-    _listing(session, pa, "Agent A Area")
-    _listing(session, pb, "Agent B Area")
-    assert _titles(c.get("/broker/listings", headers=ha)) == ["Agent A Area"]
-    assert _titles(c.get("/broker/listings", headers=hb)) == ["Agent B Area"]
+    lid_a = _listing(session, pa, "Agent A Area")
+    lid_b = _listing(session, pb, "Agent B Area")
+    a_items = {i["listing_id"]: i for i in c.get("/broker/listings", params={"q": "Agent "}, headers=ha).json()["items"]}
+    b_items = {i["listing_id"]: i for i in c.get("/broker/listings", params={"q": "Agent "}, headers=hb).json()["items"]}
+    assert a_items[lid_a]["contact_accessible"] is True
+    assert a_items[lid_b]["contact_accessible"] is False
+    assert b_items[lid_b]["contact_accessible"] is True
+    assert b_items[lid_a]["contact_accessible"] is False
     assert [i["postcode_id"] for i in c.get("/broker/locations", headers=ha).json()["items"]] == [pa]
     assert [i["postcode_id"] for i in c.get("/broker/locations", headers=hb).json()["items"]] == [pb]
 
@@ -227,11 +252,14 @@ def test_role_switch_revokes_and_restores_access(client):
     h, uid = _user(c, "BROKER")
     p = make_postcode(session, "-ag-sw")
     _grant(session, uid, p, _granter(session))
-    _listing(session, p, "Switch Area")
+    lid = _listing(session, p, "Switch Area")
+    grant_test_role(c, uid, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     assert c.get("/broker/listings", headers=h).status_code == 403
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=h).status_code == 200
-    assert _titles(c.get("/broker/listings", headers=h)) == ["Switch Area"]
+    assert [i["postcode_id"] for i in c.get("/broker/locations", headers=h).json()["items"]] == [p]
+    items = {i["listing_id"]: i for i in c.get("/broker/listings", params={"q": "Switch Area"}, headers=h).json()["items"]}
+    assert items[lid]["contact_accessible"] is True
 
 
 def test_broker_routes_are_read_only(client):
@@ -275,14 +303,23 @@ def test_broker_listings_supports_multi_pincode_and_all_locations(client):
     for pid in (p1, p2, p3):
         _grant(session, uid, pid, granter)
 
-    _listing(session, p1, "Prop One")
-    _listing(session, p2, "Prop Two")
-    _listing(session, p3, "Prop Three")
-    _listing(session, p_other, "Uncovered Four")
+    lid1 = _listing(session, p1, "Prop One")
+    lid2 = _listing(session, p2, "Prop Two")
+    lid3 = _listing(session, p3, "Prop Three")
+    lid4 = _listing(session, p_other, "Uncovered Four")
 
-    # All Locations (omitted or empty pincodes) returns every covered property
-    assert _titles(c.get("/broker/listings", headers=h)) == ["Prop One", "Prop Three", "Prop Two"]
-    assert _titles(c.get("/broker/listings?pincodes=", headers=h)) == ["Prop One", "Prop Three", "Prop Two"]
+    # All Locations (omitted or empty pincodes) returns all eligible properties with contact access flags.
+    all_items = {i["listing_id"]: i for i in c.get("/broker/listings?page_size=100", headers=h).json()["items"]}
+    assert all_items[lid1]["contact_accessible"] is True
+    assert all_items[lid2]["contact_accessible"] is True
+    assert all_items[lid3]["contact_accessible"] is True
+    assert all_items[lid4]["contact_accessible"] is False
+    assert all_items[lid4]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    empty_items = {i["listing_id"]: i for i in c.get("/broker/listings?pincodes=&page_size=100", headers=h).json()["items"]}
+    assert {lid1, lid2, lid3, lid4} <= set(empty_items.keys())
+    assert _titles(c.get("/broker/listings?pincodes=611001,611002,611003", headers=h)) == [
+        "Prop One", "Prop Three", "Prop Two"
+    ]
 
     # Multiple selected PIN codes (comma-separated and repeated query params) return combined matches
     assert _titles(c.get("/broker/listings?pincodes=611001,611002", headers=h)) == ["Prop One", "Prop Two"]
@@ -295,6 +332,14 @@ def test_broker_listings_supports_multi_pincode_and_all_locations(client):
     # Single selected PIN returns only that PIN
     assert _titles(c.get("/broker/listings?pincodes=611002", headers=h)) == ["Prop Two"]
 
-    # Requesting an uncovered PIN alongside a covered one never leaks the uncovered listing
-    assert _titles(c.get("/broker/listings?pincodes=611001,611099", headers=h)) == ["Prop One"]
-    assert _titles(c.get("/broker/listings?pincodes=611099", headers=h)) == []
+    # Requesting a mix of covered and uncovered PINs shows both, marking uncovered with AREA_NOT_PURCHASED.
+    mix_r = c.get("/broker/listings?pincodes=611001,611099", headers=h)
+    assert _titles(mix_r) == ["Prop One", "Uncovered Four"]
+    by_t = {i["title"]: i for i in mix_r.json()["items"]}
+    assert by_t["Prop One"]["contact_accessible"] is True
+    assert by_t["Uncovered Four"]["contact_accessible"] is False
+    assert by_t["Uncovered Four"]["contact_access_reason"] == "AREA_NOT_PURCHASED"
+    unc_r = c.get("/broker/listings?pincodes=611099", headers=h)
+    assert _titles(unc_r) == ["Uncovered Four"]
+    assert unc_r.json()["items"][0]["contact_accessible"] is False
+    assert unc_r.json()["items"][0]["contact_access_reason"] == "AREA_NOT_PURCHASED"

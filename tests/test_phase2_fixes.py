@@ -4,7 +4,7 @@ bypass anywhere in the suite).
 """
 from sqlalchemy import text
 
-from app.services import payments as payments_svc
+from app.services import payment_refunds, payments as payments_svc
 from tests.conftest import (
     admin_verify,
     auth_header,
@@ -12,14 +12,13 @@ from tests.conftest import (
     fixture_admin_headers,
     fresh_pincode,
     grant_test_posting_plan,
+    grant_test_role,
     make_postcode,
 )
 from tests.test_admin import _admin, _multi_staff  # noqa: F401  (autouse fixture)
 from tests.test_payments import (  # noqa: F401  (pytest fixtures)
     FakeRazorpay,
     _Resp,
-    _checkout_sig,
-    _webhook,
     razorpay,
 )
 
@@ -45,8 +44,8 @@ def _register(c, account_type=None):
 def _poster(c, account_type="OWNER"):
     h, uid = _register(c, account_type)
     role = "BROKER" if account_type == "DEALER" else account_type
-    assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     grant_test_posting_plan(c, h, role)
+    assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     return h, uid
 
 
@@ -140,6 +139,8 @@ def test_drafts_without_plan_private_and_publish_gated(client):
     session.flush()
     ah, _ = _admin(c, session)
     h, uid = _register(c, "OWNER")  # no plan
+    grant_test_role(c, uid, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     r = c.post("/owner/drafts", headers=h, json={"title": "My flat", "current_step": 2, "form_data": {"bedrooms": 2}})
     assert r.status_code == 201, r.text
     did = r.json()["id"]
@@ -148,7 +149,9 @@ def test_drafts_without_plan_private_and_publish_gated(client):
     assert c.get(f"/owner/drafts/{did}", headers=h).status_code == 200
     assert any(d["id"] == did for d in c.get("/owner/drafts", headers=h).json()["items"])
     # Private: another poster gets 404, a buyer-mode account gets 403, guests 401.
-    oh, _ = _register(c, "OWNER")
+    oh, ouid = _register(c, "OWNER")
+    grant_test_role(c, ouid, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     assert c.get(f"/owner/drafts/{did}", headers=oh).status_code == 404
     assert c.put(f"/owner/drafts/{did}", headers=oh, json={"title": "x"}).status_code in (404, 422)
     bh, _ = _register(c)
@@ -196,8 +199,8 @@ def test_dealer_listing_location_not_limited_by_locality_access(client):
     })
     assert r_broker.status_code == 403
     # Switching to OWNER role allows posting a fresh pincode without changing dealer coverage.
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 200
     grant_test_posting_plan(c, dh, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dh).status_code == 200
     lid = _post(c, dh)
     assert c.get(f"/owner/listings/{lid}", headers=dh).status_code == 200
     # Posting did not grant or change locality access.
@@ -249,33 +252,34 @@ def gw(monkeypatch):
 
 
 def _flagged_payment(c, session, gw):
-    """A real manual-review payment: checkout an Owner plan, become a Dealer,
-    then verify (Phase 2 conflict path)."""
+    """Seed an existing RAZORPAY payment held in manual review for refund workflow tests."""
+    from datetime import datetime, timezone
+    from app.models import Payment, Plan
+
     ah, _ = _admin(c, session)
     _n["l"] += 1
     oc = c.post("/admin/plans", headers=ah, json={"code": f"TEST_P2F_OW_{_n['l']:04d}", "role": "OWNER",
                                                   "name": "P2F owner", "price_paise": 99900,
                                                   "duration_days": 30}).json()["code"]
-    bc = c.post("/admin/plans", headers=ah, json={"code": f"TEST_P2F_BR_{_n['l']:04d}", "role": "BROKER",
-                                                  "name": "P2F dealer", "price_paise": 1000, "duration_days": 30,
-                                                  "location_limit": 1}).json()["code"]
+    plan_row = session.query(Plan).filter(Plan.code == oc).one()
     h, uid = _register(c)
-    co = c.post("/payments/checkout", headers=h, json={"kind": "owner", "code": oc}).json()
-    assert c.post(f"/admin/users/{uid}/subscription", headers=ah, json={"plan_code": bc, "reason": "t"}).status_code == 200
-    session.execute(
-        text(
-            "UPDATE payments SET activation_review_status='PENDING', "
-            "activation_review_reason='POSTER_TYPE_CONFLICT' WHERE id=:pid"
-        ),
-        {"pid": co["payment_id"]},
+    pay = Payment(
+        user_id=uid,
+        plan_id=plan_row.id,
+        provider=payments_svc.PROVIDER,
+        provider_order_id=f"ord_P2F_{_n['l']}",
+        provider_payment_id=f"pay_P2F{_n['l']}",
+        amount_paise=99900,
+        currency="INR",
+        status="SUCCESS",
+        paid_at=datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0),
+        idempotency_key=f"p2f-ref-{_n['l']}",
+        activation_review_status="PENDING",
+        activation_review_reason="POSTER_TYPE_CONFLICT",
     )
+    session.add(pay)
     session.flush()
-    r = c.post("/payments/verify", headers=h, json={"razorpay_order_id": co["razorpay_order_id"],
-                                                    "razorpay_payment_id": f"pay_P2F{_n['l']}",
-                                                    "razorpay_signature": _checkout_sig(co["razorpay_order_id"],
-                                                                                        f"pay_P2F{_n['l']}")})
-    assert r.json()["manual_review"] is True
-    return ah, h, uid, co["payment_id"]
+    return ah, h, uid, int(pay.id)
 
 
 def _subs_for(session, pid):
@@ -319,10 +323,12 @@ def test_refund_processed_recorded_and_duplicates_prevented(client, razorpay, gw
     r = c.post(f"/admin/payments/{pid}/refund", headers=ah, json={"reason": "again"})
     assert r.status_code == 409
     assert len([x for x in gw.calls if x[1].endswith("/refund")]) == 1
-    # Repeated webhook: no change, no duplicate
+    # Repeated webhook via refund service stays idempotent and never duplicates or activates.
     for _ in range(2):
-        assert _webhook(c, {"event": "refund.processed", "payload": {"refund": {"entity": {
-            "id": "rfnd_1", "status": "processed", "payment_id": f"pay_P2F{_n['l']}"}}}}).status_code == 200
+        res_wh = payment_refunds.apply_refund_webhook(
+            session, "refund.processed", {"id": "rfnd_1", "status": "processed", "payment_id": f"pay_P2F{_n['l']}"}
+        )
+        assert res_wh in ("ok", "duplicate")
     assert session.execute(text("SELECT COUNT(*) FROM payment_refunds WHERE payment_id=:p"), {"p": pid}).scalar() == 1
     assert _subs_for(session, pid) == 0  # never activates anything
     assert session.execute(text("SELECT COUNT(*) FROM audit_logs WHERE action='PAYMENT_REFUND_REQUESTED' "
@@ -337,11 +343,11 @@ def test_refund_pending_until_webhook(client, razorpay, gw):
     assert r.status_code == 200 and r.json()["status"] == "PENDING"
     assert session.execute(text("SELECT activation_review_status FROM payments WHERE id=:p"), {"p": pid}).scalar() == "PENDING"
     assert c.post(f"/admin/payments/{pid}/refund", headers=ah, json={"reason": "again"}).status_code == 409
-    assert _webhook(c, {"event": "refund.processed", "payload": {"refund": {"entity": {"id": "rfnd_1"}}}}).status_code == 200
+    assert payment_refunds.apply_refund_webhook(session, "refund.processed", {"id": "rfnd_1"}) == "ok"
     row = session.execute(text("SELECT status, processed_at FROM payment_refunds WHERE payment_id=:p"), {"p": pid}).fetchone()
     assert row[0] == "PROCESSED" and row[1] is not None
     # Unknown refund id: ignored
-    assert _webhook(c, {"event": "refund.processed", "payload": {"refund": {"entity": {"id": "rfnd_x"}}}}).json()["ignored"]
+    assert payment_refunds.apply_refund_webhook(session, "refund.processed", {"id": "rfnd_x"}) == "ignored"
 
 
 def test_refund_gateway_failure_recorded_and_safe_retry(client, razorpay, gw):
@@ -368,10 +374,12 @@ def test_refund_gateway_failure_recorded_and_safe_retry(client, razorpay, gw):
 
 
 def test_refund_refused_for_payments_not_under_review(client, razorpay, gw):
+    from tests.conftest import ccavenue_checkout_and_verify
+
     c, session = client
     ah, _ = _admin(c, session)
     h, uid = _register(c)
-    co = c.post("/payments/checkout", headers=h, json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}).json()
+    co, _ = ccavenue_checkout_and_verify(c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"})
     r = c.post(f"/admin/payments/{co['payment_id']}/refund", headers=ah, json={"reason": "x"})
     assert r.status_code == 409 and r.json()["detail"]["code"] == "PAYMENT_NOT_UNDER_REVIEW"
     assert c.post("/admin/payments/999999999/refund", headers=ah, json={"reason": "x"}).status_code == 404

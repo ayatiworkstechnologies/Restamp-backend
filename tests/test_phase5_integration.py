@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import text
 
 from app.db import engine
-from tests.conftest import auth_header, captured_otp_code, make_postcode, mint_admin_headers, register_phone
+from tests.conftest import auth_header, captured_otp_code, grant_test_role, make_postcode, mint_admin_headers, register_phone
 from tests.frontend_client import ApiError, FrontendClient, map_error
 
 
@@ -40,7 +40,7 @@ def test_frontend_login_state_and_logout(fx):
     assert fc.token == body["access_token"]  # token stored
     me = fc.get_me()  # authenticated request works
     assert me["id"] == body["user_id"]
-    assert fc.get_role()["role"] == "BUYER"  # role retrieval
+    assert fc.get_role()["role"] is None  # no role granted before purchase
     fc.logout()
     assert fc.token is None
     with pytest.raises(ApiError) as e:
@@ -74,7 +74,7 @@ def test_e2e_otp_full_path(fx):
     phone = "+917000000003"
     fc.request_otp(phone)
     code = captured_otp_code(phone)
-    assert fc.login_phone(phone, code)["role"] == "BUYER"
+    assert fc.login_phone(phone, code)["role"] is None
     # Wrong codes are rejected (401 → login screen); the right code keeps
     # working (no consumed-once state, no lockout counters).
     with pytest.raises(ApiError) as e:
@@ -122,22 +122,33 @@ def test_e2e_google_rules(fx, monkeypatch):
 # --- Step 5: role E2E (all four) --------------------------------------------------
 
 
-def _login_as(fc, phone, role=None):
+def _login_as(fc, phone, role=None, session=None):
     fc.request_otp(phone)
     body = fc.login_phone(phone, captured_otp_code(phone))
     if role:
+        if session is not None:
+            from app.services import users_roles
+
+            users_roles.grant_role(session, body["user_id"], role, source="ADMIN")
+            session.flush()
         fc.set_role(role)
     return body
 
 
 def test_e2e_roles_buyer_owner_broker(fx):
-    fc, _ = fx
-    _login_as(fc, "+917000000008")  # BUYER
+    fc, session = fx
+    _login_as(fc, "+917000000008", role="BUYER", session=session)  # BUYER
     assert fc.get("/buyer/welcome")["message"] == "buyer ok"
     for denied in ("/owner/vault", "/broker/scope", "/admin/ping"):
         with pytest.raises(ApiError) as e:
             fc.get(denied)
         assert e.value.status in (401, 403)
+    from app.services import users_roles
+
+    uid = fc.get_me()["id"]
+    users_roles.grant_role(session, uid, "OWNER", source="ADMIN")
+    users_roles.grant_role(session, uid, "BROKER", source="ADMIN")
+    session.flush()
     fc.set_role("OWNER")
     assert fc.get("/owner/vault")["message"] == "owner ok"
     with pytest.raises(ApiError) as e:
@@ -172,7 +183,7 @@ def test_e2e_admin(fx):
 
 def test_e2e_ownership_across_users(fx):
     fc, session = fx
-    a = _login_as(fc, "+917000000010", role="OWNER")
+    a = _login_as(fc, "+917000000010", role="OWNER", session=session)
     pc = make_postcode(session)
     session.execute(
         text("INSERT INTO physical_properties (postcode_id, user_id) VALUES (:p, :u)"),
@@ -182,7 +193,7 @@ def test_e2e_ownership_across_users(fx):
     pp = session.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]
     assert fc.get(f"/owner/check-ownership/{pp}")["message"] == "ownership confirmed"
     fc.logout()
-    _login_as(fc, "+917000000011", role="OWNER")  # different user
+    _login_as(fc, "+917000000011", role="OWNER", session=session)  # different user
     with pytest.raises(ApiError) as e:
         fc.get(f"/owner/check-ownership/{pp}")
     assert e.value.status == 403  # backend-enforced, not a frontend check
@@ -208,14 +219,18 @@ def test_e2e_persistence_through_api(fx):
         {"u": uid},
     ).fetchall()
     assert ("phone", "+917000000012") in [(r[0], r[1]) for r in ident]
+    from app.services import users_roles
+
     assert session.execute(
         text("SELECT role FROM user_current_role WHERE user_id=:u"), {"u": uid}
-    ).fetchone()[0] == "BUYER"
+    ).fetchone() is None
+    users_roles.grant_role(session, uid, "OWNER", source="ADMIN")
+    session.flush()
     fc.set_role("OWNER")
     hist = session.execute(
         text("SELECT role FROM role_history WHERE user_id=:u ORDER BY id"), {"u": uid}
     ).fetchall()
-    assert [r[0] for r in hist] == ["BUYER", "OWNER"]
+    assert [r[0] for r in hist] == ["OWNER"]
 
 
 # --- Step 9: error + security shapes ----------------------------------------------------
@@ -282,7 +297,7 @@ def test_regression_foundation_intact(client):
     } - {"alembic_version"}
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(tables) == 76  # 69 + free_plan_allowances, dealer_free_pin_grants (t6u7v8w9x0y1) + invoice_templates, invoices, invoice_deliveries (u7v8w9x0y1z2) + admin_notification_campaigns, admin_notification_deliveries (v8w9x0y1z2a3)
+    assert len(tables) == 77  # 76 + user_roles (z2a3b4c5d6e7)
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "property_visits" in tables
@@ -292,7 +307,7 @@ def test_regression_foundation_intact(client):
             text("SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS "
                  "WHERE CONSTRAINT_SCHEMA = DATABASE()")
         ).fetchone()[0]
-        == 127  # 108 + free_plan_allowances/dealer_free_pin_grants + invoice_* + admin_notification_* FKs
+        == 129
     )
     idx = {
         r[0]
@@ -320,7 +335,7 @@ def test_regression_foundation_intact(client):
 
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(Base.metadata.tables) == 73
+    assert len(Base.metadata.tables) == 74
 
 
 def test_phase7_e2e_buyer_profile_owner_flow(client):
@@ -348,7 +363,8 @@ def test_phase7_e2e_buyer_profile_owner_flow(client):
     # Initial profile state
     me1 = c.get("/auth/me", headers=h).json()
     assert me1["display_name"] == phone
-    assert me1["role"] == "BUYER"
+    assert me1["role"] is None
+    assert me1["pending_role"] is None
 
     # 2. Complete profile via PATCH /users/me
     patch_res = c.patch("/users/me", json={"display_name": "  Restamp Tester  "}, headers=h)
@@ -365,7 +381,9 @@ def test_phase7_e2e_buyer_profile_owner_flow(client):
     me_returning = c.get("/auth/me", headers=h2).json()
     assert me_returning["display_name"] == "Restamp Tester"  # name preserved!
 
-    # 4. Role transition: Common Home -> Owner -> Buyer
+    # 4. Role transition: after entitlement grant -> Owner -> Buyer
+    grant_test_role(c, tok["user_id"], "BUYER")
+    grant_test_role(c, tok["user_id"], "OWNER")
     c.post("/users/me/role", json={"role": "OWNER"}, headers=h2)
     assert c.get("/owner/vault", headers=h2).status_code == 200
     c.post("/users/me/role", json={"role": "BUYER"}, headers=h2)

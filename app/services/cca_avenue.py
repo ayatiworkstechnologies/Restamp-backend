@@ -52,6 +52,7 @@ from . import capabilities
 from . import contact_credits as credit_svc
 from . import payments as payments_svc
 from . import subscriptions as sub_svc
+from . import users_roles
 
 log = logging.getLogger("restamp.payments.cca_avenue")
 
@@ -1012,10 +1013,6 @@ def _confirm_and_activate(
     if locked.activation_review_status == "PENDING":
         return _review_result()
 
-    target = _POSTER_ROLE.get(kind)
-    if target is not None:
-        capabilities.try_claim(db, locked.user_id, target)
-
     if kind == "buyer":
         result = buyer_plan_svc.activate_for_payment(db, locked, plan_obj)
     elif kind == "owner":
@@ -1030,6 +1027,17 @@ def _confirm_and_activate(
         result = agent_plan_svc.activate_for_payment(
             db, locked, plan_obj, localities, group_ids, order_notes=notes
         )
+
+    if result.get("activated") and not result.get("manual_review"):
+        granted_role = {
+            "owner": "OWNER",
+            "agent": "BROKER",
+            "buyer": "BUYER",
+            "credits": "BUYER",
+        }.get(kind)
+        if granted_role is not None:
+            users_roles.grant_role(db, locked.user_id, granted_role, source="PAYMENT")
+            users_roles.set_current_role(db, locked.user_id, granted_role)
 
     from . import invoices as invoices_svc
 

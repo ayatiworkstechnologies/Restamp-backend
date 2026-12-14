@@ -58,7 +58,8 @@ def test_otp_login_issues_refresh_token_and_never_stores_raw(client, caplog):
     assert raw_rt != tok["access_token"]
     assert tok["token_type"] == "bearer"
     assert tok["expires_in"] == 30 * 60
-    assert tok["role"] == "BUYER"
+    assert tok["role"] is None
+    assert tok["pending_role"] is None
 
     row = _row_by_hash(session, raw_rt)
     assert row is not None
@@ -95,7 +96,8 @@ def test_refresh_rotates_tokens_and_rejects_replay(client, caplog):
     assert tok2["token_type"] == "bearer"
     assert tok2["expires_in"] == 30 * 60
     assert tok2["user_id"] == tok1["user_id"]
-    assert tok2["role"] == "BUYER"
+    assert tok2["role"] is None
+    assert tok2["pending_role"] is None
 
     session.expire_all()
     row1_after = session.get(RefreshToken, row1.id)
@@ -182,10 +184,14 @@ def test_disabled_user_cannot_refresh(client, status_val):
 
 
 def test_roles_preserved_across_refresh_for_buyer_owner_dealer(client):
+    from tests.conftest import grant_test_role
+
     c, session = client
     tok = register_phone(c, f"{PHONE_BASE}07")
     rt = tok["refresh_token"]
     h = auth_header(tok["access_token"])
+    for r_name in ("BUYER", "OWNER", "BROKER"):
+        grant_test_role(c, tok["user_id"], r_name)
 
     # Switch to OWNER, then refresh -> response & new JWT carry OWNER
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200

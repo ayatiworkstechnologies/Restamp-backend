@@ -23,15 +23,16 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.services import location_master as lm
-from tests.conftest import auth_header, fixture_admin_headers, mint_admin_headers, register_phone
-from tests.test_location_master import _add, _by_pin, _groups, _link, _user, master  # noqa: F401
-from tests.test_payments import (  # noqa: F401
-    _captured_payload,
-    _checkout_sig,
-    _webhook,
-    fake_rzp,
-    razorpay,
+from tests.conftest import (
+    auth_header,
+    ccavenue_checkout_and_verify,
+    enable_ccavenue,
+    fixture_admin_headers,
+    grant_test_role,
+    mint_admin_headers,
+    register_phone,
 )
+from tests.test_location_master import _add, _by_pin, _groups, _link, _user, master  # noqa: F401
 
 
 def _record_by_name(c, h, pincode: str, name: str) -> dict:
@@ -160,13 +161,10 @@ def test_move_locality_to_another_pin_preserves_existing_grants(master):
     # Agent buys 600053 (30-day PIN plan) before the move
     agent_h, agent_uid = _user(c)
     pins_before = _by_pin(c)
-    sub = c.post(
-        "/broker/plans/RESTAMP_AGENT_PIN_30/subscribe",
-        json={"group_ids": [pins_before["600053"]["id"]]},
-        headers=agent_h,
+    co, vr = ccavenue_checkout_and_verify(
+        c, agent_h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": [pins_before["600053"]["id"]]}
     )
-    assert sub.status_code == 200, sub.text
-    assert sub.json()["amount_paise"] == 20000
+    assert vr["activated"] is True and co["amount_paise"] == 20000
 
     # Move "Orgadam" from 600053 -> 600080 (both North Chennai)
     orgadam = _record_by_name(c, h, "600053", "Orgadam")
@@ -215,8 +213,8 @@ def test_move_locality_to_another_pin_preserves_existing_grants(master):
     assert grants == [pc_53]
     plan = c.get("/broker/plan", headers=agent_h).json()
     assert plan["has_plan"] is True and plan["group_ids"] == [pins_before["600053"]["id"]]
-    listings = c.get("/broker/listings", headers=agent_h).json()["items"]
-    assert [i["listing_id"] for i in listings] == [listing_53]
+    listings = c.get("/broker/listings?pincodes=600053", headers=agent_h).json()["items"]
+    assert any(i["listing_id"] == listing_53 and i["contact_accessible"] is True for i in listings)
 
     # Workbook updated cleanly
     assert lm.reconcile(session)["status"] == "ok"
@@ -295,17 +293,17 @@ def test_configurable_pricing_defaults_admin_updates_and_calculations(master):
     _link(session, "600001", "600009", "600053")
 
     u1_h, _ = _user(c)
-    r30 = c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": chosen}, headers=u1_h)
-    assert r30.status_code == 200, r30.text
-    b30 = r30.json()
+    _, b30 = ccavenue_checkout_and_verify(
+        c, u1_h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN_30", "group_ids": chosen}
+    )
     assert b30["duration_days"] == 30 and b30["pin_count"] == 3
     assert b30["unit_price_paise"] == 20000 and b30["total_price_paise"] == 60000
     assert b30["amount_paise"] == 60000
 
     u2_h, _ = _user(c)
-    r60 = c.post("/broker/plans/RESTAMP_AGENT_PIN_60/subscribe", json={"group_ids": chosen}, headers=u2_h)
-    assert r60.status_code == 200, r60.text
-    b60 = r60.json()
+    _, b60 = ccavenue_checkout_and_verify(
+        c, u2_h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN_60", "group_ids": chosen}
+    )
     assert b60["duration_days"] == 60 and b60["pin_count"] == 3
     assert b60["unit_price_paise"] == 30000 and b60["total_price_paise"] == 90000
     assert b60["amount_paise"] == 90000
@@ -329,16 +327,15 @@ def test_configurable_pricing_defaults_admin_updates_and_calculations(master):
 
     # New purchases use the updated admin prices
     u3_h, _ = _user(c)
-    r30_new = c.post(
-        "/broker/plans/agent-pin/subscribe",
-        json={"group_ids": chosen[:2], "duration_days": 30},
-        headers=u3_h,
+    _, r30_new = ccavenue_checkout_and_verify(
+        c, u3_h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "group_ids": chosen[:2], "duration_days": 30}
     )
-    assert r30_new.status_code == 200
-    assert r30_new.json()["unit_price_paise"] == 25000 and r30_new.json()["total_price_paise"] == 50000
+    assert r30_new["unit_price_paise"] == 25000 and r30_new["total_price_paise"] == 50000
 
 
-def test_payment_amount_validation_snapshots_and_no_bypass(master, razorpay, fake_rzp, monkeypatch):
+def test_payment_amount_validation_snapshots_and_no_bypass(master, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+
     c, session, _ = master
     ah = fixture_admin_headers(c)
     pins = _by_pin(c)
@@ -346,25 +343,15 @@ def test_payment_amount_validation_snapshots_and_no_bypass(master, razorpay, fak
     _link(session, "600009", "600053")
 
     agent_h, agent_uid = _user(c)
-
-    # Bypass is refused for configurable PIN plans
+    grant_test_role(c, agent_uid, "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=agent_h).status_code == 200
-    assert (
-        c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_AGENT_PIN_30"}, headers=agent_h).status_code
-        == 404
-    )
+    assert c.post("/subscriptions/bypass", json={"plan_code": "RESTAMP_AGENT_PIN_30"}, headers=agent_h).status_code == 410
+    assert c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": chosen}, headers=agent_h).status_code == 410
 
-    # Simulated subscribe is refused in production
-    monkeypatch.setattr(settings, "ENV", "production")
-    assert (
-        c.post("/broker/plans/RESTAMP_AGENT_PIN_30/subscribe", json={"group_ids": chosen}, headers=agent_h).status_code
-        == 403
-    )
-    monkeypatch.setattr(settings, "ENV", "local")
-
+    enable_ccavenue(monkeypatch)
     # Checkout ignores any client-submitted amount/price and computes 2 * 20000 = 40000
     co = c.post(
-        "/payments/checkout",
+        "/payments/cca-avenue/checkout",
         json={
             "kind": "agent",
             "code": "RESTAMP_AGENT_PIN",
@@ -385,32 +372,23 @@ def test_payment_amount_validation_snapshots_and_no_bypass(master, razorpay, fak
     # Even if admin raises 30-day price AFTER checkout order creation, verify uses the order's locked amount
     assert c.put("/admin/agent-pricing/30", json={"price_per_pin_paise": 35000}, headers=ah).status_code == 200
 
-    # Tampered Razorpay order amount (server-to-server check) must be refused (409)
-    oid = co_body["razorpay_order_id"]
-    orig_amount = fake_rzp.orders[oid]["amount"]
-    fake_rzp.orders[oid]["amount"] = 100
-    bad_verify = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid,
-            "razorpay_payment_id": "pay_TAMPER",
-            "razorpay_signature": _checkout_sig(oid, "pay_TAMPER"),
-        },
-        headers=agent_h,
-    )
-    assert bad_verify.status_code == 409
-    fake_rzp.orders[oid]["amount"] = orig_amount
+    # Tampered S2S amount (server-to-server check) must be refused (409)
+    oid = co_body["order_id"]
+
+    async def _bad_s2s(order_id: str):
+        return {"order_status": "Success", "reference_no": "CCA_TAMPER", "order_amt": "1.00", "order_currncy": "INR", "order_no": order_id}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _bad_s2s)
+    enc = cca_svc.encrypt(f"order_id={oid}&tracking_id=CCA_TAMPER&order_status=Success", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=agent_h).status_code == 409
 
     # Valid verify succeeds and persists exact purchase snapshot on subscription
-    ok = c.post(
-        "/payments/verify",
-        json={
-            "razorpay_order_id": oid,
-            "razorpay_payment_id": "pay_PIN_OK",
-            "razorpay_signature": _checkout_sig(oid, "pay_PIN_OK"),
-        },
-        headers=agent_h,
-    )
+    async def _ok_s2s(order_id: str):
+        return {"order_status": "Success", "reference_no": "CCA_PIN_OK", "order_amt": "400.00", "order_currncy": "INR", "order_no": order_id}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _ok_s2s)
+    enc_ok = cca_svc.encrypt(f"order_id={oid}&tracking_id=CCA_PIN_OK&order_status=Success", settings.CCAVENUE_WORKING_KEY)
+    ok = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc_ok}, headers=agent_h)
     assert ok.status_code == 200, ok.text
     vbody = ok.json()
     assert vbody["activated"] is True and vbody["amount_paise"] == 40000
@@ -428,12 +406,18 @@ def test_payment_amount_validation_snapshots_and_no_bypass(master, razorpay, fak
     # Webhook activation for 60-day plan at updated price
     u2_h, u2_id = _user(c)
     co60 = c.post(
-        "/payments/checkout",
+        "/payments/cca-avenue/checkout",
         json={"kind": "agent", "code": "RESTAMP_AGENT_PIN_60", "group_ids": chosen},
         headers=u2_h,
     ).json()
     assert co60["amount_paise"] == 60000  # 2 * 30000
-    wh = _webhook(c, _captured_payload(co60["razorpay_order_id"], 60000, "pay_WH60"), event_id="evt_pin_60")
+
+    async def _ok_wh_s2s(order_id: str):
+        return {"order_status": "Success", "reference_no": "CCA_WH60", "order_amt": "600.00", "order_currncy": "INR", "order_no": order_id}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _ok_wh_s2s)
+    enc_wh = cca_svc.encrypt(f"order_id={co60['order_id']}&tracking_id=CCA_WH60&order_status=Success", settings.CCAVENUE_WORKING_KEY)
+    wh = c.post("/payments/cca-avenue/webhook", data={"encResp": enc_wh})
     assert wh.status_code == 200 and wh.json() == {"status": "ok"}
     p60 = c.get("/broker/plan", headers=u2_h).json()
     assert p60["duration_days"] == 60 and p60["total_price_paise"] == 60000 and len(p60["group_ids"]) == 2

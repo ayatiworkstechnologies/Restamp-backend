@@ -11,7 +11,7 @@ Rollback-isolated.
 import json
 from sqlalchemy import text
 
-from tests.conftest import auth_header
+from tests.conftest import auth_header, grant_test_role
 from tests.test_owner_leads import fresh_buyer, owner_header, seed_owner_listing
 
 
@@ -117,6 +117,7 @@ def test_owner_cannot_record_a_call_on_own_listing_even_in_buyer_mode(client):
     other_lid, _, _ = seed_owner_listing(session)
     ho, logged_in_id = owner_header(c, owner_phone)
     assert logged_in_id == owner_id
+    grant_test_role(c, logged_in_id, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=ho).status_code == 200  # buyer mode
 
     r = c.post(f"/buyer/listings/{own_lid}/call-events", headers=ho)

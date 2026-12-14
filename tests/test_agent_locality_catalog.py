@@ -30,7 +30,15 @@ from sqlalchemy import text
 
 from app.services import agent_plans as plan_svc
 from app.services import localities as loc_svc
-from tests.conftest import register_master_groups_for_localities, grant_test_posting_plan, grant_test_posting_plan, auth_header, register_phone, mint_admin_headers
+from tests.conftest import (
+    auth_header,
+    ccavenue_checkout_and_verify,
+    grant_test_posting_plan,
+    grant_test_role,
+    mint_admin_headers,
+    register_master_groups_for_localities,
+    register_phone,
+)
 
 _n = {"i": 0}
 
@@ -53,10 +61,12 @@ def _user(c, role="BUYER"):
     _n["i"] += 1
     tok = register_phone(c, f"+916772{_n['i']:06d}")
     h = auth_header(tok["access_token"])
-    if role != "BUYER":
+    if role == "OWNER":
+        grant_test_posting_plan(c, h)
         assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
-        if role == "OWNER":
-            grant_test_posting_plan(c, h)  # real paid plan for listing operations
+    elif role != "BUYER":
+        grant_test_role(c, tok["user_id"], role)
+        assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     return h, tok["user_id"]
 
 
@@ -273,8 +283,22 @@ def test_spelling_variants_resolve_and_substrings_do_not(client):
 
 def _starter(c, session, names, chosen=3):
     h, uid = _user(c)
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": names[:chosen]}, headers=h)
-    assert r.status_code == 200, r.text
+    gids = [
+        int(row[0])
+        for row in session.execute(
+            text(
+                "SELECT DISTINCT g.id FROM agent_location_groups g "
+                "JOIN postcodes p ON p.id = g.postcode_id "
+                "JOIN localities l ON l.id = p.locality_id "
+                "WHERE l.name IN :names ORDER BY g.id"
+            ).bindparams(__import__("sqlalchemy").bindparam("names", expanding=True)),
+            {"names": list(names[:chosen])},
+        ).fetchall()
+    ]
+    _, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "agent-starter", "group_ids": gids, "duration_days": 30}
+    )
+    assert vr["activated"] is True
     return h, uid
 
 
@@ -343,15 +367,29 @@ def test_disabled_locality_cannot_be_newly_selected_but_existing_coverage_stays(
     assert r.status_code == 200 and _bare(r.json()["added_localities"]) == [names[4]]
     assert r.json()["unavailable_localities"] == [names[3]]
     hb, _ = _user(c)
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [names[3]]}, headers=hb)
-    assert r.status_code == 422 and r.json()["detail"] == plan_svc.NOT_AVAILABLE
+    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [names[3]]}, headers=hb).status_code == 410
+    import pytest
+    with pytest.raises(HTTPException) as exc_info:
+        plan_svc._resolve_choice(session, plan_svc.BY_KEY["agent-starter"], [names[3]], [])
+    assert exc_info.value.status_code == 422 and exc_info.value.detail == plan_svc.NOT_AVAILABLE
     r = c.post(f"/admin/agents/{uid}/localities", json={"localities": [names[3]]}, headers=ha)
     assert r.status_code == 422
 
     # Re-enabling makes it selectable again.
     assert c.patch(f"/admin/agent-localities/{ids[names[3]]}", json={"agent_enabled": True}, headers=ha).status_code == 200
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [names[3]]}, headers=hb)
-    assert r.status_code == 200
+    gid3 = int(
+        session.execute(
+            text(
+                "SELECT g.id FROM agent_location_groups g JOIN postcodes p ON p.id=g.postcode_id "
+                "JOIN localities l ON l.id=p.locality_id WHERE l.name=:n LIMIT 1"
+            ),
+            {"n": names[3]},
+        ).scalar()
+    )
+    _, vr3 = ccavenue_checkout_and_verify(
+        c, hb, {"kind": "agent", "code": "agent-starter", "group_ids": [gid3], "duration_days": 30}
+    )
+    assert vr3["activated"] is True
 
 
 # --- admin API --------------------------------------------------------------------
@@ -511,7 +549,21 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
         setup.execute(text("INSERT INTO users (display_name) VALUES ('Race Agent')"))
         uid = setup.execute(text("SELECT LAST_INSERT_ID()")).scalar()
         created["user"] = uid
-        plan_svc.subscribe_simulated(setup, uid, "agent-starter", names[:4])  # 4 of 5 used
+        from app.models import Payment
+
+        pay = Payment(
+            user_id=uid,
+            provider="CCAVENUE",
+            provider_payment_id=f"RACE-{run}",
+            amount_paise=plan_svc.BY_KEY["agent-starter"].price_paise,
+            currency="INR",
+            status="PAID",
+            idempotency_key=f"race-{run}",
+        )
+        setup.add(pay)
+        setup.flush()
+        pids_4, _, _, _ = plan_svc._resolve_choice(setup, plan_svc.BY_KEY["agent-starter"], names[:4], [])
+        plan_svc._activate(setup, uid, plan_svc.BY_KEY["agent-starter"], pids_4, pay.id, plan_svc._utcnow())  # 4 of 5 used
         setup.commit()
 
         first_locked = threading.Event()
@@ -717,8 +769,8 @@ def test_approved_pincodes_work_for_loader_owners_and_agents(client):
     # Owner listings accept the same pincode with the same locality...
     tok = register_phone(c, f"+916774{uuid.uuid4().int % 10**6:06d}")
     ho = auth_header(tok["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     grant_test_posting_plan(c, ho)
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     body = {"title": "OMR flat", "transaction_type": "RENT", "property_type": "APARTMENT",
             "price_rupees": 25000, "locality": name, "city": "Chennai"}
     r = c.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **body, "pincode": "600119"}, headers=ho)

@@ -86,8 +86,8 @@ def test_correct_code_authenticates_the_requested_account(client):
     assert ok.status_code == 200, ok.text
     body = ok.json()
     # Fields both clients read from TokenOut.
-    assert {"access_token", "token_type", "expires_in", "user_id", "role"} <= set(body)
-    assert body["token_type"] == "bearer" and body["role"] == "BUYER" and body["expires_in"] > 0
+    assert {"access_token", "token_type", "expires_in", "user_id", "role", "pending_role"} <= set(body)
+    assert body["token_type"] == "bearer" and body["role"] is None and body["pending_role"] is None and body["expires_in"] > 0
     # The token is a working session for the requested phone's account.
     me = c.get("/auth/me", headers=auth_header(body["access_token"]))
     assert me.status_code == 200 and me.json()["id"] == body["user_id"]

@@ -12,15 +12,12 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from tests.conftest import fixture_admin_headers
+from tests.conftest import ccavenue_checkout_and_verify, enable_ccavenue, fixture_admin_headers
 from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
-    _checkout_sig,
     _link,
     _user,
-    fake_rzp,
     master,
-    razorpay,
 )
 
 
@@ -64,7 +61,7 @@ def test_non_admin_cannot_change_coverage(master):
     assert c.get("/locations/agent-groups").json()["total"] == 112
 
 
-def test_pin_groups_remain_available_regardless_of_coverage_and_area_routes_410(master, razorpay, fake_rzp):
+def test_pin_groups_remain_available_regardless_of_coverage_and_area_routes_410(master, monkeypatch):
     c, session, _ = master
     pins = _by_pin(c)
     _link(session, "600008", "600009", "600020")
@@ -81,11 +78,10 @@ def test_pin_groups_remain_available_regardless_of_coverage_and_area_routes_410(
     assert c.post(f"/admin/dealer-coverage/districts/{did}/deactivate", headers=ah).status_code == 200
     assert c.get("/locations/agent-groups").json()["total"] == 112
 
-    co = c.post("/payments/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_PIN",
-                                             "duration_days": 30, "group_ids": [g08]}, headers=h)
-    assert co.status_code == 200, co.text
-    v = _verify(c, h, co.json()["razorpay_order_id"], "pay_cov_pin_1")
-    assert v.status_code == 200 and v.json()["activated"] is True
+    _, v = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": [g08]}, monkeypatch, tracking_id="pay_cov_pin_1"
+    )
+    assert v["activated"] is True
     assert len(c.get("/broker/purchased-locations", headers=h).json()["active"]) == 1
 
 

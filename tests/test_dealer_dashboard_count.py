@@ -9,8 +9,6 @@ from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
     _seed_listing,
     _user,
-    fake_rzp,
-    razorpay,
 )
 from tests.test_dealer_pin_area_properties import _purchase_pins
 
@@ -64,7 +62,7 @@ def _seed_variant_listing(
 
 
 def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
-    client, razorpay, fake_rzp
+    client, monkeypatch
 ):
     c, session = client
     pins = _by_pin(c)
@@ -97,7 +95,10 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
     session.flush()
 
     # Dealer A starts in BROKER role with 0 active PINs -> must get 00 even when properties exist.
+    from tests.conftest import grant_test_role
+
     d_h, d_uid = _user(c)
+    grant_test_role(c, d_uid, "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=d_h).status_code == 200
     assert c.get("/broker/dashboard", headers=d_h).json()["available_property_count"] == 0
 
@@ -172,7 +173,7 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
 
     # Purchase all 6 PINs across two separate transactions (30d + 60d, mirroring screenshot setup).
     _purchase_pins(
-        c, d_h, [pins["600018"]["id"], pins["600088"]["id"]], duration_days=30, payment_id="pay_dash_1"
+        c, d_h, [pins["600018"]["id"], pins["600088"]["id"]], duration_days=30, payment_id="pay_dash_1", monkeypatch=monkeypatch
     )
     _purchase_pins(
         c,
@@ -180,15 +181,23 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
         [pins["600016"]["id"], pins["600029"]["id"], pins["600082"]["id"], pins["600087"]["id"]],
         duration_days=60,
         payment_id="pay_dash_2",
+        monkeypatch=monkeypatch,
     )
 
     dash = c.get("/broker/dashboard", headers=d_h)
-    listings = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
+    listings_six = c.get("/broker/listings", params={"page_size": 100, "pincodes": list(six_pins)}, headers=d_h)
+    listings_all = c.get("/broker/listings", params={"page_size": 100}, headers=d_h)
     purchased = c.get("/broker/purchased-locations", headers=d_h).json()
     assert purchased["active_count"] == 6
     assert dash.status_code == 200
     assert dash.json()["available_property_count"] == base_eligible + 8
-    assert listings.json()["total"] == base_eligible + 8
+    assert listings_six.json()["total"] == base_eligible + 8
+    all_by_title = {i["title"]: i for i in listings_all.json()["items"]}
+    assert all_by_title["Adyar Outside Coverage"]["contact_accessible"] is False
+    assert all_by_title["Same Locality Different Unpurchased PIN"]["contact_accessible"] is False
+    assert all_by_title["Teynampet Eligible 1"]["contact_accessible"] is True
+    for excluded in ("Pending Prop", "Rejected Prop", "Sold Prop", "Deleted Prop"):
+        assert excluded not in all_by_title
 
     # Expiring one PIN (600088 -> 2 eligible test listings) drops dashboard count immediately.
     past = now_naive - timedelta(minutes=10)
@@ -222,7 +231,7 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
     assert c.get("/broker/dashboard", headers=d_h).json()["available_property_count"] == base_eligible - base_600088 - base_600016 - base_600018 + 3
 
 
-def test_dealer_dashboard_isolation_and_role_enforcement(client, razorpay, fake_rzp):
+def test_dealer_dashboard_isolation_and_role_enforcement(client, monkeypatch):
     c, session = client
     pins = _by_pin(c)
     pc = _ensure_postcode_for_pins(session, "600018", "600020")
@@ -255,8 +264,8 @@ def test_dealer_dashboard_isolation_and_role_enforcement(client, razorpay, fake_
 
     d1_h, _ = _user(c)
     d2_h, _ = _user(c)
-    _purchase_pins(c, d1_h, [pins["600018"]["id"]], duration_days=30, payment_id="pay_iso_d1")
-    _purchase_pins(c, d2_h, [pins["600020"]["id"]], duration_days=30, payment_id="pay_iso_d2")
+    _purchase_pins(c, d1_h, [pins["600018"]["id"]], duration_days=30, payment_id="pay_iso_d1", monkeypatch=monkeypatch)
+    _purchase_pins(c, d2_h, [pins["600020"]["id"]], duration_days=30, payment_id="pay_iso_d2", monkeypatch=monkeypatch)
 
     assert c.get("/broker/dashboard", headers=d1_h).json()["available_property_count"] == base_18 + 2
     assert c.get("/broker/dashboard", headers=d2_h).json()["available_property_count"] == base_20 + 1

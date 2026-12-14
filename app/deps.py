@@ -25,7 +25,8 @@ def require_role(*allowed: str, detail: str | None = None):
         # Suspended/closed accounts are refused before any role decision.
         ensure_active_user(db, user_id)
         role = users_roles.get_current_role(db, user_id)
-        if role not in allowed:
+        avail = users_roles.get_available_roles(db, user_id)
+        if role not in allowed or role not in avail:
             # Actionable detail (caller's own state only, no data leak):
             # e.g. "OWNER role required" tells a 403 recipient exactly why
             # their valid token was refused instead of a bare "Forbidden".
@@ -39,15 +40,31 @@ def require_role(*allowed: str, detail: str | None = None):
 
 
 def require_buyer(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)) -> int:
-    """Buyer capability: EVERY active account has it, in every app mode
-    (BUYER, OWNER or BROKER). The mode never removes buyer features."""
+    """Buyer capability for public-tier features (saved, viewed, enquiries,
+    visits, call events, and the 3-unlock free allowance): every active
+    authenticated user can browse/save properties and consume free unlocks
+    independently of purchasing a paid Buyer role plan."""
     ensure_active_user(db, user_id)
     return user_id
 
 
+def require_buyer_entitlement(
+    db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)
+) -> int:
+    """Purchased/backfilled BUYER role entitlement (excludes unpaid registrations)."""
+    ensure_active_user(db, user_id)
+    avail = users_roles.get_available_roles(db, user_id)
+    if "BUYER" not in avail:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="BUYER role required",
+        )
+    return user_id
+
+
 # Buyer activity (wishlist, enquiries, visits, viewed, call taps, owner
-# contact) is a capability of every account; agents (BROKER mode) keep their
-# area gate inside the endpoints. Kept as a separate name for compatibility.
+# contact) works independently of a paid Buyer plan; agents (BROKER mode)
+# keep their PIN-area gate inside the endpoints.
 require_buyer_or_agent = require_buyer
 require_owner = require_role("OWNER")
 require_broker = require_role("BROKER")
@@ -136,6 +153,8 @@ __all__ = [
     "require_admin_permission",
     "require_broker",
     "require_buyer",
+    "require_buyer_entitlement",
+    "require_buyer_or_agent",
     "require_owner",
     "require_owner_of_physical_property",
     "require_poster",

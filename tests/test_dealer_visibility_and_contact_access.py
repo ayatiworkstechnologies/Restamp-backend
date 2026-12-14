@@ -121,8 +121,8 @@ def test_dealer_sees_all_eligible_properties_and_contact_requires_active_pin(cli
     # Owner creates 2 verified listings in distinct PINs + 1 unverified draft
     owner = register_phone(c, "+919840410001")
     oh = auth_header(owner["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     grant_test_posting_plan(c, oh, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
 
     pins = [
         r[0]
@@ -159,8 +159,11 @@ def test_dealer_sees_all_eligible_properties_and_contact_requires_active_pin(cli
     lid_draft = draft.json()["listing_id"]
 
     # Dealer with 0 purchased PINs
+    from tests.conftest import grant_test_role
+
     dealer = register_phone(c, "+919840410002")
     dh = auth_header(dealer["access_token"])
+    grant_test_role(c, dealer["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
 
     # 1) Dealer sees ALL eligible properties (both PinA and PinB), never drafts
@@ -222,6 +225,7 @@ def test_dealer_sees_all_eligible_properties_and_contact_requires_active_pin(cli
     assert c.post(f"/broker/listings/{lid_b}/contact", headers=dh).status_code == 402
 
     # Verify 0 Buyer credits consumed
+    grant_test_role(c, dealer["user_id"], "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=dh).status_code == 200
     credits = c.get("/buyer/contact-credits", headers=dh).json()
     assert credits["free_unlocks_used"] == 0

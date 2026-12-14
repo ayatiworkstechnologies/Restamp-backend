@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 from sqlalchemy import text
 
 from app.services import location_master as lm
-from tests.conftest import auth_header, fixture_admin_headers, register_phone
+from tests.conftest import auth_header, ccavenue_checkout_and_verify, enable_ccavenue, fixture_admin_headers, register_phone
 
 _n = {"i": 0}
 
@@ -321,8 +321,7 @@ def test_one_slot_per_pin_group_and_selection_survives_additions(master):
     _link(session, "600053", "600001", "600004", "600020", "600099", "600002")
     pins = _by_pin(c)
     chosen = [pins[p]["id"] for p in ("600053", "600001", "600004", "600020", "600099")]
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": chosen}, headers=h)
-    assert r.status_code == 200, r.text
+    ccavenue_checkout_and_verify(c, h, {"kind": "agent", "code": "agent-starter", "group_ids": chosen})
     plan = c.get("/broker/plan", headers=h).json()
     assert sorted(plan["group_ids"]) == sorted(chosen)
     assert plan["localities_remaining"] == 0                  # 5 PIN groups = 5 slots (600001 has 13 localities)
@@ -335,10 +334,11 @@ def test_one_slot_per_pin_group_and_selection_survives_additions(master):
     assert sorted(after["group_ids"]) == sorted(chosen) and after["localities_remaining"] == 0
 
 
-def test_unpublished_or_unknown_group_ids_are_not_granted(master):
+def test_unpublished_or_unknown_group_ids_are_not_granted(master, monkeypatch):
     c, _, _ = master
     h, _uid = _user(c)
-    r = c.post("/broker/plans/agent-starter/subscribe", json={"group_ids": [999999]}, headers=h)
+    enable_ccavenue(monkeypatch)
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "agent-starter", "group_ids": [999999]}, headers=h)
     assert r.status_code == 422
 
 

@@ -15,7 +15,7 @@ earlier live runs, so counts are asserted as deltas).
 import pytest
 from sqlalchemy import text
 
-from tests.conftest import auth_header, make_postcode, register_phone
+from tests.conftest import auth_header, grant_test_role, make_postcode, register_phone
 from tests.test_broker_agent import _listing
 from tests.test_owner_leads import fresh_buyer, owner_header, seed_owner_listing
 
@@ -45,6 +45,7 @@ def _user(c, role="BUYER"):
     tok = register_phone(c, _phone())
     h = auth_header(tok["access_token"])
     if role != "BUYER":
+        grant_test_role(c, tok["user_id"], role)
         assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     return h, tok["user_id"]
 

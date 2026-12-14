@@ -37,8 +37,8 @@ def _owner(c, phone: str | None = None) -> dict:
     phone = phone or f"+91987{_SEQ['n']:07d}"
     out = register_phone(c, phone)
     token = out["access_token"]
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(c, auth_header(token))
+    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return {"token": token, "user_id": out["user_id"], "phone": phone}
 
@@ -130,9 +130,9 @@ def test_owner_b_cannot_see_or_manage_owner_a_listing(client):
             r = c.post(path, headers=test1_headers)
         else:
             r = c.post(path, json=payload, headers=test1_headers)
-        # Self-verification is refused for EVERY poster before any lookup
+        # Self-verification/self-rejection are refused for EVERY poster before any lookup
         # (403, no existence leak); the other routes stay 404.
-        assert r.status_code == (403 if path.endswith("/verify") else 404), (path, r.text)
+        assert r.status_code == (403 if path.endswith(("/verify", "/reject")) else 404), (path, r.text)
 
     # 6. Test 1 cannot edit, attach photos to, or list leads for it.
     r = c.patch(

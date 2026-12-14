@@ -114,6 +114,9 @@ def test_owner_mode_and_agent_mode_keep_buyer_capability(client):
     _n["i"] += 1
     tok = register_phone(c, f"+916777{_n['i']:06d}")
     ho = auth_header(tok["access_token"])
+    from tests.conftest import grant_test_role
+
+    grant_test_role(c, tok["user_id"], "OWNER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=ho).status_code == 200
     for method, path, body in (("GET", "/buyer/saved", None), ("POST", "/buyer/enquiries", {"property_listing_id": lid}),
                                ("GET", "/buyer/visits", None), ("GET", "/buyer/viewed", None),

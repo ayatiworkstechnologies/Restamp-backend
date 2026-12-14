@@ -66,8 +66,8 @@ def test_buyer_and_dealer_cards_return_exact_photo_counts(client):
     c, session = client
     owner = register_phone(c, "+919840111001")
     oh = auth_header(owner["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     grant_test_posting_plan(c, oh, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
 
     pin = fresh_pincode(c)
     expected = {
@@ -93,8 +93,8 @@ def test_buyer_and_dealer_cards_return_exact_photo_counts(client):
     # Dealer search cards match detail gallery length
     dealer = register_phone(c, "+919840111003")
     dh = auth_header(dealer["access_token"])
-    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     grant_test_posting_plan(c, dh, "BROKER")
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     pc_id = session.execute(
         text("SELECT id FROM postcodes WHERE pincode = :p"), {"p": pin}
     ).scalar()
@@ -124,8 +124,8 @@ def test_add_property_draft_and_two_photo_upload_persistence(client, tmp_path, m
 
     owner = register_phone(c, "+919840111004")
     oh = auth_header(owner["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     grant_test_posting_plan(c, oh, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
 
     # Save and resume draft with photo metadata
     draft_res = c.post(

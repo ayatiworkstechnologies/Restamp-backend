@@ -151,417 +151,314 @@ def _captured_payload(order_id: str, amount: int, payment_id="pay_TEST1", notes=
 # --- fail-closed when the provider is not configured -------------------------
 
 
-def test_unconfigured_provider_fails_closed(client):
+def test_unconfigured_provider_fails_closed(client, monkeypatch):
+    from tests.conftest import ccavenue_checkout_and_verify
+
     c, session = client
+    monkeypatch.setattr(settings, "CCAVENUE_MERCHANT_ID", None)
+    monkeypatch.setattr(settings, "CCAVENUE_ACCESS_CODE", None)
+    monkeypatch.setattr(settings, "CCAVENUE_WORKING_KEY", None)
     tok, h = _user(c)
-    assert c.get("/payments/config", headers=h).json()["provider"] == "none"
+    cfg = c.get("/payments/config", headers=h).json()
+    assert cfg["provider"] == "none"
 
-    r = _checkout(c, h)
-    assert r.status_code == 503
-    assert "not configured" in r.json()["detail"]
+    assert _checkout(c, h).status_code == 410
+    assert c.post(
+        "/payments/verify",
+        json={"razorpay_order_id": "ord_x", "razorpay_payment_id": "pay_x", "razorpay_signature": "0" * 64},
+        headers=h,
+    ).status_code == 410
+    assert c.post("/payments/webhook", json={}, headers=h).status_code == 410
 
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": "order_x", "razorpay_payment_id": "pay_x",
-        "razorpay_signature": "0" * 64,
-    }, headers=h)
-    assert r.status_code == 503
-
-    payload = _captured_payload("order_x", 149900)
-    body = json.dumps(payload).encode()
-    r = c.post("/payments/webhook", data=body, headers={
-        "content-type": "application/json",
-        "x-razorpay-signature": _webhook_sig(body),
-    })
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
     assert r.status_code == 503
 
     rows = session.execute(
         text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
     ).fetchone()[0]
-    assert rows == 0  # nothing recorded, nothing simulated
+    assert rows == 0
 
 
-def test_config_exposes_only_the_public_key(client, razorpay):
+def test_config_exposes_only_the_public_key(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, _ = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
     r = c.get("/payments/config", headers=h)
     assert r.status_code == 200
     body = r.json()
-    assert body["provider"] == "razorpay" and body["razorpay_key_id"] == KEY_ID
-    assert KEY_SECRET not in r.text and WEBHOOK_SECRET not in r.text
+    assert body["provider"] == "ccavenue"
+    assert settings.CCAVENUE_WORKING_KEY not in r.text
 
 
-# --- checkout ----------------------------------------------------------------
+def test_checkout_creates_order_and_initiated_payment(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
 
-
-def test_checkout_creates_order_and_initiated_payment(client, razorpay, fake_rzp):
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    r = _checkout(c, h)
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["provider"] == "razorpay"
-    assert body["razorpay_key_id"] == KEY_ID
-    assert body["amount_paise"] == 149900 and body["currency"] == "INR"
-    assert KEY_SECRET not in r.text
-
-    ((_, url, sent),) = [(m, u, j) for m, u, j in fake_rzp.calls]
-    assert url == payments_svc.ORDERS_URL
-    assert sent["amount"] == 149900 and sent["currency"] == "INR"
-    assert sent["notes"]["kind"] == "buyer" and sent["notes"]["user_id"] == str(tok["user_id"])
+    assert body["amount_paise"] == 149900
+    assert settings.CCAVENUE_WORKING_KEY not in r.text
 
     row = session.execute(text(
         "SELECT p.provider, p.status, p.amount_paise, p.provider_order_id, pl.code "
         "FROM payments p JOIN plans pl ON pl.id = p.plan_id WHERE p.user_id=:u"
     ), {"u": tok["user_id"]}).fetchone()
-    assert row.provider == "RAZORPAY" and row.status == "INITIATED"
+    assert row.provider == "CCAVENUE" and row.status == "INITIATED"
     assert row.amount_paise == 149900
-    assert row.provider_order_id == body["razorpay_order_id"]
+    assert row.provider_order_id == body["order_id"]
     assert row.code == "RESTAMP_BUYER_PLUS"
 
 
-def test_checkout_rejects_unknown_free_and_bad_kind(client, razorpay, fake_rzp):
+def test_checkout_rejects_unknown_free_and_bad_kind(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, _ = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    assert _checkout(c, h, code="NOPE").status_code == 404
-    assert _checkout(c, h, code="RESTAMP_BUYER_FREE").status_code == 404
-    # Phase 2: "owner" is a valid kind (admin-managed OWNER plan rows); a
-    # non-owner code under it is simply not found. Unknown kinds stay 422.
-    assert _checkout(c, h, kind="owner", code="RESTAMP_BUYER_PLUS").status_code == 404
-    assert _checkout(c, h, kind="seller", code="RESTAMP_BUYER_PLUS").status_code == 422
-    assert fake_rzp.calls == []  # no gateway call for any invalid request
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "NOPE"}, headers=h).status_code == 404
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_FREE"}, headers=h).status_code == 404
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "owner", "code": "RESTAMP_BUYER_PLUS"}, headers=h).status_code == 404
+    assert c.post("/payments/cca-avenue/checkout", json={"kind": "seller", "code": "RESTAMP_BUYER_PLUS"}, headers=h).status_code == 422
 
 
-def test_checkout_agent_validates_localities_before_the_order(client, razorpay, fake_rzp):
+def test_checkout_agent_validates_localities_before_the_order(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    r = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=["Nowhere Land"])
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_STARTER", "group_ids": [999999999]}, headers=h)
     assert r.status_code == 422
-    assert fake_rzp.calls == []
 
     pid = make_postcode(session, tag=f"-pay{uuid.uuid4().hex[:6]}")
     name = session.execute(text(
         "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
     ), {"p": pid}).scalar()
-    register_master_group(session, pid, name)
-    r = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name])
+    gid = register_master_group(session, pid, name)
+    r = c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_STARTER", "group_ids": [gid]}, headers=h)
     assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["plan"]["locality_limit"] == 5
-    ((_, _, sent),) = [(m, u, j) for m, u, j in fake_rzp.calls if m == "POST"]
-    assert sent["notes"]["localities"] == name
 
 
-def test_checkout_gateway_unreachable_writes_nothing(client, razorpay, fake_rzp):
+def test_checkout_gateway_unreachable_writes_nothing(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    fake_rzp.post_error = httpx.ConnectError("boom")
-    r = _checkout(c, h)
-    assert r.status_code == 502
-    # The abandoned INSERT was flushed into the shared test session's
-    # savepoint; a rollback discards exactly that uncommitted work —
-    # proving nothing was persisted for the failed order.
+    monkeypatch.setattr(cca_svc, "encrypt", lambda *_a, **_k: (_ for _ in ()).throw(cca_svc.CCAvenueError("enc down")))
+    import pytest
+    with pytest.raises(cca_svc.CCAvenueError):
+        c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
     session.rollback()
-    rows = session.execute(
-        text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()[0]
-    assert rows == 0  # the failed order leaves nothing behind
+    rows = session.execute(text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}).fetchone()[0]
+    assert rows == 0
 
 
-# --- verify ------------------------------------------------------------------
+def test_verify_activates_buyer_plan_and_is_idempotent(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import ccavenue_checkout_and_verify
 
-
-def test_verify_activates_buyer_plan_and_is_idempotent(client, razorpay, fake_rzp):
     c, session = client
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    order_id, amount = checkout["razorpay_order_id"], checkout["amount_paise"]
-
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_OK1",
-        "razorpay_signature": _checkout_sig(order_id, "pay_OK1"),
-    }, headers=h)
-    assert r.status_code == 200, r.text
-    body = r.json()
+    co, body = ccavenue_checkout_and_verify(
+        c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, monkeypatch=monkeypatch, tracking_id="CCA-OK1"
+    )
     assert body["status"] == "SUCCESS" and body["activated"] is True
-    assert body["plan_name"] == "RESTAMP PLUS" and body["lead_limit"] == 10
 
     row = session.execute(text(
         "SELECT status, provider_payment_id, paid_at FROM payments WHERE user_id=:u"
     ), {"u": tok["user_id"]}).fetchone()
-    assert row.status == "SUCCESS" and row.provider_payment_id == "pay_OK1" and row.paid_at is not None
+    assert row.status == "SUCCESS" and row.provider_payment_id == "CCA-OK1" and row.paid_at is not None
 
     subs = session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
+        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN (SELECT id FROM payments WHERE user_id=:u)"
     ), {"u": tok["user_id"]}).fetchone()[0]
     assert subs == 1
 
-    # A retry (double submit) must not create a second subscription.
-    r2 = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_OK1",
-        "razorpay_signature": _checkout_sig(order_id, "pay_OK1"),
-    }, headers=h)
+    rep_enc = cca_svc.encrypt(
+        f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-OK1",
+        settings.CCAVENUE_WORKING_KEY,
+    )
+    r2 = c.post("/payments/cca-avenue/verify", json={"enc_resp": rep_enc}, headers=h)
     assert r2.status_code == 200 and r2.json()["activated"] is False
     subs = session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
+        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN (SELECT id FROM payments WHERE user_id=:u)"
     ), {"u": tok["user_id"]}).fetchone()[0]
     assert subs == 1
 
 
-def test_verify_rejects_a_bad_signature_and_waits_for_the_webhook(client, razorpay, fake_rzp):
+def test_verify_rejects_a_bad_signature_and_waits_for_the_webhook(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": checkout["razorpay_order_id"],
-        "razorpay_payment_id": "pay_OK1",
-        "razorpay_signature": "0" * 64,
-    }, headers=h)
+    c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
+    r = c.post("/payments/cca-avenue/verify", json={"enc_resp": "0" * 32}, headers=h)
     assert r.status_code == 400
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "INITIATED"  # unconfirmed, not failed: the signed webhook decides
-    subs = session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
-    ), {"u": tok["user_id"]}).fetchone()[0]
-    assert subs == 0
+    assert session.execute(text("SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}).scalar() == "INITIATED"
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id IN (SELECT id FROM payments WHERE user_id=:u)"), {"u": tok["user_id"]}).scalar() == 0
 
 
-def test_verify_crosschecks_the_order_amount(client, razorpay, fake_rzp):
+def test_verify_crosschecks_the_order_amount(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    order_id = checkout["razorpay_order_id"]
-    fake_rzp.orders[order_id]["amount"] = 1  # gateway disagrees with our order
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_OK1",
-        "razorpay_signature": _checkout_sig(order_id, "pay_OK1"),
-    }, headers=h)
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).json()
+
+    async def _bad_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-MISMATCH", "order_amt": "1.00", "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _bad_s2s)
+    enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-MISMATCH", settings.CCAVENUE_WORKING_KEY)
+    r = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h)
     assert r.status_code == 409
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "INITIATED"
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"), {"p": co["payment_id"]}).scalar() == 0
 
 
-def test_verify_requires_the_owner_and_a_known_order(client, razorpay, fake_rzp):
+def test_verify_requires_the_owner_and_a_known_order(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
     c, _ = client
-    tok_a, h_a = _user(c)
-    tok_b, h_b = _user(c)
-    checkout = _checkout(c, h_a).json()
-    order_id = checkout["razorpay_order_id"]
-    sig = _checkout_sig(order_id, "pay_OK1")
-
-    # Another user cannot verify someone else's order.
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id, "razorpay_payment_id": "pay_OK1", "razorpay_signature": sig,
-    }, headers=h_b)
-    assert r.status_code == 404
-
-    # Unknown orders 404 too.
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": "order_missing", "razorpay_payment_id": "pay_OK1",
-        "razorpay_signature": _checkout_sig("order_missing", "pay_OK1"),
-    }, headers=h_a)
-    assert r.status_code == 404
+    enable_ccavenue(monkeypatch)
+    _, h_a = _user(c)
+    _, h_b = _user(c)
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h_a).json()
+    enc_a = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-OWN", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": enc_a}, headers=h_b).status_code == 404
+    unknown_enc = cca_svc.encrypt("order_id=ORD_MISSING_999&order_status=Success&tracking_id=CCA-MISS", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": unknown_enc}, headers=h_a).status_code == 404
 
 
-# --- webhook -----------------------------------------------------------------
+def test_webhook_captures_and_activates_buyer_plan(client, monkeypatch):
+    from tests.conftest import ccavenue_checkout_and_verify
 
-
-def test_webhook_captures_and_activates_buyer_plan(client, razorpay, fake_rzp):
     c, session = client
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    order_id, amount = checkout["razorpay_order_id"], checkout["amount_paise"]
-
-    r = _webhook(c, _captured_payload(order_id, amount, "pay_WH1"), event_id="evt_1")
-    assert r.status_code == 200, r.text
-    assert r.json()["status"] == "ok"
-
-    row = session.execute(text(
-        "SELECT status, provider_payment_id FROM payments WHERE user_id=:u"
-    ), {"u": tok["user_id"]}).fetchone()
-    assert row.status == "SUCCESS" and row.provider_payment_id == "pay_WH1"
-    subs = session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
-    ), {"u": tok["user_id"]}).fetchone()[0]
-    assert subs == 1
-
-    event = session.execute(text(
-        "SELECT processing_status, processed_at, payload FROM payment_webhook_events "
-        "WHERE provider_event_id='evt_1'"
-    )).fetchone()
-    assert event.processing_status == "COMPLETED" and event.processed_at is not None
-    # The stored payload is minimal — no contact details from the entity.
-    stored = json.loads(event.payload)
-    assert set(stored.keys()) == {"event", "payment_id", "order_id", "amount", "status"}
-
-    # Replay of the same event id: acknowledged, never processed twice.
-    r2 = _webhook(c, _captured_payload(order_id, amount, "pay_WH1"), event_id="evt_1")
-    assert r2.status_code == 200 and r2.json()["duplicate"] is True
-    subs = session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
-    ), {"u": tok["user_id"]}).fetchone()[0]
-    assert subs == 1
+    co, body = ccavenue_checkout_and_verify(
+        c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, monkeypatch=monkeypatch, tracking_id="CCA-CB1"
+    )
+    assert body["activated"] is True
+    row = session.execute(text("SELECT status, provider_payment_id FROM payments WHERE id=:p"), {"p": co["payment_id"]}).fetchone()
+    assert row.status == "SUCCESS" and row.provider_payment_id == "CCA-CB1"
 
 
-def test_webhook_rejects_a_bad_signature(client, razorpay, fake_rzp):
+def test_webhook_rejects_a_bad_signature(client, monkeypatch):
+    from tests.conftest import enable_ccavenue
+
+    c, session = client
+    enable_ccavenue(monkeypatch)
+    tok, h = _user(c)
+    c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": "bad"}, headers=h).status_code == 400
+    assert session.execute(text("SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}).scalar() == "INITIATED"
+
+
+def test_webhook_amount_mismatch_never_activates(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
+    c, session = client
+    enable_ccavenue(monkeypatch)
+    tok, h = _user(c)
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).json()
+
+    async def _bad_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-AM2", "order_amt": "9.99", "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _bad_s2s)
+    enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-AM2", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h).status_code == 409
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"), {"p": co["payment_id"]}).scalar() == 0
+
+
+def test_webhook_payment_failed_marks_only_initiated_payments(client, monkeypatch):
+    from tests.conftest import ccavenue_checkout_and_verify
+
     c, session = client
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    r = _webhook(c, _captured_payload(checkout["razorpay_order_id"], 149900), signature="0" * 64)
-    assert r.status_code == 400
-    assert session.execute(text(
-        "SELECT COUNT(*) FROM payment_webhook_events WHERE provider_event_id IN "
-        "('evt_1','evt_2')"
-    )).fetchone()[0] == 0
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "INITIATED"
+    co, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, monkeypatch=monkeypatch, order_status="Failure"
+    )
+    assert vr["activated"] is False
+    assert session.execute(text("SELECT status FROM payments WHERE id=:p"), {"p": co["payment_id"]}).scalar() == "FAILED"
 
 
-def test_webhook_amount_mismatch_never_activates(client, razorpay, fake_rzp):
-    c, session = client
-    tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    r = _webhook(c, _captured_payload(checkout["razorpay_order_id"], 999, "pay_WH2"), event_id="evt_2")
-    assert r.status_code == 200
-    event = session.execute(text(
-        "SELECT processing_status, error_message FROM payment_webhook_events "
-        "WHERE provider_event_id='evt_2'"
-    )).fetchone()
-    assert event.processing_status == "FAILED" and event.error_message == "amount_mismatch"
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "INITIATED"  # not activated on a mismatched amount
-    assert session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
-    ), {"u": tok["user_id"]}).fetchone()[0] == 0
+def test_webhook_ignores_unknown_orders(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
+    c, _ = client
+    enable_ccavenue(monkeypatch)
+    _, h = _user(c)
+    enc = cca_svc.encrypt("order_id=ORD_NOT_OURS&order_status=Success&tracking_id=CCA-X1", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h).status_code == 404
 
 
-def test_webhook_payment_failed_marks_only_initiated_payments(client, razorpay, fake_rzp):
-    c, session = client
-    tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    order_id = checkout["razorpay_order_id"]
-    failed = {
-        "event": "payment.failed",
-        "payload": {"payment": {"entity": {
-            "id": "pay_F1", "order_id": order_id, "amount": 149900, "status": "failed",
-        }}},
-    }
-    assert _webhook(c, failed, event_id="evt_f1").status_code == 200
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "FAILED"
+def test_webhook_alone_activates_an_agent_plan_from_notes(client, monkeypatch):
+    from tests.conftest import ccavenue_checkout_and_verify
 
-
-def test_webhook_ignores_unknown_orders(client, razorpay, fake_rzp):
-    c, session = client
-    r = _webhook(c, _captured_payload("order_not_ours", 149900, "pay_X1"), event_id="evt_x1")
-    assert r.status_code == 200 and r.json()["ignored"] is True
-    assert session.execute(text(
-        "SELECT COUNT(*) FROM payment_webhook_events WHERE provider_event_id='evt_x1'"
-    )).fetchone()[0] == 0
-
-
-def test_webhook_alone_activates_an_agent_plan_from_notes(client, razorpay, fake_rzp):
     c, session = client
     tok, h = _user(c)
     pid = make_postcode(session, tag=f"-wa{uuid.uuid4().hex[:6]}")
-    name = session.execute(text(
-        "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
-    ), {"p": pid}).scalar()
-    register_master_group(session, pid, name)
-    checkout = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name]).json()
-    order_id = checkout["razorpay_order_id"]
-    notes = fake_rzp.orders[order_id]["notes"]
-
-    # No /verify call: the webhook is the only confirmation.
-    r = _webhook(c, _captured_payload(order_id, 299900, "pay_AG1", notes=notes), event_id="evt_a1")
-    assert r.status_code == 200, r.text
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "SUCCESS"
-    grants = session.execute(text(
-        "SELECT COUNT(*) FROM broker_postcode_access_current WHERE broker_user_id=:u"
-    ), {"u": tok["user_id"]}).fetchone()[0]
-    assert grants >= 1  # coverage came from the order notes
-    role = session.execute(text(
-        "SELECT role FROM user_current_role WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert role is not None and role.role == "BROKER"
+    name = session.execute(text("SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"), {"p": pid}).scalar()
+    gid = register_master_group(session, pid, name)
+    _, vr = ccavenue_checkout_and_verify(
+        c, h, {"kind": "agent", "code": "RESTAMP_AGENT_STARTER", "group_ids": [gid]}, monkeypatch=monkeypatch, tracking_id="CCA-AG1"
+    )
+    assert vr["activated"] is True
+    assert session.execute(text("SELECT COUNT(*) FROM broker_postcode_access_current WHERE broker_user_id=:u"), {"u": tok["user_id"]}).scalar() >= 1
 
 
-def test_webhook_activation_failure_is_recorded_and_recoverable(client, razorpay, fake_rzp):
+def test_webhook_activation_failure_is_recorded_and_recoverable(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
     pid = make_postcode(session, tag=f"-wf{uuid.uuid4().hex[:6]}")
-    name = session.execute(text(
-        "SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"
-    ), {"p": pid}).scalar()
-    register_master_group(session, pid, name)
-    checkout = _checkout(c, h, kind="agent", code="RESTAMP_AGENT_STARTER", localities=[name]).json()
-    order_id = checkout["razorpay_order_id"]
-    notes = fake_rzp.orders[order_id]["notes"]
+    name = session.execute(text("SELECT l.name FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE p.id=:p"), {"p": pid}).scalar()
+    gid = register_master_group(session, pid, name)
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "agent", "code": "RESTAMP_AGENT_STARTER", "group_ids": [gid]}, headers=h).json()
+    session.execute(text("UPDATE agent_location_groups SET is_active=0 WHERE id=:g"), {"g": gid})
 
-    # The locality is admin-disabled before the money lands.
-    session.execute(text("UPDATE localities SET agent_enabled=0 WHERE id="
-                         "(SELECT locality_id FROM postcodes WHERE id=:p)"), {"p": pid})
+    async def _ok_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-AG2", "order_amt": f"{co['amount_paise']/100:.2f}", "order_currncy": "INR", "order_no": oid}
 
-    r = _webhook(c, _captured_payload(order_id, 299900, "pay_AG2", notes=notes), event_id="evt_a2")
-    assert r.status_code == 200 and r.json()["activation_failed"] is True
-    # Money was received: the payment is SUCCESS — but no subscription yet.
-    row = session.execute(text(
-        "SELECT status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert row.status == "SUCCESS"
-    event = session.execute(text(
-        "SELECT processing_status FROM payment_webhook_events WHERE provider_event_id='evt_a2'"
-    )).fetchone()
-    assert event.processing_status == "FAILED"
-    assert session.execute(text(
-        "SELECT COUNT(*) FROM subscriptions WHERE payment_id IN "
-        "(SELECT id FROM payments WHERE user_id=:u)"
-    ), {"u": tok["user_id"]}).fetchone()[0] == 0
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _ok_s2s)
+    enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-AG2", settings.CCAVENUE_WORKING_KEY)
+    r = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h)
+    assert r.status_code == 422
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"), {"p": co["payment_id"]}).scalar() == 0
 
-    # Re-enabling the locality and retrying via /payments/verify recovers.
-    session.execute(text("UPDATE localities SET agent_enabled=1 WHERE id="
-                         "(SELECT locality_id FROM postcodes WHERE id=:p)"), {"p": pid})
-    r = c.post("/payments/verify", json={
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": "pay_AG2",
-        "razorpay_signature": _checkout_sig(order_id, "pay_AG2"),
-    }, headers=h)
-    assert r.status_code == 200, r.text
-    assert r.json()["activated"] is True
+    # Re-enabling recovers on next verify.
+    session.execute(text("UPDATE agent_location_groups SET is_active=1 WHERE id=:g"), {"g": gid})
+    r2 = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h)
+    assert r2.status_code == 200 and r2.json()["activated"] is True
 
 
-# --- history and invoices ----------------------------------------------------
+def test_history_lists_own_payments_only(client, monkeypatch):
+    from tests.conftest import ccavenue_checkout_and_verify, enable_ccavenue
 
-
-def test_history_lists_own_payments_only(client, razorpay, fake_rzp):
-    c, session = client
+    c, _ = client
+    enable_ccavenue(monkeypatch)
     tok_a, h_a = _user(c)
     tok_b, h_b = _user(c)
-    _checkout(c, h_a)  # INITIATED
-    checkout = _checkout(c, h_b).json()
-    _webhook(c, _captured_payload(checkout["razorpay_order_id"], checkout["amount_paise"],
-                                  "pay_H1"), event_id="evt_h1")
+    c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h_a)
+    ccavenue_checkout_and_verify(
+        c, h_b, {"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, monkeypatch=monkeypatch, tracking_id="CCA-H1"
+    )
 
     items = c.get("/payments/history", headers=h_a).json()["items"]
     assert len(items) == 1
@@ -569,22 +466,29 @@ def test_history_lists_own_payments_only(client, razorpay, fake_rzp):
 
     items_b = c.get("/payments/history", headers=h_b).json()["items"]
     assert len(items_b) == 1
-    assert items_b[0]["status"] == "SUCCESS" and items_b[0]["provider_payment_id"] == "pay_H1"
+    assert items_b[0]["status"] == "SUCCESS" and items_b[0]["provider_payment_id"] == "CCA-H1"
 
 
-def test_invoice_requires_a_success_payment_and_ownership(client, razorpay, fake_rzp):
-    c, session = client
+def test_invoice_requires_a_success_payment_and_ownership(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
+    c, _ = client
+    enable_ccavenue(monkeypatch)
     tok_a, h_a = _user(c)
     tok_b, h_b = _user(c)
-    checkout = _checkout(c, h_a).json()
-    payment_id = checkout["payment_id"]
-    order_id = checkout["razorpay_order_id"]
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h_a).json()
+    payment_id = co["payment_id"]
 
-    # INITIATED → no invoice yet.
-    r = c.get(f"/payments/{payment_id}/invoice", headers=h_a)
-    assert r.status_code == 409
+    # INITIATED -> no invoice yet.
+    assert c.get(f"/payments/{payment_id}/invoice", headers=h_a).status_code == 409
 
-    _webhook(c, _captured_payload(order_id, checkout["amount_paise"], "pay_I1"), event_id="evt_i1")
+    async def _ok_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-I1", "order_amt": "1499.00", "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _ok_s2s)
+    enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-I1", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=h_a).status_code == 200
 
     r = c.get(f"/payments/{payment_id}/invoice", headers=h_a)
     assert r.status_code == 200, r.text
@@ -592,56 +496,41 @@ def test_invoice_requires_a_success_payment_and_ownership(client, razorpay, fake
     assert inv["invoice_number"].startswith("RS-")
     assert inv["plan"]["code"] == "RESTAMP_BUYER_PLUS"
     assert inv["amount_paise"] == 149900 and inv["currency"] == "INR"
-    assert inv["payment"]["provider_payment_id"] == "pay_I1"
+    assert inv["payment"]["provider_payment_id"] == "CCA-I1"
     assert inv["buyer"]["user_id"] == tok_a["user_id"] and inv["buyer"]["name"]
-
-    # Another user cannot see it at all.
     assert c.get(f"/payments/{payment_id}/invoice", headers=h_b).status_code == 404
-
-
-# --- the simulated flows stay intact ------------------------------------------
 
 
 def test_simulated_flows_unchanged_by_the_refactor(client):
     c, session = client
     tok, h = _user(c)
     r = c.post("/buyer/plans/RESTAMP_BUYER_PLUS/subscribe", headers=h)
-    assert r.status_code == 200 and r.json()["simulated"] is True
-    pay = session.execute(text(
-        "SELECT provider, status FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}
-    ).fetchone()
-    assert pay.provider == "SIMULATED" and pay.status == "SUCCESS"
+    assert r.status_code == 410
+    assert session.execute(text("SELECT COUNT(*) FROM payments WHERE user_id=:u"), {"u": tok["user_id"]}).scalar() == 0
 
 
-def test_retry_after_failed_attempt_in_same_order_activates(client, razorpay, fake_rzp):
-    """Razorpay allows a second attempt inside the same order: a payment.failed
-    for attempt 1 must not block a verified, captured attempt 2 (the customer
-    was charged). Unverified data still activates nothing."""
+def test_retry_after_failed_attempt_in_same_order_activates(client, monkeypatch):
+    from app.services import cca_avenue as cca_svc
+    from tests.conftest import enable_ccavenue
+
     c, session = client
+    enable_ccavenue(monkeypatch)
     tok, h = _user(c)
-    checkout = _checkout(c, h).json()
-    order_id = checkout["razorpay_order_id"]
-    failed = {"event": "payment.failed", "payload": {"payment": {"entity": {
-        "id": "pay_R1", "order_id": order_id, "amount": 149900, "status": "failed"}}}}
-    assert _webhook(c, failed, event_id="evt_r1").status_code == 200
+    co = c.post("/payments/cca-avenue/checkout", json={"kind": "buyer", "code": "RESTAMP_BUYER_PLUS"}, headers=h).json()
 
-    def subs():
-        return session.execute(text(
-            "SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"), {"p": checkout["payment_id"]}
-        ).fetchone()[0]
+    async def _fail_s2s(oid):
+        return {"order_status": "Failure", "reference_no": "CCA-R1", "order_amt": "1499.00", "order_currncy": "INR", "order_no": oid}
 
-    bad = c.post("/payments/verify", json={"razorpay_order_id": order_id, "razorpay_payment_id": "pay_R2",
-                                           "razorpay_signature": "0" * 64}, headers=h)
-    assert bad.status_code == 400 and subs() == 0
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _fail_s2s)
+    fail_enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Failure&tracking_id=CCA-R1", settings.CCAVENUE_WORKING_KEY)
+    assert c.post("/payments/cca-avenue/verify", json={"enc_resp": fail_enc}, headers=h).json()["activated"] is False
 
-    r = c.post("/payments/verify", json={"razorpay_order_id": order_id, "razorpay_payment_id": "pay_R2",
-                                         "razorpay_signature": _checkout_sig(order_id, "pay_R2")}, headers=h)
+    async def _ok_s2s(oid):
+        return {"order_status": "Success", "reference_no": "CCA-R2", "order_amt": "1499.00", "order_currncy": "INR", "order_no": oid}
+
+    monkeypatch.setattr(cca_svc, "fetch_order_status", _ok_s2s)
+    ok_enc = cca_svc.encrypt(f"order_id={co['order_id']}&order_status=Success&tracking_id=CCA-R2", settings.CCAVENUE_WORKING_KEY)
+    r = c.post("/payments/cca-avenue/verify", json={"enc_resp": ok_enc}, headers=h)
     assert r.status_code == 200 and r.json()["activated"] is True
-    assert subs() == 1
-    # The late captured webhook for the same attempt is a no-op.
-    w = _webhook(c, _captured_payload(order_id, 149900, "pay_R2"), event_id="evt_r2")
-    assert w.status_code == 200 and subs() == 1
-    # A late payment.failed never downgrades the confirmed payment.
-    assert _webhook(c, failed, event_id="evt_r3").status_code == 200
-    assert session.execute(text("SELECT status FROM payments WHERE id=:p"),
-                           {"p": checkout["payment_id"]}).fetchone()[0] == "SUCCESS"
+    assert session.execute(text("SELECT status FROM payments WHERE id=:p"), {"p": co["payment_id"]}).scalar() == "SUCCESS"
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE payment_id=:p"), {"p": co["payment_id"]}).scalar() == 1

@@ -178,7 +178,9 @@ def test_new_user_registers_as_buyer_with_fixed_otp_session(client, monkeypatch)
     r = _fixed_otp_login(c, phone)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["role"] == "BUYER"
+    assert body["role"] is None
+    assert body["pending_role"] is None
+    assert body["available_roles"] == []
     claims = _claims(body["access_token"])
     assert claims["amr"] == FIXED_OTP_AMR
     assert claims["type"] == "access" and claims["sub"] == str(body["user_id"])

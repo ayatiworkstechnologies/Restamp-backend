@@ -21,6 +21,9 @@ def register_buyer(c) -> dict:
 
 
 def switch_role(c, token: str, role: str) -> None:
+    from tests.conftest import grant_test_role
+
+    grant_test_role(c, decode_token_user_id(token), role)
     r = c.post("/users/me/role", json={"role": role}, headers=auth_header(token))
     assert r.status_code == 200, r.text
 

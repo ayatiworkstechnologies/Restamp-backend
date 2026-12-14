@@ -15,15 +15,20 @@ from tests.test_owner_photos import JPEG_BYTES, PNG_1PX, _mock_cloud
 def _setup_owner_with_phone(client, phone: str) -> str:
     token_out = register_phone(client, phone)
     token = token_out["access_token"]
-    r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(client, auth_header(token))
+    r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return token
+
+
+_SEQ = {"p": 0}
 
 
 def _post_listing(client, token, title, **overrides):
     # Self-contained location: a free pincode (no pre-existing owner) with a
     # locality name unique to it, unless the caller overrides either.
+    _SEQ["p"] += 1
+    seq = _SEQ["p"]
     pin = overrides.get("pincode") or fresh_pincode(client)
     locality = overrides.get("locality") or paired_locality(client, pin, "Edit")
     payload = {
@@ -37,8 +42,8 @@ def _post_listing(client, token, title, **overrides):
                        "lock_in_months": "1 Year", "agreement_months": "11 Months"},
         "amenities": ["Gym", "Lift"], "property_features": ["Vastu Compliant"],
         "other_rooms": ["Pooja Room"],
-        "photos": [{"url": "https://t.test/e1.jpg", "category": "Living Room"},
-                   {"url": "https://t.test/e2.jpg", "category": "Bedroom"}],
+        "photos": [{"url": f"https://t.test/e1-{seq}.jpg", "category": "Living Room"},
+                   {"url": f"https://t.test/e2-{seq}.jpg", "category": "Bedroom"}],
     }
     payload.update(overrides)
     return client.post("/owner/listings", json={"latitude": 13.0827, "longitude": 80.2707, **payload}, headers=auth_header(token))
@@ -53,7 +58,11 @@ def _counts(session):
 def test_patch_rent_update_same_ids_no_duplicates(client):
     c, session = client
     token = _setup_owner_with_phone(c, "+919876543401")
-    r = _post_listing(c, token, "Edit Base Flat")
+    r = _post_listing(
+        c, token, "Edit Base Flat",
+        photos=[{"url": "https://t.test/e1.jpg", "category": "Living Room"},
+                {"url": "https://t.test/e2.jpg", "category": "Bedroom"}],
+    )
     assert r.status_code == 201, r.text
     lid = r.json()["listing_id"]
     phys_before = session.execute(text(
@@ -331,7 +340,11 @@ def test_patch_delete_single_photo_from_existing_listing_regression(client):
         "AND COLUMN_NAME = 'public_id'")).fetchone()[0]
     assert col == 1, "migration e6f7a8b9c0d1 not applied: property_media.public_id missing"
     token = _setup_owner_with_phone(c, "+919876543409")
-    lid = _post_listing(c, token, "Delete Single Photo Regression").json()["listing_id"]
+    lid = _post_listing(
+        c, token, "Delete Single Photo Regression",
+        photos=[{"url": "https://t.test/e1.jpg", "category": "Living Room"},
+                {"url": "https://t.test/e2.jpg", "category": "Bedroom"}],
+    ).json()["listing_id"]
     got = c.get(f"/owner/listings/{lid}", headers=auth_header(token))
     assert got.status_code == 200, got.text
     assert [p["url"] for p in got.json()["photos"]] == [

@@ -9,7 +9,7 @@ from app.services import email as email_svc
 from app.services import email_providers, push as push_svc, push_providers
 from app.services.email_providers import MemoryProvider as EmailMem
 from app.services.push_providers import MemoryProvider as PushMem
-from tests.conftest import auth_header, captured_otp_code
+from tests.conftest import auth_header, captured_otp_code, grant_test_role
 from tests.test_admin import _admin, _user
 
 
@@ -34,6 +34,9 @@ def _make_user(c, session, *, role: str, email_addr: str | None = None, expo_tok
     assert v.status_code == 200, v.text
     uid = int(v.json()["user_id"])
     uh = auth_header(v.json()["access_token"])
+    norm_role = "BROKER" if role == "DEALER" else role
+    grant_test_role(c, uid, norm_role)
+    assert c.post("/users/me/role", json={"role": norm_role}, headers=uh).status_code == 200
     if email_addr:
         session.execute(
             text(

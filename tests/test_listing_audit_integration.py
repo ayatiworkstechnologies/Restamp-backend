@@ -123,23 +123,32 @@ def test_confirmed_422_boundaries_and_no_partial_persist(client, bad_overrides):
 
 
 def test_dealer_to_owner_mode_transition_authorization(client):
-    c, _ = client
+    c, db = client
     # 1. Register a Dealer (BROKER) with an active BROKER plan
-    dealer_tok = register_phone(c, _phone(100003))["access_token"]
+    dealer_reg = register_phone(c, _phone(100003))
+    dealer_tok = dealer_reg["access_token"]
     dealer_h = auth_header(dealer_tok)
+    grant_test_posting_plan(c, dealer_h, role="BROKER")
     r_broker = c.post("/users/me/role", json={"role": "BROKER"}, headers=dealer_h)
     assert r_broker.status_code == 200
-    grant_test_posting_plan(c, dealer_h, role="BROKER")
 
     # In BROKER mode, POST /owner/listings is forbidden (403)
     payload = _base_payload(c)
     r_post_in_broker = c.post("/owner/listings", json=payload, headers=dealer_h)
     assert r_post_in_broker.status_code == 403
 
-    # 2. Dealer switches mode to OWNER without an active OWNER plan:
-    #    free_owner_allowance is 0 for poster_type='BROKER', so POST is refused (402).
+    # 2. Unentitled Dealers cannot switch to OWNER via /users/me/role (403);
+    #    once granted OWNER entitlement, free_owner_allowance covers at most 1 free post,
+    #    after which further posting without an active OWNER plan is refused (402).
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dealer_h).status_code == 403
+    from tests.conftest import grant_test_role
+
+    grant_test_role(c, dealer_reg["user_id"], "OWNER")
     r_switch_owner = c.post("/users/me/role", json={"role": "OWNER"}, headers=dealer_h)
     assert r_switch_owner.status_code == 200
+    from sqlalchemy import text
+    db.execute(text("UPDATE free_plan_allowances SET allowance_limit=0 WHERE role='OWNER'"))
+    db.flush()
     r_post_no_owner_plan = c.post("/owner/listings", json=payload, headers=dealer_h)
     assert r_post_no_owner_plan.status_code == 402
     assert r_post_no_owner_plan.json()["detail"]["code"] == "POSTER_PLAN_REQUIRED"

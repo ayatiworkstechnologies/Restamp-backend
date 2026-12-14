@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from .. import schemas
 from ..db import get_db
 from ..deps import require_buyer, require_buyer_or_agent
-from ..security import get_optional_user_id
+from ..security import ensure_active_user, get_current_user_id, get_optional_user_id
 from ..services import listings as listing_svc
 from ..services import call_events as call_svc
 from ..services import buyer_plans as plan_svc
@@ -299,9 +299,10 @@ def get_buyer_plan(
 def subscribe_buyer_plan(
     code: str,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer),
+    buyer_id: int = Depends(get_current_user_id),
 ):
     """Permanently removed: simulated Buyer plan purchases are disabled. Pay via CCAvenue."""
+    ensure_active_user(db, buyer_id)
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
         detail={

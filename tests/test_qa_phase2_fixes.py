@@ -29,8 +29,8 @@ from tests.test_owner_photos import PNG_1PX, _mock_cloud
 def _owner(c, phone: str) -> tuple[int, dict]:
     reg = register_phone(c, phone)
     h = auth_header(reg["access_token"])
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     grant_test_posting_plan(c, h, "OWNER")
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=h).status_code == 200
     return reg["user_id"], h
 
 
@@ -316,8 +316,8 @@ def test_public_media_filtering_across_similar_and_broker_paths(client, monkeypa
     # Broker list, detail, and similar endpoints only expose APPROVED photo
     broker = register_phone(c, "+919840310010")
     dh = auth_header(broker["access_token"])
-    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     grant_test_posting_plan(c, dh, "BROKER")
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
     pc_id = session.execute(text("SELECT id FROM postcodes WHERE pincode = :p"), {"p": pin}).scalar()
     session.execute(
         text(

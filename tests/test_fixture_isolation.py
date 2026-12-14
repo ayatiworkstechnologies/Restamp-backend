@@ -19,9 +19,9 @@ _probe = {}
 def _setup_owner(client, phone: str) -> str:
     token_out = register_phone(client, phone)
     token = token_out["access_token"]
+    grant_test_posting_plan(client, auth_header(token), "OWNER")
     r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
-    grant_test_posting_plan(client, auth_header(token), "OWNER")
     return token
 
 

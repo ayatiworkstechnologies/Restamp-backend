@@ -18,8 +18,8 @@ def _owner(c, phone=None):
     _SEQ["n"] += 1
     out = register_phone(c, phone or f"+91920000{_SEQ['n']:04d}")
     token = out["access_token"]
-    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     grant_test_posting_plan(c, auth_header(token))
+    r = c.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
     return out, token
 
@@ -364,4 +364,4 @@ def test_visits_table_matches_model_and_head(client):
         _expected_heads()[0]
     from app.models import Base
     assert "property_visits" in Base.metadata.tables
-    assert len(Base.metadata.tables) == 73
+    assert len(Base.metadata.tables) == 74

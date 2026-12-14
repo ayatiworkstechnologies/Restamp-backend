@@ -77,7 +77,7 @@ def update_my_profile(
 
 @router.get("/users/me/role", response_model=schemas.RoleOut)
 def my_role(db: Session = Depends(get_db), user=Depends(get_current_user)):
-    return schemas.RoleOut(user_id=user.id, role=users_roles.get_current_role(db, user.id))
+    return schemas.RoleOut(user_id=user.id, role=users_roles.resolve_effective_active_role(db, user))
 
 
 @router.post("/users/me/role", response_model=schemas.RoleOut)
@@ -122,7 +122,7 @@ def my_history(db: Session = Depends(get_db), user=Depends(get_current_user)):
 
 
 @router.get("/buyer/welcome")
-def buyer_only(user_id: int = Depends(deps.require_buyer)):
+def buyer_only(user_id: int = Depends(deps.require_buyer_entitlement)):
     return {"message": "buyer ok", "user_id": user_id}
 
 

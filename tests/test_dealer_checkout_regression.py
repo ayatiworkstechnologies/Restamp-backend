@@ -48,7 +48,7 @@ def test_dealer_60d_checkout_succeeds_even_when_legacy_plan_row_inactive_or_arch
     dealer_tok = register_phone(c, _phone(2))
     dealer_headers = auth_header(dealer_tok["access_token"])
     dealer_id = c.get("/auth/me", headers=dealer_headers).json()["id"]
-    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dealer_headers).status_code == 200
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dealer_headers).status_code == 403
 
     # Publish 30d = 19900 paise (Rs 199) and 60d = 29900 paise (Rs 299)
     assert c.put("/admin/agent-pricing/30", json={"price_per_pin_paise": 19900, "publish": True}, headers=admin_headers).status_code == 200
@@ -132,7 +132,7 @@ def test_dealer_60d_checkout_succeeds_even_when_legacy_plan_row_inactive_or_arch
     if db.query(Plan).filter(Plan.code == "RESTAMP_OWNER_SUPER").first() is None:
         db.add(owner_plan)
         db.commit()
-    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dealer_headers).status_code == 200
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=dealer_headers).status_code == 403
     own_res = c.post(
         "/payments/cca-avenue/checkout",
         json={"kind": "owner", "code": "RESTAMP_OWNER_SUPER", "return_url": "https://restamp.in/payments/cca-avenue/result"},

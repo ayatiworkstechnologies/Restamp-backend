@@ -164,6 +164,9 @@ def test_owner_cannot_enquire_on_own_listing_even_in_buyer_mode(client):
     own_lid, owner_id, owner_phone = seed_owner_listing(session)
     other_lid, _, _ = seed_owner_listing(session)
     ho, _ = owner_header(c, owner_phone)
+    from tests.conftest import grant_test_role
+
+    grant_test_role(c, owner_id, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=ho).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": own_lid, "message": "Self lead?"}, headers=ho)
     assert r.status_code == 422 and r.json() == {"detail": "Cannot enquire on your own listing"}

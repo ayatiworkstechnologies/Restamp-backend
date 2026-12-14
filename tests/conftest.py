@@ -641,3 +641,133 @@ def register_master_groups_for_localities(session, names) -> None:
             ).fetchone()
             if not exists:
                 register_master_group(session, int(pid), name)
+
+
+def grant_test_role(c, headers_or_user_id, role: str = "OWNER") -> int:
+    """TEST SETUP ONLY: grant an entitlement row (`user_roles`, source='ADMIN')
+    for tests that need a user to switch roles or hit role-gated routes
+    without activating a paid plan. Never weakens production endpoints."""
+    from app.services import users_roles
+
+    norm = "BROKER" if role == "DEALER" else role
+    if isinstance(headers_or_user_id, int):
+        user_id = headers_or_user_id
+    else:
+        user_id = int(c.get("/auth/me", headers=headers_or_user_id).json()["id"])
+    users_roles.grant_role(c.test_session, user_id, norm, source="ADMIN")
+    c.test_session.flush()
+    return user_id
+
+
+def free_chennai_service_pincode(session) -> str:
+    """Return an unused Chennai service pincode (600001-600118) with no `postcodes` row
+    so rolled-back `localities.load_master` tests can insert a fresh locality/postcode."""
+    from sqlalchemy import text as _text
+
+    used = {
+        r[0]
+        for r in session.execute(_text("SELECT pincode FROM postcodes")).fetchall()
+    }
+    for n in range(600001, 600119):
+        cand = str(n)
+        if cand not in used:
+            return cand
+    raise RuntimeError("No free Chennai service pincode without a postcodes row")
+
+
+def enable_ccavenue(monkeypatch) -> None:
+    """Configure deterministic sandbox CCAvenue credentials in tests."""
+    from app.config import settings as _settings
+
+    monkeypatch.setattr(_settings, "CCAVENUE_ENABLED", True)
+    monkeypatch.setattr(_settings, "CCAVENUE_SANDBOX", True)
+    monkeypatch.setattr(_settings, "CCAVENUE_MERCHANT_ID", "2954")
+    monkeypatch.setattr(_settings, "CCAVENUE_ACCESS_CODE", "AVTESTACCESS1234")
+    monkeypatch.setattr(_settings, "CCAVENUE_WORKING_KEY", "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6")
+    monkeypatch.setattr(_settings, "CCAVENUE_STATUS_API_ACCESS_CODE", "AVSTATUSVPS98765")
+    monkeypatch.setattr(_settings, "CCAVENUE_STATUS_API_WORKING_KEY", "Q9W8E7R6T5Y4U3I2O1P0A9S8D7F6G5H4")
+    monkeypatch.setattr(_settings, "CCAVENUE_REDIRECT_URL", "https://api.restamp.in/payments/cca-avenue/callback")
+    monkeypatch.setattr(_settings, "CCAVENUE_CANCEL_URL", "https://api.restamp.in/payments/cca-avenue/cancel")
+    monkeypatch.setattr(_settings, "CCAVENUE_RETURN_ALLOWLIST", "https://restamp.in,restamp://payments/cca-avenue/result")
+
+
+def ccavenue_checkout_and_verify(
+    c,
+    headers: dict,
+    checkout_body: dict,
+    monkeypatch=None,
+    *,
+    tracking_id: str | None = None,
+    order_status: str = "Success",
+) -> tuple[dict, dict]:
+    """Run real /payments/cca-avenue/checkout + /payments/cca-avenue/verify with mocked S2S."""
+    import uuid as _uuid
+    from app.config import settings as _settings
+    from app.services import cca_avenue as cca_svc
+
+    orig_fetch = cca_svc.fetch_order_status
+    orig_vals = {
+        k: getattr(_settings, k)
+        for k in (
+            "CCAVENUE_ENABLED",
+            "CCAVENUE_SANDBOX",
+            "CCAVENUE_MERCHANT_ID",
+            "CCAVENUE_ACCESS_CODE",
+            "CCAVENUE_WORKING_KEY",
+            "CCAVENUE_STATUS_API_ACCESS_CODE",
+            "CCAVENUE_STATUS_API_WORKING_KEY",
+            "CCAVENUE_REDIRECT_URL",
+            "CCAVENUE_CANCEL_URL",
+            "CCAVENUE_RETURN_ALLOWLIST",
+        )
+    }
+
+    def _apply_cfg():
+        if monkeypatch is not None:
+            enable_ccavenue(monkeypatch)
+        else:
+            _settings.CCAVENUE_ENABLED = True
+            _settings.CCAVENUE_SANDBOX = True
+            _settings.CCAVENUE_MERCHANT_ID = "2954"
+            _settings.CCAVENUE_ACCESS_CODE = "AVTESTACCESS1234"
+            _settings.CCAVENUE_WORKING_KEY = "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+            _settings.CCAVENUE_STATUS_API_ACCESS_CODE = "AVSTATUSVPS98765"
+            _settings.CCAVENUE_STATUS_API_WORKING_KEY = "Q9W8E7R6T5Y4U3I2O1P0A9S8D7F6G5H4"
+            _settings.CCAVENUE_REDIRECT_URL = "https://api.restamp.in/payments/cca-avenue/callback"
+            _settings.CCAVENUE_CANCEL_URL = "https://api.restamp.in/payments/cca-avenue/cancel"
+            _settings.CCAVENUE_RETURN_ALLOWLIST = "https://restamp.in,restamp://payments/cca-avenue/result"
+
+    _apply_cfg()
+    try:
+        co = c.post("/payments/cca-avenue/checkout", json=checkout_body, headers=headers)
+        assert co.status_code == 200, co.text
+        co_data = co.json()
+        order_id = co_data["order_id"]
+        amt_paise = int(co_data["amount_paise"])
+        tid = tracking_id or f"CCA_{_uuid.uuid4().hex[:12]}"
+
+        async def _fake_s2s(oid: str) -> dict:
+            return {
+                "order_status": order_status,
+                "reference_no": tid,
+                "order_amt": f"{amt_paise / 100:.2f}",
+                "order_currncy": "INR",
+                "order_no": oid,
+            }
+
+        if monkeypatch is not None:
+            monkeypatch.setattr(cca_svc, "fetch_order_status", _fake_s2s)
+        else:
+            cca_svc.fetch_order_status = _fake_s2s
+        enc = cca_svc.encrypt(
+            f"order_id={order_id}&tracking_id={tid}&order_status={order_status}",
+            _settings.CCAVENUE_WORKING_KEY,
+        )
+        ver = c.post("/payments/cca-avenue/verify", json={"enc_resp": enc}, headers=headers)
+        assert ver.status_code == 200, ver.text
+        return co_data, ver.json()
+    finally:
+        if monkeypatch is None:
+            cca_svc.fetch_order_status = orig_fetch
+            for k, v in orig_vals.items():
+                setattr(_settings, k, v)

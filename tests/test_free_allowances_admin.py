@@ -25,7 +25,9 @@ from app.services import free_allowances as fa_svc
 from tests.conftest import (
     auth_header,
     captured_otp_code,
+    ccavenue_checkout_and_verify,
     fresh_pincode,
+    grant_test_role,
     make_postcode,
     register_master_group,
     register_phone,
@@ -49,7 +51,11 @@ def _register_role(c, account_type: str):
         json={"phone": phone, "code": captured_otp_code(phone), "account_type": account_type},
     )
     assert r.status_code == 200, r.text
-    return r.json()
+    tok = r.json()
+    norm = "BROKER" if account_type == "DEALER" else account_type
+    grant_test_role(c, tok["user_id"], norm)
+    c.post("/users/me/role", json={"role": norm}, headers=auth_header(tok["access_token"]))
+    return tok
 
 
 def _fresh_area(session):
@@ -214,7 +220,7 @@ def test_owner_free_allowance_increase_decrease_and_expired_paid(client):
     assert _post_listing(c, oh3).status_code == 402
 
 
-def test_dealer_free_pin_allowance_increase_decrease_and_paid_protection(client):
+def test_dealer_free_pin_allowance_increase_decrease_and_paid_protection(client, monkeypatch):
     c, session = client
     ah, _ = _admin(c, session)
     a1, pc1, g1 = _fresh_area(session)
@@ -230,9 +236,12 @@ def test_dealer_free_pin_allowance_increase_decrease_and_paid_protection(client)
     assert t1.status_code == 200 and t1.json()["free_slots_total"] == 1 and t1.json()["free_slots_remaining"] == 0
     assert c.post("/broker/trial", headers=dh, json={"group_id": g2}).status_code == 409
 
-    # Dealer buys a paid PIN (g4) via bypass -> must NEVER be revoked by free-allowance changes
-    buy = c.post("/subscriptions/bypass/dealer-pins", headers=dh, json={"group_ids": [g4], "duration_days": 30})
-    assert buy.status_code == 200
+    # Dealer buys a paid PIN (g4) via CCAvenue -> must NEVER be revoked by free-allowance changes
+    assert c.post("/subscriptions/bypass/dealer-pins", headers=dh, json={"group_ids": [g4], "duration_days": 30}).status_code == 410
+    _, buy = ccavenue_checkout_and_verify(
+        c, dh, {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": [g4]}, monkeypatch
+    )
+    assert buy["activated"] is True
 
     # Admin increases BROKER free allowance: 1 -> 3 -> existing dealer can pick g2 & g3
     assert c.put("/admin/free-allowances", headers=ah, json={"dealer_free_pin_slots": 3}).status_code == 200

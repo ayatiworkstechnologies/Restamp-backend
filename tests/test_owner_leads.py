@@ -45,8 +45,8 @@ def fresh_buyer(c):
 def owner_header(c, phone):
     tok = register_phone(c, phone)
     h = auth_header(tok["access_token"])
-    c.post("/users/me/role", json={"role": "OWNER"}, headers=h)
     grant_test_posting_plan(c, h)  # real paid plan for listing operations
+    c.post("/users/me/role", json={"role": "OWNER"}, headers=h)
     return h, tok["user_id"]
 
 

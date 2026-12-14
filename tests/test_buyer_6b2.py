@@ -28,6 +28,8 @@ def test_detail_valid_structure(client):
         "latitude", "longitude", "google_place_id", "formatted_address",
         # Owner-declared RERA registration (j6k7l8m9n0o1; null = not answered).
         "has_rera", "rera_number",
+        # Dealer contact-access gating flags (dealer visibility feature).
+        "contact_accessible", "contact_access_reason",
     }
     assert all(d[k] is None for k in ("latitude", "longitude", "google_place_id", "formatted_address"))
     # Seeded owners use display_name 'Owner' (a safe saved name).

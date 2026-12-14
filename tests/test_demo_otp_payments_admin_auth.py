@@ -300,6 +300,12 @@ def test_demo_payment_owner_buyer_dealer_idempotency_and_isolation(master, monke
     dh = auth_header(dealer_tok["access_token"])
     xh = auth_header(outsider_tok["access_token"])
 
+    assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 403
+    assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 403
+    from tests.conftest import grant_test_role
+
+    grant_test_role(c, owner_tok["user_id"], "OWNER")
+    grant_test_role(c, dealer_tok["user_id"], "BROKER")
     assert c.post("/users/me/role", json={"role": "OWNER"}, headers=oh).status_code == 200
     assert c.post("/users/me/role", json={"role": "BROKER"}, headers=dh).status_code == 200
 
@@ -314,10 +320,10 @@ def test_demo_payment_owner_buyer_dealer_idempotency_and_isolation(master, monke
         DEMO_PAYMENT_ENABLED="0",
         DEMO_PAYMENT_PHONES="+919876501001,+919876501002,+919876501003",
     )
-    assert c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "o-off"}, headers=oh).status_code == 403
-    assert c.post("/subscriptions/bypass/dealer-pins", json={"group_ids": [pins["600008"]["id"]], "duration_days": 30}, headers=dh).status_code == 403
+    assert c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "o-off"}, headers=oh).status_code == 410
+    assert c.post("/subscriptions/bypass/dealer-pins", json={"group_ids": [pins["600008"]["id"]], "duration_days": 30}, headers=dh).status_code == 410
 
-    # Enabled in production with Razorpay env vars also set: Razorpay MUST stay disabled
+    # Even if DEMO_PAYMENT_ENABLED or Razorpay env vars are set in production, demo/bypass/Razorpay stay permanently disabled (410)
     _set_prod(
         monkeypatch,
         JWT_SECRET=config_module.settings.JWT_SECRET,
@@ -328,78 +334,21 @@ def test_demo_payment_owner_buyer_dealer_idempotency_and_isolation(master, monke
         RAZORPAY_KEY_SECRET="rzp_test_secret",
         RAZORPAY_WEBHOOK_SECRET="rzp_webhook_secret",
     )
-    assert payments_svc.configured() is False
     cfg = c.get("/payments/config", headers=oh).json()
-    assert cfg["provider"] == "none" and cfg["demo_mode"] is True and cfg["bypass_enabled"] is True
-    assert c.post("/payments/checkout", json={"kind": "buyer", "code": buyer_plan.code}, headers=bh).status_code == 503
-    assert c.post("/payments/webhook", content=b"{}").status_code == 503
-
-    # Unapproved user rejected
+    assert cfg["provider"] == "none" and cfg["demo_mode"] is False and cfg["bypass_enabled"] is False
+    assert c.post("/payments/checkout", json={"kind": "buyer", "code": buyer_plan.code}, headers=bh).status_code == 410
+    assert c.post("/payments/webhook", content=b"{}").status_code == 410
     assert c.get("/payments/config", headers=xh).json()["bypass_enabled"] is False
-    assert c.post("/subscriptions/bypass", json={"plan_code": buyer_plan.code, "idempotency_key": "x1"}, headers=xh).status_code == 403
-
-    # 1. Owner plan via Demo Payment
-    ro1 = c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "owner-k1"}, headers=oh)
-    assert ro1.status_code == 200, ro1.text
-    bo1 = ro1.json()
-    assert bo1["demo_mode"] is True
-    assert bo1["payment_provider"] == "DEMO"
-    assert bo1["payment_verified"] is False
-    assert bo1["source"] == "DEMO"
-    assert bo1["transaction_id"].startswith("DEMO-PAY-")
-    assert bo1["plan"]["listing_limit"] == owner_plan.listing_limit
-    # Existing active Owner plan with remaining credits blocks another purchase (409)
-    ro_dup = c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "owner-k2"}, headers=oh)
-    assert ro_dup.status_code == 409
-    # Replay same idempotency_key returns original purchase idempotently
-    ro_rep = c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "owner-k1"}, headers=oh)
-    assert ro_rep.status_code == 200 and ro_rep.json()["already_active"] is True
-
-    # 2. Buyer plan via Demo Payment (credits + idempotency + pre-existing credits intact)
-    rb1 = c.post("/subscriptions/bypass", json={"plan_code": buyer_plan.code, "idempotency_key": "buyer-k1"}, headers=bh)
-    assert rb1.status_code == 200, rb1.text
-    bb1 = rb1.json()
-    assert bb1["demo_mode"] is True and bb1["payment_provider"] == "DEMO"
-    assert bb1["transaction_id"].startswith("DEMO-PAY-")
-    assert bb1["credits_added"] == buyer_plan.lead_limit
-    assert bb1["credit_balance"] == buyer_plan.lead_limit
-    rb_rep = c.post("/subscriptions/bypass", json={"plan_code": buyer_plan.code, "idempotency_key": "buyer-k1"}, headers=bh)
-    assert rb_rep.status_code == 200 and rb_rep.json()["already_active"] is True and rb_rep.json()["credits_added"] == 0
-    assert rb_rep.json()["credit_balance"] == buyer_plan.lead_limit
-
-    # 3. Dealer PIN plan via Demo Payment
-    rd1 = c.post(
-        "/subscriptions/bypass/dealer-pins",
-        json={"group_ids": [pins["600008"]["id"]], "duration_days": 30, "idempotency_key": "dealer-k1"},
-        headers=dh,
-    )
-    assert rd1.status_code == 200, rd1.text
-    bd1 = rd1.json()
-    assert bd1["demo_mode"] is True and bd1["payment_provider"] == "DEMO"
-    assert bd1["transaction_id"].startswith("DEMO-PAY-")
-    assert bd1["purchase"]["pincodes"] == ["600008"]
-    assert bd1["purchase"]["duration_days"] == 30
-    # Replay idempotency
-    rd_rep = c.post(
-        "/subscriptions/bypass/dealer-pins",
-        json={"group_ids": [pins["600008"]["id"]], "duration_days": 30, "idempotency_key": "dealer-k1"},
-        headers=dh,
-    )
-    assert rd_rep.status_code == 200 and rd_rep.json()["already_active"] is True
-    # Already-active PIN with different key -> 409
+    assert c.post("/subscriptions/bypass", json={"plan_code": buyer_plan.code, "idempotency_key": "x1"}, headers=xh).status_code == 410
+    assert c.post("/subscriptions/bypass", json={"plan_code": owner_plan.code, "idempotency_key": "owner-k1"}, headers=oh).status_code == 410
+    assert c.post("/subscriptions/bypass", json={"plan_code": buyer_plan.code, "idempotency_key": "buyer-k1"}, headers=bh).status_code == 410
     assert c.post(
         "/subscriptions/bypass/dealer-pins",
-        json={"group_ids": [pins["600008"]["id"]], "duration_days": 30, "idempotency_key": "dealer-k2"},
+        json={"group_ids": [pins["600008"]["id"]], "duration_days": 30, "idempotency_key": "dealer-k1"},
         headers=dh,
-    ).status_code == 409
-
-    # Demo payments are never marked SUCCESS or eligible for Razorpay invoice
-    demo_pay_id = session.execute(
-        text("SELECT id FROM payments WHERE user_id=:u AND provider='DEMO'"),
-        {"u": buyer_tok["user_id"]},
-    ).scalar()
-    assert demo_pay_id is not None
-    assert c.get(f"/payments/{demo_pay_id}/invoice", headers=bh).status_code == 409
+    ).status_code == 410
+    assert session.execute(text("SELECT COUNT(*) FROM subscriptions WHERE user_id IN (:o, :b, :d)"),
+                           {"o": owner_tok["user_id"], "b": buyer_tok["user_id"], "d": dealer_tok["user_id"]}).scalar() == 0
 
 
 def test_webhook_cannot_manufacture_demo_payment_success(client, monkeypatch):
@@ -421,20 +370,18 @@ def test_webhook_cannot_manufacture_demo_payment_success(client, monkeypatch):
     session.add(pay)
     session.commit()
 
-    # Even if Razorpay secrets were set and DEMO payment disabled, webhook MUST ignore DEMO order
+    # Retired Razorpay webhook is permanently 410 Gone and leaves DEMO payment untouched
     monkeypatch.setattr(config_module.settings, "PAYMENT_PROVIDER", "razorpay")
     monkeypatch.setattr(config_module.settings, "RAZORPAY_KEY_ID", "rzp_test_k")
     monkeypatch.setattr(config_module.settings, "RAZORPAY_KEY_SECRET", "rzp_test_s")
     monkeypatch.setattr(config_module.settings, "RAZORPAY_WEBHOOK_SECRET", "wh_sec")
     monkeypatch.setattr(config_module.settings, "DEMO_PAYMENT_ENABLED", "0")
-    import hashlib, hmac
-    body = json.dumps({
-        "event": "payment.captured",
-        "payload": {"payment": {"entity": {"id": "DEMO-PAY-TEST1", "order_id": "DEMO-ORD-TEST1", "amount": plan.price_paise}}},
-    }).encode()
-    sig = hmac.new(b"wh_sec", body, hashlib.sha256).hexdigest()
-    res = asyncio.run(payments_svc.handle_webhook(session, sig, body, "evt-demo-1"))
-    assert res == {"status": "ok", "ignored": True}
+    from fastapi import HTTPException
+    try:
+        asyncio.run(payments_svc.handle_webhook(session, "sig", b"{}", "evt-demo-1"))
+        raise AssertionError("expected 410")
+    except HTTPException as exc:
+        assert exc.status_code == 410
     session.refresh(pay)
     assert pay.status == "INITIATED" and pay.paid_at is None
 

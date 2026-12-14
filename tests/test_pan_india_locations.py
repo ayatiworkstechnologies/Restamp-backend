@@ -14,9 +14,9 @@ from tests.conftest import admin_verify, auth_header, grant_test_posting_plan, r
 def _owner(client, phone: str) -> tuple[str, int]:
     out = register_phone(client, phone)
     token = out["access_token"]
+    grant_test_posting_plan(client, auth_header(token))
     r = client.post("/users/me/role", json={"role": "OWNER"}, headers=auth_header(token))
     assert r.status_code == 200, r.text
-    grant_test_posting_plan(client, auth_header(token))
     return token, int(out["user_id"])
 
 

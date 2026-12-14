@@ -17,7 +17,15 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import bindparam, text
 
-from tests.conftest import auth_header, make_postcode, register_master_group, register_phone
+from tests.conftest import (
+    auth_header,
+    ccavenue_checkout_and_verify,
+    free_chennai_service_pincode,
+    grant_test_role,
+    make_postcode,
+    register_master_group,
+    register_phone,
+)
 from tests.test_owner_leads import owner_header
 
 _n = {"i": 0}
@@ -72,6 +80,7 @@ def _user(c, role="BUYER"):
     tok = register_phone(c, phone)
     h = auth_header(tok["access_token"])
     if role != "BUYER":
+        grant_test_role(c, tok["user_id"], role)
         assert c.post("/users/me/role", json={"role": role}, headers=h).status_code == 200
     return h, tok["user_id"], phone
 
@@ -107,7 +116,7 @@ def test_trial_starts_with_one_area_and_survives_relogin(client):
     assert again["is_trial"] is True and _bare(again["localities"]) == [s["a"]]
 
 
-def test_trial_cannot_be_restarted_or_widened(client):
+def test_trial_cannot_be_restarted_or_widened(client, monkeypatch):
     c, session = client
     s = _setup(c, session)
     r = c.post("/broker/trial", json={"locality": s["b"]}, headers=s["h"])
@@ -115,10 +124,26 @@ def test_trial_cannot_be_restarted_or_widened(client):
     r = c.post("/broker/plan/localities", json={"localities": [s["b"]]}, headers=s["h"])
     assert r.status_code == 422 and r.json()["detail"] == "Dealer Free Trial covers up to 1 localities."
     assert _bare(c.get("/broker/plan", headers=s["h"]).json()["localities"]) == [s["a"]]
-    # Upgrading replaces the trial; the trial can never be started again.
-    up = c.post("/broker/plans/agent-starter/subscribe", json={"localities": [s["a"], s["b"]]}, headers=s["h"])
-    assert up.status_code == 200 and up.json()["is_trial"] is False
-    assert sorted(_bare(up.json()["localities"])) == sorted([s["a"], s["b"]])
+    # Retired simulated upgrade route remains 410 Gone
+    assert c.post("/broker/plans/agent-starter/subscribe", json={"localities": [s["a"], s["b"]]}, headers=s["h"]).status_code == 410
+    # Upgrading via CCAvenue replaces the trial; the trial can never be started again.
+    gids = [
+        int(row[0])
+        for row in session.execute(
+            text("SELECT id FROM agent_location_groups WHERE primary_name IN (:a, :b) ORDER BY id"),
+            {"a": s["a"], "b": s["b"]},
+        ).fetchall()
+    ]
+    _, ver = ccavenue_checkout_and_verify(
+        c,
+        s["h"],
+        {"kind": "agent", "code": "RESTAMP_AGENT_PIN", "duration_days": 30, "group_ids": gids},
+        monkeypatch,
+    )
+    assert ver["activated"] is True
+    up = c.get("/broker/plan", headers=s["h"]).json()
+    assert up["is_trial"] is False
+    assert sorted(_bare(up["localities"])) == sorted([s["a"], s["b"]])
     session.execute(text("UPDATE subscriptions SET end_date=:e WHERE user_id=:u AND status='ACTIVE'"),
                     {"e": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1), "u": s["uid"]})
     session.flush()
@@ -291,7 +316,7 @@ def test_alias_of_the_trial_area_maps_to_the_canonical_locality(client, monkeypa
 
     c, session = client
     name, alias = f"Canonpet {uuid.uuid4().hex[:5]}", f"Canonalias{uuid.uuid4().hex[:5]}"
-    loc_svc.load_master(session, [loc_svc.MasterRow(name, fresh_pincode(c), (alias,))])
+    loc_svc.load_master(session, [loc_svc.MasterRow(name, free_chennai_service_pincode(session), (alias,))])
     session.flush()
     pc = session.execute(text("SELECT p.id FROM postcodes p JOIN localities l ON l.id=p.locality_id WHERE l.name=:n"),
                          {"n": name}).scalar()
@@ -309,6 +334,7 @@ def test_agent_switched_to_buyer_mode_must_return_to_agent_mode_to_browse(client
     required; coming back to BROKER needs no new grant and keeps the area."""
     c, session = client
     s = _setup(c, session)
+    grant_test_role(c, s["uid"], "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=s["h"]).status_code == 200
     r = c.get("/broker/listings", headers=s["h"])
     assert r.status_code == 403 and r.json()["detail"] == "BROKER role required"

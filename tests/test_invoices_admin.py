@@ -10,14 +10,8 @@ from sqlalchemy import text
 from app.services import email as email_svc
 from app.services import email_providers
 from app.services.email_providers import MemoryProvider
-from tests.conftest import auth_header, captured_otp_code, register_phone
+from tests.conftest import auth_header, captured_otp_code, ccavenue_checkout_and_verify, register_phone
 from tests.test_admin import _admin, _user
-from tests.test_payments import (  # noqa: F401
-    FakeRazorpay,
-    _checkout_sig,
-    fake_rzp,
-    razorpay,
-)
 
 
 class _Shared:
@@ -31,7 +25,7 @@ class _Shared:
         pass
 
 
-def _create_verified_paid_invoice(c, session, fake_rzp, *, display_name: str, price_paise: int = 99900, email_addr: str | None = None, ah: dict | None = None):
+def _create_verified_paid_invoice(c, session, monkeypatch, *, display_name: str, price_paise: int = 99900, email_addr: str | None = None, ah: dict | None = None):
     if ah is None:
         ah, _ = _admin(c, session)
     code = f"INV_PLAN_{uuid.uuid4().hex[:6].upper()}"
@@ -71,21 +65,15 @@ def _create_verified_paid_invoice(c, session, fake_rzp, *, display_name: str, pr
         )
     session.flush()
 
-    co = c.post("/payments/checkout", headers=uh, json={"kind": "owner", "code": code})
-    assert co.status_code == 200, co.text
-    co_data = co.json()
-    order_id = co_data["razorpay_order_id"]
-    pay_id = f"pay_{uuid.uuid4().hex[:10]}"
-    vr = c.post(
-        "/payments/verify",
-        headers=uh,
-        json={
-            "razorpay_order_id": order_id,
-            "razorpay_payment_id": pay_id,
-            "razorpay_signature": _checkout_sig(order_id, pay_id),
-        },
+    pay_id = f"CCA_INV_{uuid.uuid4().hex[:10]}"
+    co_data, vr = ccavenue_checkout_and_verify(
+        c,
+        uh,
+        {"kind": "owner", "code": code},
+        monkeypatch,
+        tracking_id=pay_id,
     )
-    assert vr.status_code == 200 and vr.json()["activated"] is True, vr.text
+    assert vr["activated"] is True, vr
     inv_row = session.execute(
         text("SELECT id, invoice_number FROM invoices WHERE payment_id=:p"),
         {"p": co_data["payment_id"]},
@@ -142,10 +130,10 @@ def test_invoice_template_draft_publish_validation_and_history(client):
     assert c.post("/admin/invoice-template/publish", headers=ah).status_code == 409
 
 
-def test_gst_inclusive_math_and_historical_invoice_immutability(client, razorpay, fake_rzp):
+def test_gst_inclusive_math_and_historical_invoice_immutability(client, monkeypatch):
     c, session = client
     ah, uh1, uid1, pid1, pay1, inv_id1, inv_no1 = _create_verified_paid_invoice(
-        c, session, fake_rzp, display_name="Arjun Verma", price_paise=99900
+        c, session, monkeypatch, display_name="Arjun Verma", price_paise=99900
     )
 
     # Initial template has blank GSTIN and 9%+9% GST-inclusive split on 99900 paise
@@ -187,7 +175,7 @@ def test_gst_inclusive_math_and_historical_invoice_immutability(client, razorpay
 
     # New invoice 2 uses v2 published template and computes 6%+6% GST-inclusive
     _, uh2, uid2, pid2, pay2, inv_id2, _inv_no2 = _create_verified_paid_invoice(
-        c, session, fake_rzp, display_name="Meera Nair", price_paise=112000, ah=ah
+        c, session, monkeypatch, display_name="Meera Nair", price_paise=112000, ah=ah
     )
     inv2 = c.get(f"/admin/invoices/{inv_id2}", headers=ah).json()
     assert inv2["template_version"] == 2
@@ -198,13 +186,13 @@ def test_gst_inclusive_math_and_historical_invoice_immutability(client, razorpay
     assert inv2["template_snapshot"]["gstin"] == "33ABCDE1234F1Z5"
 
 
-def test_invoice_search_and_cross_user_isolation(client, razorpay, fake_rzp):
+def test_invoice_search_and_cross_user_isolation(client, monkeypatch):
     c, session = client
     ah, uh1, uid1, pid1, txn1, inv_id1, inv_no1 = _create_verified_paid_invoice(
-        c, session, fake_rzp, display_name="Vikram Rao Unique"
+        c, session, monkeypatch, display_name="Vikram Rao Unique"
     )
     _, uh2, uid2, pid2, txn2, inv_id2, _ = _create_verified_paid_invoice(
-        c, session, fake_rzp, display_name="Kavya Sharma Unique", ah=ah
+        c, session, monkeypatch, display_name="Kavya Sharma Unique", ah=ah
     )
 
     # Search by User ID
@@ -231,13 +219,13 @@ def test_invoice_search_and_cross_user_isolation(client, razorpay, fake_rzp):
     assert c.get(f"/payments/{pid2}/invoice", headers=uh1).status_code == 404
 
 
-def test_invoice_email_delivery_attaches_pdf_and_audits(client, razorpay, fake_rzp):
+def test_invoice_email_delivery_attaches_pdf_and_audits(client, monkeypatch):
     c, session = client
     mem = MemoryProvider()
     email_providers.set_provider_for_tests(mem)
     try:
         ah, _uh, uid, _pid, _txn, inv_id, inv_no = _create_verified_paid_invoice(
-            c, session, fake_rzp, display_name="Priya Iyer", email_addr="priya@example.com"
+            c, session, monkeypatch, display_name="Priya Iyer", email_addr="priya@example.com"
         )
         # Clear any welcome/payment emails first so we inspect the invoice email cleanly
         email_svc.process_outbox(session_factory=lambda: _Shared(session))

@@ -57,8 +57,9 @@ def _token_for(
     # or closed account gets 403 "Account disabled" instead of a session.
     ensure_active_user(db, user_id)
     user = users_roles.get_user(db, user_id)
-    role = users_roles.get_current_role(db, user_id)
     avail = users_roles.get_available_roles(db, user_id)
+    role = users_roles.resolve_effective_active_role(db, user, avail)
+    pending = users_roles.get_pending_role(db, user_id)
     completed = users_roles.is_profile_completed(user, db)
     token, ttl = create_access_token(user_id, role, amr=amr)
     if refresh_token is None:
@@ -75,6 +76,7 @@ def _token_for(
         role=role,
         profile_completed=completed,
         available_roles=avail,
+        pending_role=pending,
         owner_payment_prompt_seen_at=user.owner_payment_prompt_seen_at,
         dealer_payment_prompt_seen_at=user.dealer_payment_prompt_seen_at,
     )
