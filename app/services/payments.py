@@ -129,6 +129,13 @@ def _plan_and_kind(db: Session, kind: str, code: str, duration_days: int | None 
         if plan is not None:
             if plan.code in capabilities.TRIAL_PLAN_CODES:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            if plan.code in agent_plan_svc.PIN_PLAN_CODES:
+                # Authoritative availability & pricing for 30/60-day PIN plans
+                # lives in AgentPinPricing; never reject with 404 if the legacy
+                # Plan catalogue row was deactivated/archived in `plans`.
+                agent_pricing_svc.get_tier(db, plan.duration_days)
+                row = agent_plan_svc._plan_row(db, plan)
+                return plan, row, "agent"
             row = agent_plan_svc._plan_row(db, plan)
             if row.status != "ACTIVE" or row.archived_at is not None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")

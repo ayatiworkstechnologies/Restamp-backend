@@ -154,6 +154,8 @@ def _sync_catalogue_plan(
         from . import subscriptions as sub_svc
 
         plan_row.price_paise = price_per_pin_paise
+        plan_row.status = "ACTIVE"
+        plan_row.archived_at = None
         plan_row.has_draft = False
         plan_row.draft_payload = None
         plan_row.published_at = now

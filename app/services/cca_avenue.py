@@ -427,99 +427,167 @@ async def create_checkout(
     return_url: str | None = None,
 ) -> dict:
     """Create an INITIATED CCAvenue payment row and encrypted checkout payload."""
-    _require_gateway_ready(require_urls=True)
-    validated_return_url: str | None = None
-    candidate_return = (return_url or "").strip() or _clean_setting(settings.CCAVENUE_DEFAULT_RETURN_URL)
-    if candidate_return:
-        validated_return_url = validate_return_url(candidate_return)
-    plan, plan_row, kind = payments_svc._plan_and_kind(
-        db, kind, code, duration_days=duration_days
-    )
-    if kind == "owner":
-        sub_svc.ensure_owner_plan_purchase_allowed(db, user_id)
-    if kind in _POSTER_ROLE:
-        capabilities.ensure_compatible(db, user_id, _POSTER_ROLE[kind])
+    stage = "gateway_ready"
+    try:
+        _require_gateway_ready(require_urls=True)
+        validated_return_url: str | None = None
+        candidate_return = (return_url or "").strip() or _clean_setting(settings.CCAVENUE_DEFAULT_RETURN_URL)
+        if candidate_return:
+            validated_return_url = validate_return_url(candidate_return)
 
-    metadata: dict[str, str] = {
-        "kind": kind,
-        "plan_code": plan.code,
-        "user_id": str(user_id),
-    }
-    if validated_return_url:
-        metadata["return_url"] = validated_return_url
-    charge_amount_paise = int(plan.price_paise)
-    result_extra: dict = {}
-    plan_extra: dict = {"locality_limit": plan.locality_limit} if kind == "agent" else {}
+        if kind == "agent":
+            log.info(
+                "dealer_checkout_started user_id=%s code=%s duration_days=%s group_count=%s",
+                user_id,
+                code,
+                duration_days,
+                len(group_ids or []),
+            )
 
-    if kind == "agent" and area_ids:
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
+        stage = "plan_resolution"
+        plan, plan_row, kind = payments_svc._plan_and_kind(
+            db, kind, code, duration_days=duration_days
         )
-    if kind == "agent" and plan.code in agent_plan_svc.PIN_PLAN_CODES:
-        groups = agent_plan_svc._resolve_pin_groups_strict(db, group_ids)
-        agent_plan_svc.ensure_pin_groups_purchasable(db, user_id, groups)
-        pin_count = len(groups)
-        unit_price_paise, charge_amount_paise = agent_pricing_svc.calculate_total(
-            db, plan.duration_days, pin_count
-        )
-        metadata["group_ids"] = ",".join(str(int(g.id)) for g in groups)
-        metadata["duration_days"] = str(plan.duration_days)
-        metadata["pin_count"] = str(pin_count)
-        metadata["unit_price_paise"] = str(unit_price_paise)
-        metadata["total_price_paise"] = str(charge_amount_paise)
-        result_extra = {"unmatched_localities": [], "unavailable_localities": []}
-        plan_extra = {
-            "locality_limit": pin_count,
-            "pin_count": pin_count,
-            "unit_price_paise": unit_price_paise,
+        if kind == "agent":
+            log.info(
+                "dealer_pricing_resolved user_id=%s plan_code=%s plan_row_id=%s duration_days=%s",
+                user_id,
+                plan.code,
+                plan_row.id,
+                plan.duration_days,
+            )
+
+        stage = "capability_check"
+        if kind == "owner":
+            sub_svc.ensure_owner_plan_purchase_allowed(db, user_id)
+        if kind in _POSTER_ROLE:
+            capabilities.ensure_compatible(db, user_id, _POSTER_ROLE[kind])
+
+        metadata: dict[str, str] = {
+            "kind": kind,
+            "plan_code": plan.code,
+            "user_id": str(user_id),
         }
-    elif kind == "agent":
-        _postcode_ids, canonical, unmatched, unavailable = agent_plan_svc._resolve_choice(
-            db,
-            plan,
-            list(localities or []),
-            list(group_ids or []),
+        if validated_return_url:
+            metadata["return_url"] = validated_return_url
+        charge_amount_paise = int(plan.price_paise)
+        result_extra: dict = {}
+        plan_extra: dict = {"locality_limit": plan.locality_limit} if kind == "agent" else {}
+
+        if kind == "agent" and area_ids:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Area-based dealer purchases are deprecated. Please select PIN-code groups (group_ids).",
+            )
+        if kind == "agent" and plan.code in agent_plan_svc.PIN_PLAN_CODES:
+            stage = "pin_group_validation"
+            groups = agent_plan_svc._resolve_pin_groups_strict(db, group_ids)
+            agent_plan_svc.ensure_pin_groups_purchasable(db, user_id, groups)
+            pin_count = len(groups)
+            log.info(
+                "dealer_pin_groups_validated user_id=%s pin_count=%s",
+                user_id,
+                pin_count,
+            )
+
+            stage = "amount_calculation"
+            unit_price_paise, charge_amount_paise = agent_pricing_svc.calculate_total(
+                db, plan.duration_days, pin_count
+            )
+            log.info(
+                "dealer_amount_calculated user_id=%s duration_days=%s pin_count=%s unit_price_paise=%s total_paise=%s",
+                user_id,
+                plan.duration_days,
+                pin_count,
+                unit_price_paise,
+                charge_amount_paise,
+            )
+            metadata["group_ids"] = ",".join(str(int(g.id)) for g in groups)
+            metadata["duration_days"] = str(plan.duration_days)
+            metadata["pin_count"] = str(pin_count)
+            metadata["unit_price_paise"] = str(unit_price_paise)
+            metadata["total_price_paise"] = str(charge_amount_paise)
+            result_extra = {"unmatched_localities": [], "unavailable_localities": []}
+            plan_extra = {
+                "locality_limit": pin_count,
+                "pin_count": pin_count,
+                "unit_price_paise": unit_price_paise,
+            }
+        elif kind == "agent":
+            stage = "locality_resolution"
+            _postcode_ids, canonical, unmatched, unavailable = agent_plan_svc._resolve_choice(
+                db,
+                plan,
+                list(localities or []),
+                list(group_ids or []),
+                user_id=user_id,
+                materialize=False,
+            )
+            if group_ids:
+                metadata["group_ids"] = ",".join(str(int(i)) for i in group_ids)
+            else:
+                metadata["localities"] = "|".join(canonical)
+            result_extra = {
+                "unmatched_localities": unmatched,
+                "unavailable_localities": unavailable,
+            }
+
+        stage = "payment_creation"
+        idempotency_key = uuid.uuid4().hex
+        payment = Payment(
             user_id=user_id,
-            materialize=False,
+            provider=PROVIDER,
+            amount_paise=charge_amount_paise,
+            currency="INR",
+            status="INITIATED",
+            plan_id=plan_row.id,
+            idempotency_key=idempotency_key,
+            checkout_metadata=metadata,
         )
-        if group_ids:
-            metadata["group_ids"] = ",".join(str(int(i)) for i in group_ids)
-        else:
-            metadata["localities"] = "|".join(canonical)
-        result_extra = {
-            "unmatched_localities": unmatched,
-            "unavailable_localities": unavailable,
+        db.add(payment)
+        db.flush()
+
+        order_id = _generate_order_id(payment.id)
+        payment.provider_order_id = order_id
+        db.flush()
+        if kind == "agent":
+            log.info(
+                "dealer_payment_created user_id=%s payment_id=%s order_id=%s amount_paise=%s",
+                user_id,
+                payment.id,
+                order_id,
+                charge_amount_paise,
+            )
+
+        stage = "ccavenue_encryption"
+        merchant_params = {
+            "merchant_id": _clean_setting(settings.CCAVENUE_MERCHANT_ID),
+            "order_id": order_id,
+            "currency": "INR",
+            "amount": _format_amount_rupees(charge_amount_paise),
+            "redirect_url": _clean_setting(settings.CCAVENUE_REDIRECT_URL),
+            "cancel_url": _clean_setting(settings.CCAVENUE_CANCEL_URL),
+            "language": "EN",
         }
-
-    idempotency_key = uuid.uuid4().hex
-    payment = Payment(
-        user_id=user_id,
-        provider=PROVIDER,
-        amount_paise=charge_amount_paise,
-        currency="INR",
-        status="INITIATED",
-        plan_id=plan_row.id,
-        idempotency_key=idempotency_key,
-        checkout_metadata=metadata,
-    )
-    db.add(payment)
-    db.flush()
-
-    order_id = _generate_order_id(payment.id)
-    payment.provider_order_id = order_id
-    db.flush()
-
-    merchant_params = {
-        "merchant_id": _clean_setting(settings.CCAVENUE_MERCHANT_ID),
-        "order_id": order_id,
-        "currency": "INR",
-        "amount": _format_amount_rupees(charge_amount_paise),
-        "redirect_url": _clean_setting(settings.CCAVENUE_REDIRECT_URL),
-        "cancel_url": _clean_setting(settings.CCAVENUE_CANCEL_URL),
-        "language": "EN",
-    }
-    enc_request = encrypt(urlencode(merchant_params))
+        enc_request = encrypt(urlencode(merchant_params))
+        if kind == "agent":
+            log.info(
+                "dealer_ccaavenue_encryption_completed user_id=%s payment_id=%s order_id=%s",
+                user_id,
+                payment.id,
+                order_id,
+            )
+    except HTTPException as exc:
+        log.warning(
+            "checkout_failed stage=%s user_id=%s kind=%s code=%s duration_days=%s status_code=%s",
+            stage,
+            user_id,
+            kind,
+            code,
+            duration_days,
+            exc.status_code,
+        )
+        raise
 
     return {
         "payment_id": payment.id,
