@@ -270,6 +270,64 @@ def _ccavenue_reconcile_disabled() -> bool:
     return os.environ.get("RESTAMP_DISABLE_CCAVENUE_RECONCILE", "0") == "1"
 
 
+# --- Remote/local property media cleanup after account deletion ------------------
+MEDIA_CLEANUP_INTERVAL_SECONDS = 300
+_media_cleanup_wake_loop: asyncio.AbstractEventLoop | None = None
+_media_cleanup_wake_event: asyncio.Event | None = None
+
+
+def _media_cleanup_disabled() -> bool:
+    """Runtime check (RESTAMP_DISABLE_MEDIA_CLEANUP_WORKER=1 turns it off)."""
+    return os.environ.get("RESTAMP_DISABLE_MEDIA_CLEANUP_WORKER", "0") == "1"
+
+
+def wake_media_cleanup_worker() -> None:
+    """Wake the media cleanup worker after account deletion queues remote deletes."""
+    if _media_cleanup_disabled():
+        return
+    loop = _media_cleanup_wake_loop
+    evt = _media_cleanup_wake_event
+    if loop is not None and evt is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(evt.set)
+        except Exception:
+            pass
+
+
+async def _media_cleanup_loop(stop_event: asyncio.Event) -> None:
+    global _media_cleanup_wake_loop, _media_cleanup_wake_event
+    from .services import account_deletion as deletion_svc
+
+    wake_event = asyncio.Event()
+    _media_cleanup_wake_loop = asyncio.get_running_loop()
+    _media_cleanup_wake_event = wake_event
+    log.info("Media cleanup worker started (interval=%ds)", MEDIA_CLEANUP_INTERVAL_SECONDS)
+    try:
+        while not stop_event.is_set():
+            wake_event.clear()
+            try:
+                await asyncio.to_thread(deletion_svc.process_pending_media_cleanups)
+            except Exception as exc:
+                log.error("Media cleanup iteration failed: %s", type(exc).__name__)
+            stop_task = asyncio.create_task(stop_event.wait())
+            wake_task = asyncio.create_task(wake_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=MEDIA_CLEANUP_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+            except Exception:
+                stop_task.cancel()
+                wake_task.cancel()
+    finally:
+        _media_cleanup_wake_loop = None
+        _media_cleanup_wake_event = None
+    log.info("Media cleanup worker stopped")
+
+
 async def ccavenue_reconcile_once() -> dict:
     """One reconciliation batch in its own session (also used by the script)."""
     from .services import cca_avenue as cca_svc
@@ -354,6 +412,10 @@ async def worker_lifespan():
         log.info("CCAvenue reconciliation worker disabled (RESTAMP_DISABLE_CCAVENUE_RECONCILE=1)")
     else:
         tasks.append(asyncio.create_task(_ccavenue_reconcile_loop(stop_event)))
+    if _media_cleanup_disabled():
+        log.info("Media cleanup worker disabled (RESTAMP_DISABLE_MEDIA_CLEANUP_WORKER=1)")
+    else:
+        tasks.append(asyncio.create_task(_media_cleanup_loop(stop_event)))
     try:
         yield
     finally:

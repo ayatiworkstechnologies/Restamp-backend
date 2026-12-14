@@ -4,6 +4,7 @@ from __future__ import annotations
 # No APIs, auth flows, payments, business services, AI, chat, site visits,
 # negotiation, broker push/feed, or extra tables/columns created.
 from .users import User
+from .account_deletion import AccountDeletionRequest, MediaCleanupTask
 from .auth import AuthIdentity
 from .roles import UserCurrentRole, RoleHistory, UserRole, AdminAccount, AdminCredential
 from .locations import State, City, District, Taluk, Village, Locality, Postcode, LocalityAlias
@@ -26,7 +27,7 @@ from .rate_limit import RateLimitWindow
 from .location_master import LocationMasterRecord, AgentLocationGroup, LocationMasterState, LocationPublishLog, DealerCoverageState, DealerCoverageDistrict, DistrictMaster
 __all__ = [
     "LocationMasterRecord","AgentLocationGroup","LocationMasterState","LocationPublishLog","DealerCoverageState","DealerCoverageDistrict","DistrictMaster","DealerAreaSubscription","DealerAreaCheckoutItem",
-    "User","AuthIdentity","UserCurrentRole","RoleHistory","UserRole","AdminAccount","AdminCredential",
+    "User","AccountDeletionRequest","MediaCleanupTask","AuthIdentity","UserCurrentRole","RoleHistory","UserRole","AdminAccount","AdminCredential",
     "State","City","District","Taluk","Village","Locality","Postcode","LocalityAlias",
     "ContactCreditAccount","ContactCreditLedger","PropertyContactUnlock",
     "AgentPinPricing","DealerFreePinGrant","DealerPinSubscription","FreePlanAllowance","Plan","PlanVersion","Payment","PaymentRefund","PaymentWebhookEvent","Subscription","Entitlement",

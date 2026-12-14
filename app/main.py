@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import is_production, parse_cors_origins, production_local_dev_origins, settings
 from .db import check_db, check_db_schema
 from .routers import admin as admin_router
+from .routers import account_deletion as account_deletion_router
 from .routers import auth as auth_router
 from .routers import broker as broker_router
 from .routers import buyer as buyer_router
@@ -360,6 +361,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router.router)
     app.include_router(auth_router.router)
+    app.include_router(account_deletion_router.router)
     app.include_router(users_router.router)
     app.include_router(buyer_router.router)
     app.include_router(owner_router.router)

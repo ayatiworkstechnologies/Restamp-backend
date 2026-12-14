@@ -249,13 +249,13 @@ def test_transactional_templates_render_responsive_branded_html_and_escape():
             tpl,
             message='Order <script>alert("xss")</script> confirmed for Villa & Co.',
             target_kind="ACCOUNT",
-            code="482913" if tpl in ("EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP") else None,
+            code="482913" if tpl in ("EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP", "ACCOUNT_DELETION_OTP") else None,
         )
         assert subj and ("RESTAMP" in subj or "RESTAMP" in html)
         assert '<meta name="viewport"' in html
         assert "#0E2773" in html
         assert "<script>" not in html
-        if tpl in ("EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP"):
+        if tpl in ("EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP", "ACCOUNT_DELETION_OTP"):
             assert "482913" in html and "482913" in txt
         elif spec.fixed_message is None:
             assert "&lt;script&gt;" in html

@@ -44,6 +44,11 @@ _SAMPLE_DATA: dict[str, dict] = {
         "code": "519283",
         "code_minutes": 10,
     },
+    "ACCOUNT_DELETION_OTP": {
+        "label": "Account Deletion Verification OTP",
+        "code": "628491",
+        "code_minutes": 10,
+    },
     "ACCOUNT_WELCOME": {
         "label": "Welcome Email",
         "target_kind": "ACCOUNT",

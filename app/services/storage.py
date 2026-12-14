@@ -451,6 +451,49 @@ def delete_stored_file(storage_name: str) -> bool:
     return removed
 
 
+def try_delete_photo(public_id: str | None) -> tuple[bool, str | None]:
+    """Storage-source-aware deletion dispatcher returning ``(ok, error_code)``.
+
+    - Empty ``public_id`` -> ``(True, None)``.
+    - ``local:<name>`` -> safely unlinks the server file (missing file is
+      considered already clean; invalid path fails closed as non-retryable).
+    - Otherwise -> Cloudinary destroy via ``photo_storage``.
+    """
+    if not public_id:
+        return True, None
+    if public_id.startswith(LOCAL_PREFIX):
+        storage_name = public_id[len(LOCAL_PREFIX):]
+        try:
+            path = _resolve_storage_path(storage_name)
+        except (ValueError, OSError):
+            log.warning("refused to delete media with an invalid storage name")
+            return False, "invalid_local_path"
+        try:
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("media delete failed")
+            return False, f"local_{type(exc).__name__}"[:120]
+        try:
+            path.parent.rmdir()  # only succeeds when the listing dir is empty
+        except OSError:
+            pass
+        return True, None
+    try:
+        # Lazy import: photo_storage imports this module for validation.
+        from . import photo_storage
+
+        ok, err = photo_storage.delete_uploaded_image_result(public_id)
+        if not ok:
+            log.warning("cloudinary media delete failed")
+        return ok, err
+    except Exception as exc:
+        log.warning("cloudinary media delete failed")
+        return False, type(exc).__name__[:120]
+
+
 def delete_photo(public_id: str | None) -> None:
     """Storage-source-aware deletion dispatcher; never raises.
 
@@ -458,15 +501,4 @@ def delete_photo(public_id: str | None) -> None:
     Any other non-empty id -> Cloudinary destroy (legacy photos).
     A ``local:`` id is never forwarded to Cloudinary.
     """
-    if not public_id:
-        return
-    if public_id.startswith(LOCAL_PREFIX):
-        delete_stored_file(public_id[len(LOCAL_PREFIX):])
-        return
-    try:
-        # Lazy import: photo_storage imports this module for validation.
-        from . import photo_storage
-
-        photo_storage.delete_uploaded_image(public_id)
-    except Exception:
-        log.warning("cloudinary media delete failed")
+    try_delete_photo(public_id)

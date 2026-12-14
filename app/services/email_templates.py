@@ -98,6 +98,12 @@ TRANSACTIONAL_TEMPLATES: dict[str, _Template] = {
         "Confirm your new email address",
         None,
     ),
+    "ACCOUNT_DELETION_OTP": _Template(
+        "VERIFICATION",
+        "Confirm permanent deletion of your RESTAMP account",
+        "Confirm account deletion",
+        None,
+    ),
     "ACCOUNT_WELCOME": _Template(
         "ACCOUNT",
         "Welcome to RESTAMP",
@@ -261,7 +267,7 @@ def render(template: str, *, message: str | None = None, target_kind: str | None
     spec = template_spec(template)
     if spec is None:
         raise KeyError(template)
-    if template in ("VERIFY_EMAIL", "EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP"):
+    if template in ("VERIFY_EMAIL", "EMAIL_LOGIN_OTP", "EMAIL_CHANGE_OTP", "ACCOUNT_DELETION_OTP"):
         if not code:
             raise ValueError("verification email needs a code")
         if template == "EMAIL_LOGIN_OTP":
@@ -275,6 +281,12 @@ def render(template: str, *, message: str | None = None, target_kind: str | None
                 f"Enter this 6-digit verification code in {BRAND} to confirm changing your account email address.",
                 f"The code expires in {int(code_minutes or 10)} minutes and can only be used once. "
                 "If you did not request an email change, your current email remains unchanged and you can safely ignore this email.",
+            ]
+        elif template == "ACCOUNT_DELETION_OTP":
+            paragraphs = [
+                f"Enter this 6-digit verification code to permanently delete your {BRAND} account and erase your personal information. This action cannot be undone.",
+                f"The code expires in {int(code_minutes or 10)} minutes and can only be used once. "
+                "If you did not request account deletion, ignore this email — your account will remain active.",
             ]
         else:
             paragraphs = [

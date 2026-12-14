@@ -573,6 +573,26 @@ def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | 
     if row.user_id is None:
         return None, "account_closed"
     user = db.get(User, int(row.user_id))
+    if row.template == "ACCOUNT_DELETION_OTP":
+        if user is None or user.deleted_at is not None:
+            return None, "account_closed"
+        record = db.get(EmailVerificationCode, int(payload.get("code_id") or 0))
+        if (
+            record is None
+            or record.user_id != int(row.user_id)
+            or record.purpose != "DELETE_ACCOUNT"
+            or record.email != row.to_email
+            or record.used_at is not None
+        ):
+            return None, "superseded"
+        if record.expires_at <= _utcnow_naive():
+            return None, "expired"
+        try:
+            code = _fernet().decrypt(str(payload.get("code_enc") or "").encode("ascii")).decode("ascii")
+        except (InvalidToken, ValueError):
+            return None, "unreadable"
+        subject, text, html = email_templates.render("ACCOUNT_DELETION_OTP", code=code, code_minutes=10)
+        return EmailMessage(row.to_email, subject, text, html), None
     if user is None or user.status == "closed":
         return None, "account_closed"
     if row.template == "EMAIL_CHANGE_OTP":
@@ -723,7 +743,7 @@ def _deliver(db: Session, outbox_id: int, attempts: int, provider) -> str:
         return "failed"
     schedule = (
         OTP_BACKOFF_SECONDS
-        if row.template in ("EMAIL_LOGIN_OTP", "VERIFY_EMAIL", "EMAIL_CHANGE_OTP")
+        if row.template in ("EMAIL_LOGIN_OTP", "VERIFY_EMAIL", "EMAIL_CHANGE_OTP", "ACCOUNT_DELETION_OTP")
         else BACKOFF_SECONDS
     )
     delay = schedule[min(attempts - 1, len(schedule) - 1)]

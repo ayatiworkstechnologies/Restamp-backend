@@ -3250,3 +3250,75 @@ class AdminNotificationRetryOut(BaseModel):
     attempted: int
     queued: int
     still_failed: int
+
+
+class AccountDeletionPolicyCategoryOut(BaseModel):
+    category: str
+    handling: Literal["DELETED", "ANONYMIZED", "RETAINED"]
+    retention_period: str
+    reason: str
+
+
+class AccountDeletionPolicyOut(BaseModel):
+    app_name: str
+    developer_name: str
+    package_name: str
+    deletion_url: str
+    support_email: str
+    summary: str
+    categories: list[AccountDeletionPolicyCategoryOut]
+
+
+class AuthenticatedDeleteRequestIn(BaseModel):
+    channel: Literal["EMAIL"] = "EMAIL"
+
+
+class AuthenticatedDeleteRequestOut(BaseModel):
+    request_ref: str
+    status: Literal["PENDING_VERIFICATION", "PROCESSING", "COMPLETED", "FAILED"]
+    channel: Literal["EMAIL_OTP", "PHONE_OTP"]
+    masked_destination: str
+    expires_in_seconds: int
+    message: str
+
+
+class AuthenticatedDeleteConfirmIn(BaseModel):
+    code: str = Field(min_length=4, max_length=12)
+    confirmation_text: str = Field(min_length=1, max_length=32)
+    request_ref: str | None = Field(default=None, max_length=40)
+
+
+class ExternalDeleteRequestIn(BaseModel):
+    channel: Literal["EMAIL", "PHONE"] = "EMAIL"
+    identifier: str = Field(min_length=3, max_length=254)
+
+
+class ExternalDeleteRequestOut(BaseModel):
+    request_ref: str
+    status: Literal["PENDING_VERIFICATION", "PROCESSING", "COMPLETED", "FAILED"]
+    channel: Literal["EMAIL_OTP", "PHONE_OTP"]
+    expires_in_seconds: int
+    message: str
+
+
+class ExternalDeleteConfirmIn(BaseModel):
+    channel: Literal["EMAIL", "PHONE"] = "EMAIL"
+    identifier: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=4, max_length=12)
+    confirmation_text: str = Field(min_length=1, max_length=32)
+    request_ref: str | None = Field(default=None, max_length=40)
+
+
+class AccountDeletionCompleteOut(BaseModel):
+    request_ref: str
+    status: Literal["COMPLETED"]
+    completed_at: datetime
+    message: str
+
+
+class AccountDeletionStatusOut(BaseModel):
+    request_ref: str
+    status: Literal["PENDING_VERIFICATION", "PROCESSING", "COMPLETED", "FAILED"]
+    source: Literal["IN_APP", "WEBSITE"]
+    created_at: datetime
+    completed_at: datetime | None = None

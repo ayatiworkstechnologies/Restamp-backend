@@ -79,14 +79,31 @@ def upload_listing_image(
     return url, full_public_id, len(data)
 
 
-def delete_uploaded_image(public_id: str) -> None:
-    """Best-effort orphan cleanup (Cloudinary destroy); never raises."""
+def delete_uploaded_image_result(public_id: str) -> tuple[bool, str | None]:
+    """Delete a Cloudinary image asset, returning ``(ok, error_code)``.
+
+    Never raises and never logs credentials. Returns ``(True, None)`` when
+    Cloudinary confirms deletion (``result`` in ``"ok"`` / ``"not found"``).
+    """
     if not public_id:
-        return
+        return True, None
+    if not settings.CLOUDINARY_CLOUD_NAME:
+        return False, "cloudinary_not_configured"
     try:
         _ensure_configured()
         import cloudinary.uploader
 
-        cloudinary.uploader.destroy(public_id, resource_type="image")
-    except Exception:
-        pass
+        res = cloudinary.uploader.destroy(public_id, resource_type="image")
+        if isinstance(res, dict):
+            outcome = str(res.get("result") or "").strip().lower()
+            if outcome in ("ok", "not found"):
+                return True, None
+            return False, f"cloudinary_{outcome or 'error'}"[:120]
+        return False, "cloudinary_unexpected_response"
+    except Exception as exc:
+        return False, type(exc).__name__[:120]
+
+
+def delete_uploaded_image(public_id: str) -> None:
+    """Best-effort orphan cleanup (Cloudinary destroy); never raises."""
+    delete_uploaded_image_result(public_id)
