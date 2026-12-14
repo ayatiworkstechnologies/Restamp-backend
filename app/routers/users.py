@@ -84,8 +84,8 @@ def my_role(db: Session = Depends(get_db), user=Depends(get_current_user)):
 def set_my_role(
     body: schemas.RoleSet, db: Session = Depends(get_db), user=Depends(get_current_user)
 ):
-    # Mode switch only: grants no capability, and an Owner account can never
-    # enter Dealer mode (or vice versa) -> 409 POSTER_TYPE_CONFLICT.
+    # Mode switch only: grants no capability; users may switch between BUYER,
+    # OWNER, and BROKER modes freely.
     role = capabilities.switch_mode(db, user.id, body.role)
     db.commit()
     return schemas.RoleOut(user_id=user.id, role=role)

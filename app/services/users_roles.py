@@ -28,6 +28,7 @@ from ..models import (
     Subscription,
     User,
     UserCurrentRole,
+    UserRole,
 )
 
 USER_ROLES = ("BUYER", "OWNER", "BROKER")
@@ -70,6 +71,28 @@ def normalize_registration_role(role: str | None) -> str:
     return v
 
 
+def grant_role(db: Session, user_id: int, role: str, *, source: str = "SYSTEM") -> None:
+    """Idempotently record an independent role grant for `user_id`."""
+    if role not in USER_ROLES:
+        return
+    existing = (
+        db.query(UserRole.id)
+        .filter(UserRole.user_id == user_id, UserRole.role == role)
+        .first()
+    )
+    if existing is not None:
+        return
+    db.flush()
+    sp = db.begin_nested()
+    db.add(UserRole(user_id=user_id, role=role, source=source[:32]))
+    try:
+        db.flush()
+    except IntegrityError:
+        sp.rollback()
+        return
+    sp.commit()
+
+
 def get_available_roles(db: Session, user_id: int) -> list[str]:
     """Authoritative roles the account holds for login routing and role selection.
 
@@ -89,6 +112,15 @@ def get_available_roles(db: Session, user_id: int) -> list[str]:
         return []
 
     roles: set[str] = set()
+    persisted_roles = (
+        db.query(UserRole.role)
+        .filter(UserRole.user_id == user_id, UserRole.role.in_(USER_ROLES))
+        .all()
+    )
+    for (persisted_role,) in persisted_roles:
+        if persisted_role in USER_ROLES:
+            roles.add(persisted_role)
+
     first_hist = (
         db.query(RoleHistory.role)
         .filter(RoleHistory.user_id == user_id)
@@ -244,7 +276,11 @@ def complete_registration(
         db.query(RoleHistory).filter(RoleHistory.user_id == user_id).delete(
             synchronize_session=False
         )
+        db.query(UserRole).filter(UserRole.user_id == user_id).delete(
+            synchronize_session=False
+        )
     db.add(RoleHistory(user_id=user_id, role=norm_role))
+    grant_role(db, user_id, norm_role, source="REGISTRATION")
     db.flush()
     if user.email:
         from . import email as email_svc
@@ -276,6 +312,7 @@ def create_user(
     mode = poster_type or "BUYER"
     db.add(UserCurrentRole(user_id=user.id, role=mode))
     db.add(RoleHistory(user_id=user.id, role=mode))
+    grant_role(db, user.id, mode, source="REGISTRATION")
     return user
 
 

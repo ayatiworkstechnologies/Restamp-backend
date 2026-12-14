@@ -504,7 +504,9 @@ def activate_for_payment(db: Session, payment: Payment, plan: BuyerPlan) -> dict
         }
 
     from . import subscriptions as sub_svc
+    from . import users_roles
 
+    users_roles.grant_role(db, payment.user_id, "BUYER", source="PAYMENT")
     now = _now()
     plan_row = db.get(Plan, payment.plan_id) if payment.plan_id else None
     if plan.lead_limit is not None and plan.lead_limit > 0:

@@ -5,7 +5,7 @@ from __future__ import annotations
 # negotiation, broker push/feed, or extra tables/columns created.
 from .users import User
 from .auth import AuthIdentity
-from .roles import UserCurrentRole, RoleHistory, AdminAccount, AdminCredential
+from .roles import UserCurrentRole, RoleHistory, UserRole, AdminAccount, AdminCredential
 from .locations import State, City, District, Taluk, Village, Locality, Postcode, LocalityAlias
 from .contact_credits import ContactCreditAccount, ContactCreditLedger, PropertyContactUnlock
 from .billing import AgentPinPricing, DealerAreaCheckoutItem, DealerAreaSubscription, DealerFreePinGrant, DealerPinSubscription, FreePlanAllowance, Plan, PlanVersion, Payment, PaymentRefund, PaymentWebhookEvent, Subscription, Entitlement
@@ -26,7 +26,7 @@ from .rate_limit import RateLimitWindow
 from .location_master import LocationMasterRecord, AgentLocationGroup, LocationMasterState, LocationPublishLog, DealerCoverageState, DealerCoverageDistrict, DistrictMaster
 __all__ = [
     "LocationMasterRecord","AgentLocationGroup","LocationMasterState","LocationPublishLog","DealerCoverageState","DealerCoverageDistrict","DistrictMaster","DealerAreaSubscription","DealerAreaCheckoutItem",
-    "User","AuthIdentity","UserCurrentRole","RoleHistory","AdminAccount","AdminCredential",
+    "User","AuthIdentity","UserCurrentRole","RoleHistory","UserRole","AdminAccount","AdminCredential",
     "State","City","District","Taluk","Village","Locality","Postcode","LocalityAlias",
     "ContactCreditAccount","ContactCreditLedger","PropertyContactUnlock",
     "AgentPinPricing","DealerFreePinGrant","DealerPinSubscription","FreePlanAllowance","Plan","PlanVersion","Payment","PaymentRefund","PaymentWebhookEvent","Subscription","Entitlement",

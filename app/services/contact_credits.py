@@ -318,6 +318,9 @@ def grant_for_payment(
         reference=f"payment:{payment.id}",
         created_at=t,
     ))
+    from . import users_roles
+
+    users_roles.grant_role(db, payment.user_id, "BUYER", source="PAYMENT")
     db.flush()
     return {
         **out,

@@ -108,8 +108,9 @@ def ensure_compatible(db: Session, user_id: int, role: str) -> None:
 
 
 def claim_poster_type(db: Session, user_id: int, role: str) -> None:
-    """Record poster_type when unset (OWNER or BROKER). Does not block acquiring
-    the other poster role via its own subscription."""
+    """Record poster_type when unset (OWNER or BROKER) and grant the role in
+    user_roles. Does not block acquiring the other poster role via its own
+    subscription."""
     if role not in POSTER_TYPES:
         return
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
@@ -118,6 +119,7 @@ def claim_poster_type(db: Session, user_id: int, role: str) -> None:
     if user.poster_type is None:
         user.poster_type = role
         db.flush()
+    users_roles.grant_role(db, user_id, role, source="SUBSCRIPTION")
 
 
 def try_claim(db: Session, user_id: int, role: str) -> bool:
@@ -159,7 +161,7 @@ def free_owner_allowance(db: Session, user_id: int) -> int:
     expired/cancelled subscriptions regain eligibility up to the configured
     allowance minus their previously consumed free posts.
     """
-    if get_poster_type(db, user_id) != "OWNER":
+    if get_poster_type(db, user_id) != "OWNER" and "OWNER" not in users_roles.get_available_roles(db, user_id):
         return 0
     found = _posting_plan(db, user_id, "OWNER")
     if found is not None and not found[2]:
@@ -339,6 +341,11 @@ def capabilities(db: Session, user_id: int) -> dict:
         "OWNER" if has_owner else ("BROKER" if has_dealer else None)
     )
     free_limit = free_owner_allowance(db, user_id)
+    switchable = ["BUYER"]
+    if has_owner:
+        switchable.append("OWNER")
+    if has_dealer:
+        switchable.append("BROKER")
     return {
         "buyer": True,
         "poster_type": eff_poster_type,
@@ -352,4 +359,5 @@ def capabilities(db: Session, user_id: int) -> dict:
         "active_mode": active_mode,
         "allowed_modes": ["BUYER", "OWNER", "BROKER"],
         "available_roles": avail,
+        "switchable_roles": switchable,
     }

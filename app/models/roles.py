@@ -1,5 +1,5 @@
 from __future__ import annotations
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, text
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Index, UniqueConstraint, text
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.sql import func
@@ -16,6 +16,25 @@ class RoleHistory(Base):
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"), nullable=False)
     role = Column(String(50), nullable=False)
     changed_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+class UserRole(Base):
+    """Independent per-user role grants (BUYER, OWNER, BROKER); roles may coexist."""
+
+    __tablename__ = "user_roles"
+    id = Column(mysql.BIGINT(unsigned=True), primary_key=True, autoincrement=True, nullable=False)
+    user_id = Column(
+        mysql.BIGINT(unsigned=True),
+        ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=False,
+    )
+    role = Column(String(32), nullable=False)
+    source = Column(String(32), nullable=False, server_default="SYSTEM")
+    created_at = Column(DateTime, server_default=func.current_timestamp(), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("user_id", "role", name="uk_user_roles_user_role"),
+        Index("idx_user_roles_user_id", "user_id"),
+    )
+
+
 class AdminAccount(Base):
     __tablename__ = "admin_accounts"
     user_id = Column(mysql.BIGINT(unsigned=True), ForeignKey("users.id", ondelete="CASCADE", onupdate="CASCADE"), primary_key=True, nullable=False)

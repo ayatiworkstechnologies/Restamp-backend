@@ -203,6 +203,7 @@ class CapabilitiesOut(BaseModel):
     active_mode: str | None
     allowed_modes: list[str]
     available_roles: list[str] = Field(default_factory=list)
+    switchable_roles: list[str] = Field(default_factory=list)
 
 
 class PosterTypeConvertIn(BaseModel):

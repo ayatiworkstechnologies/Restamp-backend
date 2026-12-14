@@ -711,8 +711,8 @@ def _activate(
     PIN codes are preserved untouched, while any already-active chosen PIN is
     refused with HTTP 409.
     """
-    # Dealer XOR Owner: refuse (409) before any write when the account is an
-    # Owner; otherwise record BROKER as the poster type.
+    # Record BROKER in user_roles (and poster_type if unset); Owner and Dealer
+    # capabilities may coexist on the same account.
     capabilities.claim_poster_type(db, user_id, "BROKER")
     eff_days = int(duration_days if duration_days is not None else plan.duration_days)
     end = now + timedelta(days=eff_days)
