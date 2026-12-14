@@ -85,6 +85,7 @@ _FAILURE_STATUSES = frozenset({
     "auto-cancelled", "auto-reversed", "refunded", "system refund", "chargeback",
 })
 _PENDING_STATUSES = frozenset({"pending", "awaited", "initiated"})
+_EXPLICIT_CANCEL_CALLBACK_STATUSES = frozenset({"aborted", "cancelled", "canceled"})
 # Post-success reversals: never downgrade a SUCCESS payment automatically, but
 # make them visible for manual reconciliation.
 _REVERSAL_STATUSES = frozenset({"refunded", "chargeback", "auto-reversed", "system refund"})
@@ -875,9 +876,16 @@ async def _maybe_auto_confirm(payment: Payment, was_success: bool) -> None:
     await confirm_order(payment.provider_order_id, payment.provider_payment_id, int(payment.amount_paise))
 
 
-async def _check_and_apply(db: Session, row: Payment) -> tuple[Payment, str]:
+async def _check_and_apply(
+    db: Session,
+    row: Payment,
+    *,
+    browser_parsed: dict | None = None,
+) -> tuple[Payment, str]:
     """Mandatory S2S check, then apply it: success -> activate, failure ->
-    INITIATED becomes FAILED, pending -> unchanged.
+    INITIATED becomes FAILED, pending -> unchanged unless S2S has no record
+    and a validly decrypted cancellation callback explicitly confirms Aborted
+    or Cancelled.
 
     Runs inside a SAVEPOINT so that any error (gateway down, amount/currency
     mismatch, activation conflict) rolls back every write and leaves the
@@ -892,13 +900,23 @@ async def _check_and_apply(db: Session, row: Payment) -> tuple[Payment, str]:
         if norm in _SUCCESS_STATUSES:
             tracking_id, _amt, _ = _validate_success_fields(row, s2s)
             _confirm_and_activate(db, row, tracking_id, _trusted_metadata(row))
+            _record_gateway_status(row, order_status, via="s2s")
             db.flush()
             outcome = "success"
         elif norm in _FAILURE_STATUSES:
-            row = _handle_failure_status(db, row, order_status)
+            row = _handle_failure_status(db, row, order_status, via="s2s")
             outcome = "failed"
         elif norm in _PENDING_STATUSES:
-            outcome = "pending"
+            cancel_status = (
+                _validate_cancellation_callback(row, browser_parsed)
+                if s2s.get("no_record")
+                else None
+            )
+            if cancel_status:
+                row = _handle_failure_status(db, row, cancel_status, via="cancel_callback")
+                outcome = "failed"
+            else:
+                outcome = "pending"
         else:
             log.warning(
                 "CCAvenue returned an unrecognised order status (payment_id=%s, order_id=%s)",
@@ -1058,13 +1076,116 @@ def _confirm_and_activate(
     return result
 
 
-def _handle_failure_status(db: Session, payment: Payment, raw_status: str) -> Payment:
-    """Apply a failure-class S2S status: INITIATED -> FAILED only.
+def _map_gateway_status(raw_status: object, *, fallback: str = "INITIATED", no_record: bool = False) -> str:
+    norm = _norm_status(raw_status)
+    if norm in _SUCCESS_STATUSES:
+        return "SUCCESS"
+    if norm == "aborted":
+        return "ABORTED"
+    if norm in {"cancelled", "canceled", "auto-cancelled"}:
+        return "CANCELLED"
+    if norm in _FAILURE_STATUSES:
+        return "FAILED"
+    if no_record:
+        return "INITIATED"
+    if norm == "pending":
+        return "PENDING"
+    if norm == "awaited":
+        return "AWAITED"
+    if norm == "initiated":
+        return "INITIATED"
+    return fallback
+
+
+def _record_gateway_status(payment: Payment, raw_order_status: str, *, via: str | None = None) -> None:
+    meta = dict(payment.checkout_metadata) if isinstance(payment.checkout_metadata, dict) else {}
+    cleaned = str(raw_order_status or "").strip()[:64]
+    meta["gateway_order_status"] = cleaned
+    meta["gateway_status"] = _map_gateway_status(cleaned, fallback=payment.status or "INITIATED")
+    if via:
+        meta["terminal_source"] = via
+    payment.checkout_metadata = meta
+
+
+def _validate_cancellation_callback(row: Payment, parsed: dict | None) -> str | None:
+    """Validate explicit cancellation evidence from a decrypted CCAvenue response.
+
+    Requires:
+    - decrypted callback dict (from Working Key decryption, never plain orderNo),
+    - exact order_id match against the Payment row,
+    - matching merchant_id when supplied in the payload,
+    - valid row metadata user ownership (and user_id match if supplied),
+    - exact amount and currency match against the initiated Payment row,
+    - explicit Aborted / Cancelled / Canceled gateway order_status.
+    """
+    if not isinstance(parsed, dict) or not parsed:
+        return None
+    try:
+        _trusted_metadata(row)
+    except HTTPException:
+        return None
+
+    cb_order_id = str(parsed.get("order_id") or parsed.get("order_no") or "").strip()
+    if not cb_order_id or cb_order_id != (row.provider_order_id or "").strip():
+        return None
+
+    cb_merchant = str(parsed.get("merchant_id") or "").strip()
+    expected_merchant = _clean_setting(settings.CCAVENUE_MERCHANT_ID)
+    if cb_merchant and cb_merchant != expected_merchant:
+        log.warning(
+            "CCAvenue cancellation callback merchant mismatch (payment_id=%s, order_id=%s)",
+            row.id,
+            row.provider_order_id,
+        )
+        return None
+
+    cb_user_id = parsed.get("user_id")
+    if cb_user_id is not None and str(cb_user_id).strip() != str(row.user_id):
+        return None
+
+    cb_amount_paise = _parse_amount_paise(parsed.get("amount") or parsed.get("order_amt"))
+    if cb_amount_paise is None or cb_amount_paise != int(row.amount_paise):
+        log.warning(
+            "CCAvenue cancellation callback amount mismatch (payment_id=%s, order_id=%s)",
+            row.id,
+            row.provider_order_id,
+        )
+        return None
+
+    cb_currency = str(
+        parsed.get("currency")
+        or parsed.get("order_curr")
+        or parsed.get("order_currncy")
+        or parsed.get("order_currency")
+        or ""
+    ).strip().upper()
+    if cb_currency != (row.currency or "INR").upper():
+        log.warning(
+            "CCAvenue cancellation callback currency mismatch (payment_id=%s, order_id=%s)",
+            row.id,
+            row.provider_order_id,
+        )
+        return None
+
+    cb_status = str(parsed.get("order_status") or "").strip()
+    if _norm_status(cb_status) not in _EXPLICIT_CANCEL_CALLBACK_STATUSES:
+        return None
+    return cb_status
+
+
+def _handle_failure_status(
+    db: Session,
+    payment: Payment,
+    raw_status: str,
+    *,
+    via: str | None = None,
+) -> Payment:
+    """Apply a failure-class status: INITIATED -> FAILED only.
 
     A reversal (refund/chargeback) reported for an already-SUCCESS payment is
     logged for manual reconciliation and changes nothing.
     """
-    locked = _mark_failed_if_initiated(db, payment)
+    locked = _mark_failed_if_initiated(db, payment, raw_status=raw_status, via=via)
     if locked.status == "SUCCESS" and _norm_status(raw_status) in _REVERSAL_STATUSES:
         log.warning(
             "CCAvenue reports a reversal for a SUCCESS payment; no state change "
@@ -1075,12 +1196,20 @@ def _handle_failure_status(db: Session, payment: Payment, raw_status: str) -> Pa
     return locked
 
 
-def _mark_failed_if_initiated(db: Session, payment: Payment) -> Payment:
+def _mark_failed_if_initiated(
+    db: Session,
+    payment: Payment,
+    *,
+    raw_status: str | None = None,
+    via: str | None = None,
+) -> Payment:
     locked = db.query(Payment).filter(Payment.id == payment.id).with_for_update().first()
     if locked is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     if locked.status == "INITIATED":
         locked.status = "FAILED"
+        if raw_status:
+            _record_gateway_status(locked, raw_status, via=via)
         db.flush()
     return locked
 
@@ -1130,13 +1259,14 @@ async def verify(db: Session, user_id: int, enc_resp: str) -> dict:
         notes = _trusted_metadata(row)
         was_success = row.status == "SUCCESS"
         result = _confirm_and_activate(db, row, tracking_id, notes)
+        _record_gateway_status(row, order_status, via="s2s")
         db.flush()
         db.refresh(row)
         await _maybe_auto_confirm(row, was_success)
         return result
 
     if _norm_status(order_status) in _FAILURE_STATUSES:
-        locked = _handle_failure_status(db, row, order_status)
+        locked = _handle_failure_status(db, row, order_status, via="s2s")
         return {
             "payment_id": locked.id,
             "status": locked.status,
@@ -1146,6 +1276,16 @@ async def verify(db: Session, user_id: int, enc_resp: str) -> dict:
         }
 
     if _norm_status(order_status) in _PENDING_STATUSES:
+        cancel_status = _validate_cancellation_callback(row, parsed) if s2s.get("no_record") else None
+        if cancel_status:
+            locked = _handle_failure_status(db, row, cancel_status, via="verify_callback")
+            return {
+                "payment_id": locked.id,
+                "status": locked.status,
+                "activated": False,
+                "transaction_id": locked.provider_payment_id,
+                "amount_paise": locked.amount_paise,
+            }
         return {
             "payment_id": row.id,
             "status": row.status,
@@ -1207,19 +1347,17 @@ def _decrypt_callback_payload(body: bytes, content_type: str | None) -> dict:
     return _parse_kv_payload(decrypted)
 
 
-def _callback_order_id(body: bytes, content_type: str | None) -> str:
-    """Order id for a browser return: from the decrypted ``encResp`` when it
-    decrypts, otherwise from CCAvenue's plain ``orderNo`` form field.
+def _extract_browser_return(body: bytes, content_type: str | None) -> tuple[str, dict | None]:
+    """Identify the order for a browser return and preserve decrypted callback data if valid.
 
-    ``orderNo`` is only an identifier: the outcome always comes from the S2S
-    check, and the opaque ``ref`` returned is bound to the payment's owner, so
-    a forged ``orderNo`` can neither change state nor reveal anything.
+    ``orderNo`` plain fallback returns ``(order_no, None)`` so forged or unreadable
+    requests can never serve as cancellation evidence.
     """
     try:
         parsed = _decrypt_callback_payload(body, content_type)
         order_id = str(parsed.get("order_id") or parsed.get("order_no") or "").strip()
         if order_id:
-            return order_id
+            return order_id, parsed
     except HTTPException:
         pass
     media_type = (content_type or "").split(";", 1)[0].strip().lower()
@@ -1231,8 +1369,13 @@ def _callback_order_id(body: bytes, content_type: str | None) -> str:
         order_no = str(form.get("orderNo") or "").strip()
         if order_no and len(order_no) <= 64:
             log.info("CCAvenue browser return identified by orderNo (encResp unusable)")
-            return order_no
+            return order_no, None
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
+
+
+def _callback_order_id(body: bytes, content_type: str | None) -> str:
+    order_id, _parsed = _extract_browser_return(body, content_type)
+    return order_id
 
 
 def callback_fallback_redirect(outcome: str = "error") -> str | None:
@@ -1274,7 +1417,7 @@ async def handle_browser_callback(
     FAILED from the browser payload alone.
     """
     _require_gateway_ready()
-    order_id = _callback_order_id(body, content_type)
+    order_id, browser_parsed = _extract_browser_return(body, content_type)
 
     row = (
         db.query(Payment)
@@ -1292,7 +1435,7 @@ async def handle_browser_callback(
         )
     else:
         try:
-            row, outcome = await _check_and_apply(db, row)
+            row, outcome = await _check_and_apply(db, row, browser_parsed=browser_parsed)
         except HTTPException as exc:
             db.refresh(row)
             log.warning(
@@ -1366,6 +1509,8 @@ async def get_payment_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
     activated = False
+    live_gateway_status: str | None = None
+    live_order_status: str | None = None
     if row.status == "INITIATED" and not demo_payment_enabled() and configured():
         s2s = await fetch_order_status(row.provider_order_id)
         order_status, _tracking_id, _amount_paise, _currency = _extract_s2s_fields(s2s)
@@ -1373,18 +1518,42 @@ async def get_payment_status(
             tracking_id, _amt, _ = _validate_success_fields(row, s2s)
             was_success = row.status == "SUCCESS"
             res = _confirm_and_activate(db, row, tracking_id, _trusted_metadata(row))
+            _record_gateway_status(row, order_status, via="s2s")
             activated = bool(res.get("activated"))
             db.flush()
             db.refresh(row)
             await _maybe_auto_confirm(row, was_success)
         elif _norm_status(order_status) in _FAILURE_STATUSES:
-            row = _handle_failure_status(db, row, order_status)
+            row = _handle_failure_status(db, row, order_status, via="s2s")
+        elif _norm_status(order_status) in _PENDING_STATUSES:
+            is_no_record = bool(s2s.get("no_record"))
+            live_gateway_status = _map_gateway_status(
+                order_status, fallback="INITIATED", no_record=is_no_record
+            )
+            live_order_status = "Initiated" if is_no_record else (order_status or "Pending")
+
+    meta = row.checkout_metadata if isinstance(row.checkout_metadata, dict) else {}
+    if row.status == "SUCCESS":
+        resolved_gateway_status = "SUCCESS"
+        resolved_order_status = str(meta.get("gateway_order_status") or "Success")
+    elif row.status == "FAILED":
+        stored_gw = str(meta.get("gateway_status") or "").strip().upper()
+        stored_ord = str(meta.get("gateway_order_status") or "").strip()
+        resolved_gateway_status = (
+            stored_gw if stored_gw in {"FAILED", "CANCELLED", "ABORTED"} else "FAILED"
+        )
+        resolved_order_status = stored_ord or resolved_gateway_status.title()
+    else:
+        resolved_gateway_status = live_gateway_status or "INITIATED"
+        resolved_order_status = live_order_status or "Initiated"
 
     plan_row = db.get(Plan, row.plan_id) if row.plan_id else None
     return {
         "payment_id": row.id,
         "order_id": row.provider_order_id,
         "status": row.status,
+        "gateway_status": resolved_gateway_status,
+        "order_status": resolved_order_status,
         "activated": activated or (row.status == "SUCCESS"),
         "transaction_id": row.provider_payment_id,
         "amount_paise": row.amount_paise,
@@ -1501,12 +1670,13 @@ async def handle_webhook(
             notes = _trusted_metadata(row)
             was_success = row.status == "SUCCESS"
             _confirm_and_activate(db, row, valid_tracking_id, notes)
+            _record_gateway_status(row, order_status, via="webhook_s2s")
             event.processing_status = "COMPLETED"
             db.flush()
             db.refresh(row)
             await _maybe_auto_confirm(row, was_success)
         elif _norm_status(order_status) in _FAILURE_STATUSES:
-            _handle_failure_status(db, row, order_status)
+            _handle_failure_status(db, row, order_status, via="webhook_s2s")
             event.processing_status = "COMPLETED"
         else:
             event.processing_status = "COMPLETED"

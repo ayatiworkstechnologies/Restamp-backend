@@ -2454,6 +2454,8 @@ class CCAvenueStatusOut(BaseModel):
     payment_id: int
     order_id: str
     status: Literal["INITIATED", "SUCCESS", "FAILED"]
+    gateway_status: str | None = None
+    order_status: str | None = None
     activated: bool
     transaction_id: str | None = None
     amount_paise: int
