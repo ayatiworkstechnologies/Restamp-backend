@@ -110,32 +110,36 @@ async def payment_webhook(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/history", response_model=schemas.PaymentHistoryOut)
 def payment_history(
+    role: str | None = Query(default=None),
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
-    """The caller's own payments, newest first (real and simulated records)."""
-    return {"items": payments_svc.history(db, user_id)}
+    """The caller's own payments, newest first. Optional `role` filters strictly
+    to paid records reliably belonging to BUYER, OWNER, or BROKER."""
+    return {"items": payments_svc.history(db, user_id, role=role)}
 
 
 @router.get("/{payment_id}/invoice", response_model=schemas.PaymentInvoiceOut)
 def payment_invoice(
     payment_id: int,
+    role: str | None = Query(default=None),
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
     """Invoice details for one of the caller's SUCCESS payments. 409 until
-    the payment succeeded; other users' payments return 404."""
-    return payments_svc.invoice(db, user_id, payment_id)
+    the payment succeeded; other users' or mismatched-role payments return 404."""
+    return payments_svc.invoice(db, user_id, payment_id, role=role)
 
 
 @router.get("/{payment_id}/invoice/download")
 def payment_invoice_download(
     payment_id: int,
+    role: str | None = Query(default=None),
     db: Session = Depends(get_db),
     user_id: int = Depends(_active_user),
 ):
     """Download immutable PDF invoice for one of the caller's SUCCESS payments."""
-    filename, pdf_bytes = invoices_svc.render_user_payment_invoice_pdf(db, user_id, payment_id)
+    filename, pdf_bytes = invoices_svc.render_user_payment_invoice_pdf(db, user_id, payment_id, role=role)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

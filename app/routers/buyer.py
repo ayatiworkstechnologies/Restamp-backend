@@ -61,13 +61,41 @@ PropType = Literal[
     "HOUSE",
     "HOME",
     "HOME_VILLA",
+    "BUILDER_FLOOR",
+    "STUDIO_APARTMENT",
     "COMMERCIAL",
     "PLOT",
+    "LAND",
     "AGRICULTURAL_LAND",
 ]
 ConstructionStatus = Literal["READY_TO_MOVE", "UNDER_CONSTRUCTION", "NEW_LAUNCH"]
 FurnishingType = Literal["FURNISHED", "SEMI_FURNISHED", "UNFURNISHED"]
 Sort = Literal["relevance", "price_asc", "price_desc", "area_asc", "area_desc"]
+
+
+@router.get("/search/suggestions", response_model=schemas.SearchSuggestionsResponse)
+def search_autocomplete_suggestions(
+    request: Request,
+    q: str = Query(min_length=1, max_length=120),
+    deal: Deal | None = Query(default=None),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=10, ge=1, le=20),
+    db: Session = Depends(get_db),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """Live pan-India search autocomplete for property types, BHK, amenities, locations, and listings."""
+    rl_svc.search_suggest_limit(db, request, user_id=user_id)
+    return {
+        "suggestions": listing_svc.search_suggestions(
+            db,
+            q,
+            deal=deal,
+            state=state,
+            district=district,
+            limit=limit,
+        )
+    }
 
 
 @router.get("/listings", response_model=schemas.ListingsResponse)
@@ -88,6 +116,10 @@ def list_listings(
     construction_status: ConstructionStatus | None = Query(default=None),
     furnishing: FurnishingType | None = Query(default=None),
     sort: Sort = Query(default="relevance"),
+    near_lat: float | None = Query(default=None, ge=-90, le=90),
+    near_lng: float | None = Query(default=None, ge=-180, le=180),
+    radius_km: float | None = Query(default=None, gt=0, le=5000),
+    expand_radius: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     count_only: bool = Query(default=False),
@@ -98,11 +130,12 @@ def list_listings(
     and `contact_access_reason` annotated per card."""
     if min_price_paise is not None and max_price_paise is not None and min_price_paise > max_price_paise:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
-    cards, total = listing_svc.search_listings(
-        db,
-        page=page,
-        page_size=0 if count_only else page_size,
-        postcode_ids=None,
+    if (near_lat is None) != (near_lng is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Both near_lat and near_lng are required for nearby recommendations.",
+        )
+    filter_kwargs = dict(
         deal=deal,
         property_type=property_type,
         state=state,
@@ -117,8 +150,28 @@ def list_listings(
         query=q,
         construction_status=construction_status,
         furnishing=furnishing,
-        sort=sort,
     )
+    if near_lat is not None and near_lng is not None:
+        cards, total = listing_svc.search_nearby_recommendations(
+            db,
+            near_lat=near_lat,
+            near_lng=near_lng,
+            page=page,
+            page_size=0 if count_only else page_size,
+            radius_km=radius_km,
+            expand_radius=expand_radius,
+            postcode_ids=None,
+            **filter_kwargs,
+        )
+    else:
+        cards, total = listing_svc.search_listings(
+            db,
+            page=page,
+            page_size=0 if count_only else page_size,
+            postcode_ids=None,
+            sort=sort,
+            **filter_kwargs,
+        )
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
     items = listing_svc.attach_media_metadata(db, cards)
@@ -204,11 +257,12 @@ def reveal_listing_contact(
     # The owner's public-safe name (same rule as the public listing detail:
     # never phone-based) so the contact sheet names the real owner.
     owner_name = listing_svc._safe_owner_name(db, owner_id)
+    posted_as = contact_svc.listing_posted_as(db, listing_id)
     if owner_id == buyer_id:
         # Owner (switched to buyer mode) viewing their OWN listing: it's their
         # own number — no lead, no audit, no quota (create_enquiry would 422).
-        return schemas.ListingContactRevealOut(phone=owner_phone, owner_name=owner_name, own_listing=True,
-                                               unlock_status="OWN_LISTING")
+        return schemas.ListingContactRevealOut(phone=owner_phone, owner_name=owner_name, posted_as=posted_as,
+                                               own_listing=True, unlock_status="OWN_LISTING")
     if role == "BROKER":
         # Dealer (agent mode) inside its purchased areas (gate above): the
         # SEPARATE Dealer locality entitlement. No buyer unlock is created and
@@ -229,7 +283,7 @@ def reveal_listing_contact(
     enquiry_svc.create_enquiry(db, buyer_id, listing_id, None, source_role=role or "BUYER")
     db.commit()
     return schemas.ListingContactRevealOut(
-        phone=phone, owner_name=owner_name, unlock_status=entitlement["unlock_status"],
+        phone=phone, owner_name=owner_name, posted_as=posted_as, unlock_status=entitlement["unlock_status"],
         free_unlocks_remaining=entitlement.get("free_unlocks_remaining"),
         credit_balance=entitlement.get("credit_balance"),
     )

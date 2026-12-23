@@ -262,6 +262,12 @@ def update_allowances(
                 free_buyer_plan.lead_limit = new_val
                 free_buyer_plan.updated_at = now
                 free_buyer_plan.updated_by_user_id = admin_id
+        elif role == "OWNER":
+            free_owner_plan = db.query(Plan).filter(Plan.code == "RESTAMP_OWNER_FREE").first()
+            if free_owner_plan is not None:
+                free_owner_plan.listing_limit = new_val
+                free_owner_plan.updated_at = now
+                free_owner_plan.updated_by_user_id = admin_id
         stats = _stats_for_role(db, role, new_val)
         db.add(
             AuditLog(

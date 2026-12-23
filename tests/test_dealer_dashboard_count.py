@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
+from app.services import location_master as lm
 from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
     _by_pin,
     _seed_listing,
@@ -13,9 +14,37 @@ from tests.test_agent_pin_crud_and_pricing import (  # noqa: F401
 from tests.test_dealer_pin_area_properties import _purchase_pins
 
 
+def _ensure_master(c, session, tmp_path=None, monkeypatch=None) -> dict:
+    if tmp_path is not None and monkeypatch is not None:
+        monkeypatch.setenv(
+            "RESTAMP_LOCATION_MASTER_PATH",
+            str(tmp_path / "master" / "agent_location_master.xlsx"),
+        )
+    pins = _by_pin(c)
+    if not pins:
+        for tbl in (
+            "location_publish_log",
+            "agent_location_groups",
+            "location_master_records",
+            "location_master_state",
+        ):
+            session.execute(text(f"DELETE FROM {tbl}"))
+        session.flush()
+        lm.seed(session)
+        pins = _by_pin(c)
+    return pins
+
+
 def _ensure_postcode_for_pins(session, *pincodes: str) -> dict[str, int]:
     """Ensure each PIN has a linked Postcode row in this rolled-back test session."""
-    village_id = int(session.execute(text("SELECT id FROM villages LIMIT 1")).scalar())
+    village_id = session.execute(text("SELECT id FROM villages LIMIT 1")).scalar()
+    if village_id is None:
+        from app.services.localities import _create_locality
+
+        loc = _create_locality(session, "Dashboard Base Locality", "Chennai")
+        village_id = int(loc.village_id)
+    else:
+        village_id = int(village_id)
     out: dict[str, int] = {}
     for pin in pincodes:
         pc_id = session.execute(text("SELECT id FROM postcodes WHERE pincode = :p LIMIT 1"), {"p": pin}).scalar()
@@ -62,10 +91,10 @@ def _seed_variant_listing(
 
 
 def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
-    client, monkeypatch
+    client, tmp_path, monkeypatch
 ):
     c, session = client
-    pins = _by_pin(c)
+    pins = _ensure_master(c, session, tmp_path, monkeypatch)
     six_pins = ("600016", "600018", "600029", "600082", "600087", "600088")
     for p in (*six_pins, "600020"):
         assert p in pins, f"Missing seeded group for {p}"
@@ -231,9 +260,9 @@ def test_dealer_dashboard_available_properties_count_six_pins_and_exclusions(
     assert c.get("/broker/dashboard", headers=d_h).json()["available_property_count"] == base_eligible - base_600088 - base_600016 - base_600018 + 3
 
 
-def test_dealer_dashboard_isolation_and_role_enforcement(client, monkeypatch):
+def test_dealer_dashboard_isolation_and_role_enforcement(client, tmp_path, monkeypatch):
     c, session = client
-    pins = _by_pin(c)
+    pins = _ensure_master(c, session, tmp_path, monkeypatch)
     pc = _ensure_postcode_for_pins(session, "600018", "600020")
     base_18 = int(
         session.execute(

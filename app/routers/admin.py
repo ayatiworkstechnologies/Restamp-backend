@@ -86,6 +86,7 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 VerificationStatus = Literal["PENDING", "VERIFIED", "REJECTED"]
 ListingStatus = Literal["AVAILABLE", "SOLD", "RENTED", "LEASED", "CLOSED", "EXPIRED"]
 PropType = Literal["APARTMENT", "VILLA", "HOUSE", "COMMERCIAL", "PLOT", "AGRICULTURAL_LAND"]
+PostedAs = Literal["OWNER", "MEDIATOR"]
 UserRole = Literal["BUYER", "OWNER", "BROKER"]
 AccountStatus = Literal["active", "suspended", "closed"]
 EnquiryStatus = Literal["NEW", "CONTACTED", "CLOSED"]
@@ -159,6 +160,7 @@ def admin_list_listings(
     verification_status: VerificationStatus | None = Query(default=None),
     listing_status: ListingStatus | None = Query(default=None),
     property_type: PropType | None = Query(default=None),
+    posted_as: PostedAs | None = Query(default=None),
     owner_user_id: int | None = Query(default=None, ge=1),
     q: str | None = Query(default=None, max_length=255),
     include_removed: bool = Query(default=False),
@@ -168,7 +170,7 @@ def admin_list_listings(
 ):
     items, total = admin_svc.list_listings(
         db, page, page_size, verification_status=verification_status, listing_status=listing_status,
-        property_type=property_type, owner_user_id=owner_user_id, q=q,
+        property_type=property_type, posted_as=posted_as, owner_user_id=owner_user_id, q=q,
         include_removed=include_removed, sort=sort,
     )
     return schemas.AdminListingsResponse(items=items, page=page, page_size=page_size, total=total)

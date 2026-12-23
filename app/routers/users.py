@@ -17,7 +17,7 @@ from ..security import (
     get_session_amr,
     is_fixed_otp_session,
 )
-from ..services import capabilities, users_roles
+from ..services import capabilities, user_locations as user_locations_svc, users_roles
 
 router = APIRouter(tags=["users"])
 
@@ -108,6 +108,31 @@ def mark_first_login_complete(
 def my_capabilities(db: Session = Depends(get_db), user=Depends(get_current_user)):
     """What this account may do, as the backend enforces it (read-only)."""
     return capabilities.capabilities(db, user.id)
+
+
+@router.get("/users/me/location", response_model=schemas.UserLocationOut | None)
+def get_my_location(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Return the authenticated user's saved location (personalization only), or null."""
+    return user_locations_svc.get_user_location(db, user.id)
+
+
+@router.put("/users/me/location", response_model=schemas.UserLocationOut)
+def save_my_location(
+    body: schemas.UserLocationIn,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Save or update the authenticated user's current/preferred location."""
+    out = user_locations_svc.upsert_user_location(db, user.id, body)
+    db.commit()
+    return out
+
+
+@router.delete("/users/me/location", status_code=status.HTTP_204_NO_CONTENT)
+def delete_my_location(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Remove the authenticated user's saved location."""
+    user_locations_svc.delete_user_location(db, user.id)
+    db.commit()
 
 
 @router.get("/users/me/history")

@@ -236,8 +236,27 @@ def test_dealer_cannot_post_without_owner_plan_and_can_post_after_adding_owner_p
     assert _post(c, h).status_code == 403
 
 
+def _ensure_trial_plan(session) -> None:
+    from app.models import Plan
+
+    if session.query(Plan).filter(Plan.code == "RESTAMP_AGENT_TRIAL").first() is None:
+        session.add(
+            Plan(
+                code="RESTAMP_AGENT_TRIAL",
+                name="Dealer Free Trial",
+                role="BROKER",
+                price_paise=0,
+                duration_days=None,
+                status="ACTIVE",
+                location_limit=1,
+            )
+        )
+        session.flush()
+
+
 def test_dealer_trial_never_authorizes_posting(client):
     c, session = client
+    _ensure_trial_plan(session)
     ah, _ = _admin(c, session)
     h, uid = _register(c, "DEALER")
     # The real trial plan row, assigned by an admin (no payment).
@@ -349,6 +368,7 @@ def test_conversion_dealer_to_owner_disables_locality_access(client):
 
 def test_conversion_refused_during_trial(client):
     c, session = client
+    _ensure_trial_plan(session)
     ah, _ = _admin(c, session)
     _h, uid = _register(c, "DEALER")
     assert _assign(c, ah, uid, "RESTAMP_AGENT_TRIAL").status_code == 200

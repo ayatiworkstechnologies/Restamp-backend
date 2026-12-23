@@ -207,3 +207,31 @@ def test_validation_error_summary_never_leaks_values():
         assert "12345" not in summary
     else:
         pytest.fail("Expected ValidationError")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "OWNER"),
+        ("OWNER", "OWNER"),
+        (" owner ", "OWNER"),
+        ("MEDIATOR", "MEDIATOR"),
+        ("mediator", "MEDIATOR"),
+    ],
+)
+def test_posted_as_create_normalization(raw, expected):
+    obj = OwnerListingCreate(**_valid_create(posted_as=raw))
+    assert obj.posted_as == expected
+
+
+@pytest.mark.parametrize("bad", ["", "BROKER", "AGENT", "DEALER", "OTHER"])
+def test_posted_as_invalid_rejected(bad):
+    with pytest.raises(ValidationError):
+        OwnerListingCreate(**_valid_create(posted_as=bad))
+
+
+def test_posted_as_patch_null_rejected():
+    with pytest.raises(ValidationError):
+        OwnerListingUpdate(posted_as=None)
+    patch = OwnerListingUpdate(posted_as="MEDIATOR")
+    assert patch.model_dump(exclude_unset=True) == {"posted_as": "MEDIATOR"}

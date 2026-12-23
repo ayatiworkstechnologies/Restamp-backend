@@ -654,64 +654,95 @@ def _int_or_none(value) -> int | None:
         return None
 
 
-def history(db: Session, user_id: int) -> list[dict]:
-    """The caller's own payments, newest first (real flow + simulated
-    purchases alike; both are real records of what the account paid)."""
+def history(db: Session, user_id: int, *, role: str | None = None) -> list[dict]:
+    """The caller's own payments, newest first.
+
+    When `role` (BUYER | OWNER | BROKER) is specified, returns strictly paid
+    payments reliably associated with that role (never guessing unknown history).
+    """
+    from ..models import Invoice
+    from . import invoices as invoices_svc
+
+    norm_role = invoices_svc.normalize_role_filter(role)
     rows = (
-        db.query(Payment, Plan.code, Plan.name)
+        db.query(Payment, Plan, Invoice.id, Invoice.invoice_number)
         .outerjoin(Plan, Plan.id == Payment.plan_id)
+        .outerjoin(Invoice, Invoice.payment_id == Payment.id)
         .filter(Payment.user_id == user_id)
         .order_by(Payment.id.desc())
-        .limit(50)
+        .limit(200 if norm_role is not None else 50)
         .all()
     )
 
     def _dt(value):
         return value.replace(tzinfo=timezone.utc) if value is not None else None
 
-    return [
-        {
-            "payment_id": p.id,
-            "provider": p.provider,
-            "status": p.status,
-            "amount_paise": p.amount_paise,
-            "currency": p.currency,
-            "plan_code": code,
-            "plan_name": name,
-            "provider_payment_id": p.provider_payment_id,
-            "provider_order_id": p.provider_order_id,
-            "created_at": _dt(p.created_at),
-            "paid_at": _dt(p.paid_at),
-        }
-        for p, code, name in rows
-    ]
+    items: list[dict] = []
+    for p, plan, inv_id, inv_number in rows:
+        plan_role = invoices_svc.resolve_payment_role(p, plan)
+        paid = p.provider not in sub_svc.UNPAID_PROVIDERS
+        if norm_role is not None and (plan_role != norm_role or not paid):
+            continue
+        items.append(
+            {
+                "payment_id": p.id,
+                "provider": p.provider,
+                "status": p.status,
+                "amount_paise": p.amount_paise,
+                "currency": p.currency,
+                "plan_code": plan.code if plan else None,
+                "plan_name": plan.name if plan else None,
+                "plan_role": plan_role,
+                "paid": paid,
+                "invoice_id": int(inv_id) if inv_id is not None else None,
+                "invoice_number": str(inv_number) if inv_number else None,
+                "provider_payment_id": p.provider_payment_id,
+                "provider_order_id": p.provider_order_id,
+                "created_at": _dt(p.created_at),
+                "paid_at": _dt(p.paid_at),
+            }
+        )
+        if len(items) >= 50:
+            break
+    return items
 
 
-def invoice(db: Session, user_id: int, payment_id: int) -> dict:
+def invoice(db: Session, user_id: int, payment_id: int, *, role: str | None = None) -> dict:
     """Invoice details for ONE SUCCESS payment. Backed by the immutable invoices
-    snapshot — updating the template later never changes historical invoices."""
+    snapshot — updating the template later never changes historical invoices.
+    When `role` is provided, rejects cross-role access with 404."""
+    from . import invoices as invoices_svc
+
     row = db.get(Payment, int(payment_id))
     if row is None or row.user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    plan = db.get(Plan, int(row.plan_id)) if row.plan_id else None
+    resolved_role = invoices_svc.resolve_payment_role(row, plan)
+    norm_role = invoices_svc.normalize_role_filter(role)
+    if norm_role is not None and resolved_role != norm_role:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     if row.provider in sub_svc.UNPAID_PROVIDERS or row.status != "SUCCESS":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An invoice is available once the payment has succeeded.",
         )
-    from . import invoices as invoices_svc
 
     inv = invoices_svc.ensure_invoice_for_payment(db, row)
     if inv is not None:
         tpl_snap = inv.template_snapshot if isinstance(inv.template_snapshot, dict) else {}
         payload_snap = inv.snapshot_payload if isinstance(inv.snapshot_payload, dict) else {}
         note = str(payload_snap.get("note") or "This invoice reflects a payment verified by the payment provider.")
+        inv_role = str(payload_snap.get("plan_role") or resolved_role or "") or None
         return {
             "id": int(inv.id),
             "invoice_number": inv.invoice_number,
             "issued_at": inv.issued_at.replace(tzinfo=timezone.utc) if inv.issued_at.tzinfo is None else inv.issued_at,
+            "plan_role": inv_role,
             "seller": {
                 "name": str(tpl_snap.get("brand_name") or "RESTAMP"),
                 "legal_name": tpl_snap.get("legal_name"),
+                "address": tpl_snap.get("address") or None,
+                "phone": tpl_snap.get("phone") or None,
                 "gstin": tpl_snap.get("gstin") or None,
                 "support": tpl_snap.get("email") or settings.EMAIL_SUPPORT or None,
             },
@@ -740,6 +771,9 @@ def invoice(db: Session, user_id: int, payment_id: int) -> dict:
             "is_gst_invoice": bool(inv.is_gst_invoice),
             "document_title": inv.document_title,
             "template_version": int(inv.template_version),
+            "template_snapshot": tpl_snap,
+            "subscription_period_start": payload_snap.get("period_start"),
+            "subscription_period_end": payload_snap.get("period_end"),
             "currency": inv.currency,
             "note": note,
         }

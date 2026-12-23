@@ -43,7 +43,7 @@ from sqlalchemy import func, literal_column
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..config import demo_payment_enabled, is_development, settings
+from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled, demo_payment_enabled, is_development, settings
 from ..models import Payment, PaymentWebhookEvent, Plan
 from . import agent_plans as agent_plan_svc
 from . import agent_pricing as agent_pricing_svc
@@ -438,6 +438,14 @@ async def create_checkout(
             validated_return_url = validate_return_url(candidate_return)
 
         if kind == "agent":
+            if not dealer_enabled():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "DEALER_UNAVAILABLE",
+                        "message": DEALER_UNAVAILABLE_MESSAGE,
+                    },
+                )
             log.info(
                 "dealer_checkout_started user_id=%s code=%s duration_days=%s group_count=%s",
                 user_id,
@@ -450,6 +458,14 @@ async def create_checkout(
         plan, plan_row, kind = payments_svc._plan_and_kind(
             db, kind, code, duration_days=duration_days
         )
+        if kind == "agent" and not dealer_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "DEALER_UNAVAILABLE",
+                    "message": DEALER_UNAVAILABLE_MESSAGE,
+                },
+            )
         if kind == "agent":
             log.info(
                 "dealer_pricing_resolved user_id=%s plan_code=%s plan_row_id=%s duration_days=%s",
@@ -1056,10 +1072,17 @@ def _confirm_and_activate(
         if granted_role is not None:
             users_roles.grant_role(db, locked.user_id, granted_role, source="PAYMENT")
             users_roles.set_current_role(db, locked.user_id, granted_role)
+    else:
+        granted_role = {
+            "owner": "OWNER",
+            "agent": "BROKER",
+            "buyer": "BUYER",
+            "credits": "BUYER",
+        }.get(kind)
 
     from . import invoices as invoices_svc
 
-    invoices_svc.ensure_invoice_for_payment(db, locked)
+    inv = invoices_svc.ensure_invoice_for_payment(db, locked)
     result["payment_id"] = locked.id
     result["status"] = locked.status
     if result.get("activated") and locked.activation_review_status != "PENDING":
@@ -1073,6 +1096,11 @@ def _confirm_and_activate(
             message=f"Your payment for RESTAMP {plan_row.name} was confirmed and your plan benefits are now active.",
             target_kind="ACCOUNT",
         )
+        if inv is not None:
+            try:
+                invoices_svc.queue_automatic_invoice_email(db, inv, role=granted_role)
+            except Exception:
+                pass
     return result
 
 

@@ -136,5 +136,5 @@ def test_list_and_detail_scoping(client):
     assert set(item.keys()) == {"id", "property_listing_id", "message", "status", "closing_reason", "created_at",
                                 "message_count", "last_message", "last_message_at", "messages", "listing"}
     assert item["messages"] is None  # full thread only on POST / GET detail
-    assert set(item["listing"].keys()) == {"title", "price_paise", "price_period", "price_display", "property_type", "locality", "city", "cover_image_url"}
+    assert set(item["listing"].keys()) == {"title", "price_paise", "price_period", "price_display", "property_type", "posted_as", "locality", "city", "cover_image_url"}
     assert "owner_user_id" not in str(item) and "phone" not in str(item).lower()

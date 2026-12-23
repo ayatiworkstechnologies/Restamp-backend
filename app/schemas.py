@@ -137,11 +137,59 @@ class TokenOut(BaseModel):
     dealer_payment_prompt_seen_at: datetime | None = None
 
 
+class EmailOTPVerifyOut(BaseModel):
+    """Response from POST /auth/email/otp/verify.
+
+    - Existing user: `requires_registration=False`, full `access_token` /
+      `refresh_token` / `user_id` session returned.
+    - New email: `requires_registration=True`, NO user row created, NO session
+      issued; returns short-lived single-use `registration_token` bound to DB.
+    """
+
+    requires_registration: bool = False
+    registration_token: str | None = None
+    registration_expires_in: int | None = None
+    verified_email: str | None = None
+    access_token: str | None = None
+    refresh_token: str | None = None
+    token_type: str = "bearer"
+    expires_in: int | None = None
+    user_id: int | None = None
+    role: str | None = None
+    profile_completed: bool = False
+    available_roles: list[str] = Field(default_factory=list)
+    pending_role: str | None = None
+    owner_payment_prompt_seen_at: datetime | None = None
+    dealer_payment_prompt_seen_at: datetime | None = None
+
+
+class CompleteEmailRegistrationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    registration_token: str = Field(min_length=16, max_length=2048)
+    display_name: str = Field(min_length=1, max_length=255)
+    phone: str = Field(min_length=10, max_length=20)
+    role: Literal["BUYER", "OWNER", "DEALER", "BROKER"] | None = None
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        cleaned = (v or "").strip().replace(" ", "")
+        if not re.fullmatch(INDIAN_MOBILE_PATTERN, cleaned):
+            raise ValueError("phone must be a valid Indian mobile number (+91 followed by 10 digits)")
+        return cleaned
+
+
+class CompleteEmailRegistrationOut(BaseModel):
+    token: TokenOut
+    user: "MeOut"
+
+
 class CompleteRegistrationIn(BaseModel):
     display_name: str = Field(min_length=1, max_length=255)
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=20)
-    role: Literal["BUYER", "OWNER", "DEALER", "BROKER"]
+    role: Literal["BUYER", "OWNER", "DEALER", "BROKER"] | None = None
 
     @field_validator("phone")
     @classmethod
@@ -238,6 +286,98 @@ class MeOut(BaseModel):
     pending_role: str | None = None
     owner_payment_prompt_seen_at: datetime | None = None
     dealer_payment_prompt_seen_at: datetime | None = None
+    saved_location: "UserLocationOut | None" = None
+
+
+class UserLocationIn(BaseModel):
+    """Authenticated user's saved current/preferred location (personalization only)."""
+
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    formatted_address: str | None = Field(default=None, max_length=500)
+    house_or_building: str | None = Field(default=None, max_length=150)
+    street: str | None = Field(default=None, max_length=255)
+    locality: str | None = Field(default=None, max_length=255)
+    sub_locality: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=150)
+    district: str | None = Field(default=None, max_length=150)
+    state: str | None = Field(default=None, max_length=100)
+    postal_code: str | None = Field(default=None, max_length=10)
+    country: str = Field(default="India", max_length=100)
+    location_source: Literal["GPS", "MANUAL"] = "MANUAL"
+    permission_status: Literal["GRANTED", "DENIED", "UNAVAILABLE", "SKIPPED", "UNKNOWN"] = "UNKNOWN"
+    is_verified: bool = False
+
+    @field_validator(
+        "formatted_address",
+        "house_or_building",
+        "street",
+        "locality",
+        "sub_locality",
+        "city",
+        "district",
+        "state",
+        "country",
+        mode="before",
+    )
+    @classmethod
+    def _clean_text(cls, v):
+        if v is None:
+            return None
+        s = " ".join(str(v).split()).strip()
+        return s or None
+
+    @field_validator("postal_code", mode="before")
+    @classmethod
+    def _clean_postal_code(cls, v):
+        if v is None:
+            return None
+        s = "".join(str(v).split()).strip()
+        return s or None
+
+    @model_validator(mode="after")
+    def _validate_location_payload(self):
+        if self.country is None:
+            self.country = "India"
+        has_lat = self.latitude is not None
+        has_lng = self.longitude is not None
+        if has_lat != has_lng:
+            raise ValueError("Both latitude and longitude must be provided together")
+        if self.postal_code and self.country.lower() == "india" and not is_valid_indian_pincode(self.postal_code):
+            raise ValueError(INDIAN_PINCODE_ERROR)
+        has_place = any(
+            getattr(self, field)
+            for field in ("formatted_address", "locality", "city", "district", "state", "postal_code")
+        )
+        if not has_place and not (has_lat and has_lng):
+            raise ValueError("Provide a valid location address, city/district/state, or coordinates")
+        return self
+
+
+class UserLocationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    user_id: int
+    latitude: float | None = None
+    longitude: float | None = None
+    formatted_address: str | None = None
+    house_or_building: str | None = None
+    street: str | None = None
+    locality: str | None = None
+    sub_locality: str | None = None
+    city: str | None = None
+    district: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    country: str = "India"
+    location_source: Literal["GPS", "MANUAL"] = "MANUAL"
+    permission_status: Literal["GRANTED", "DENIED", "UNAVAILABLE", "SKIPPED", "UNKNOWN"] = "UNKNOWN"
+    is_verified: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+MeOut.model_rebuild()
 
 
 class AdminGrant(BaseModel):
@@ -260,6 +400,8 @@ class ListingCard(BaseModel):
     transaction_type: str
     property_type: str
     property_subtype: str | None = None
+    property_type_label: str | None = None
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
     construction_status: str | None
     description: str | None
     area_value: int | None
@@ -277,6 +419,7 @@ class ListingCard(BaseModel):
     location_label: str
     cover_image_url: str | None
     photo_count: int = 0
+    distance_km: float | None = None
     contact_accessible: bool | None = None
     contact_access_reason: str | None = None
 
@@ -286,6 +429,27 @@ class ListingsResponse(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class SearchSuggestionItem(BaseModel):
+    kind: Literal["PROPERTY_TYPE", "BHK", "AMENITY", "LOCATION", "LISTING"]
+    label: str
+    subtitle: str | None = None
+    query: str
+    property_type: str | None = None
+    bedrooms: int | None = None
+    state: str | None = None
+    district: str | None = None
+    city: str | None = None
+    locality: str | None = None
+    pincode: str | None = None
+    listing_id: int | None = None
+    price_display: str | None = None
+    cover_image_url: str | None = None
+
+
+class SearchSuggestionsResponse(BaseModel):
+    suggestions: list[SearchSuggestionItem]
 
 
 class BrokerProfileOut(BaseModel):
@@ -376,12 +540,14 @@ class ContactRevealOut(BaseModel):
 
 
 class ListingContactRevealOut(ContactRevealOut):
-    """Buyer/agent reveal of a listing owner's number. Adds the owner's
-    public-safe display name (null when the owner has no safe saved name;
-    never phone-based) and whether the listing is the caller's own (an owner
+    """Buyer/agent reveal of a listing contact number. Adds the poster's
+    public-safe display name (null when the poster has no safe saved name;
+    never phone-based), the listing classification (OWNER/MEDIATOR), and
+    whether the listing is the caller's own (an owner
     in buyer mode: no lead, and calls/visits on it are not tracked)."""
 
     owner_name: str | None = None
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
     own_listing: bool = False
     # Phase 3 (additive): how this reveal was entitled. ALREADY_UNLOCKED |
     # UNLOCKED_FREE | UNLOCKED_CREDIT | UNLOCKED_PLAN (legacy buyer plan) |
@@ -474,6 +640,7 @@ class EnquiryListingSnapshot(BaseModel):
     title: str
     price_paise: int
     price_period: str
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
 
 
 class BuyerEnquiryListingSnapshot(EnquiryListingSnapshot):
@@ -1016,6 +1183,16 @@ def normalize_available_from(value: str | date | None) -> date | None:
     )
 
 
+def normalize_posted_as(value: str | None) -> str | None:
+    """Normalize OWNER / MEDIATOR listing classification."""
+    if value is None:
+        return None
+    s = " ".join(str(value).strip().split()).upper()
+    if s in ("OWNER", "MEDIATOR"):
+        return s
+    raise ValueError("posted_as must be OWNER or MEDIATOR")
+
+
 def normalize_indian_phone(value: str | None) -> str | None:
     """Accept +91/91-prefixed or bare 10-digit Indian mobiles (6-9 start),
     plus generic +E.164 international numbers; returns canonical form."""
@@ -1192,6 +1369,9 @@ class OwnerListingCreate(BaseModel):
     power_backup: str | None = None
     facing: str | None = Field(default=None, max_length=20)
     ownership_type: str | None = None
+    # Per-listing classification (immutable once created; defaults to OWNER for
+    # backward compatibility with legacy clients during staged rollout).
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
     # Per-listing contact overrides (identity stays in auth_identities)
     contact_phone: str | None = Field(default=None, max_length=20)
     contact_email: str | None = Field(default=None, max_length=255)
@@ -1378,6 +1558,13 @@ class OwnerListingCreate(BaseModel):
         v = v.strip()
         return v or None
 
+    @field_validator("posted_as", mode="before")
+    @classmethod
+    def _posted_as(cls, v):
+        if v is None:
+            return "OWNER"
+        return normalize_posted_as(v)
+
     @field_validator("contact_phone", mode="before")
     @classmethod
     def _phone(cls, v):
@@ -1426,6 +1613,16 @@ class OwnerListingUpdate(OwnerListingCreate):
     state: str | None = Field(default=None, max_length=100)
     state_code: str | None = Field(default=None, max_length=10)
     pincode: str | None = Field(default=None, pattern=INDIAN_PINCODE_PATTERN, max_length=10)
+    # Optional in partial PATCH schema solely so explicit attempts to mutate
+    # posted_as pass through exclude_unset=True and are rejected cleanly with 422.
+    posted_as: Literal["OWNER", "MEDIATOR"] | None = None
+
+    @field_validator("posted_as", mode="before")
+    @classmethod
+    def _posted_as_patch(cls, v):
+        if v is None:
+            raise ValueError("posted_as cannot be changed after listing creation")
+        return normalize_posted_as(v)
 
 
 class RentTermsOut(BaseModel):
@@ -1455,6 +1652,7 @@ class OwnerListingOut(BaseModel):
     transaction_type: str
     property_type: str
     property_subtype: str | None = None
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
     price_paise: int
     price_period: str
     price_display: str
@@ -1640,6 +1838,7 @@ class AdminListingRow(BaseModel):
     title: str
     property_type: str
     transaction_type: str
+    posted_as: Literal["OWNER", "MEDIATOR"] = "OWNER"
     price_paise: int
     price_period: str
     price_display: str
@@ -2541,6 +2740,10 @@ class PaymentHistoryItemOut(BaseModel):
     currency: str
     plan_code: str | None = None
     plan_name: str | None = None
+    plan_role: str | None = None
+    paid: bool = True
+    invoice_id: int | None = None
+    invoice_number: str | None = None
     provider_payment_id: str | None = None
     provider_order_id: str | None = None
     created_at: datetime | None = None
@@ -2554,6 +2757,8 @@ class PaymentHistoryOut(BaseModel):
 class InvoiceSellerOut(BaseModel):
     name: str
     legal_name: str | None = None
+    address: str | None = None
+    phone: str | None = None
     gstin: str | None = None
     support: str | None = None
 
@@ -2581,6 +2786,7 @@ class PaymentInvoiceOut(BaseModel):
     id: int | None = None
     invoice_number: str
     issued_at: datetime
+    plan_role: str | None = None
     seller: InvoiceSellerOut
     buyer: InvoiceBuyerOut
     plan: InvoicePlanOut
@@ -2594,6 +2800,9 @@ class PaymentInvoiceOut(BaseModel):
     is_gst_invoice: bool | None = None
     document_title: str | None = None
     template_version: int | None = None
+    template_snapshot: dict | None = None
+    subscription_period_start: str | None = None
+    subscription_period_end: str | None = None
     currency: str
     note: str
 
@@ -2981,13 +3190,14 @@ class StateOptionsOut(BaseModel):
 
 
 class DistrictOption(BaseModel):
-    """A district row of the location chain (state -> city -> district)."""
+    """A district row of the India district master or location chain."""
 
     id: int
     name: str
-    city_id: int
-    city: str
+    city_id: int | None = None
+    city: str | None = None
     state_id: int
+    state: str | None = None
 
 
 class DistrictOptionsOut(BaseModel):

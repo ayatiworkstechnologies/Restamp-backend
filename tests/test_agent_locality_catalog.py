@@ -557,13 +557,13 @@ def test_concurrent_adds_cannot_exceed_the_plan_limit():
             provider_payment_id=f"RACE-{run}",
             amount_paise=plan_svc.BY_KEY["agent-starter"].price_paise,
             currency="INR",
-            status="PAID",
+            status="SUCCESS",
             idempotency_key=f"race-{run}",
         )
         setup.add(pay)
         setup.flush()
         pids_4, _, _, _ = plan_svc._resolve_choice(setup, plan_svc.BY_KEY["agent-starter"], names[:4], [])
-        plan_svc._activate(setup, uid, plan_svc.BY_KEY["agent-starter"], pids_4, pay.id, plan_svc._utcnow())  # 4 of 5 used
+        plan_svc._activate(setup, uid, plan_svc.BY_KEY["agent-starter"], pids_4, pay.id, plan_svc._now())  # 4 of 5 used
         setup.commit()
 
         first_locked = threading.Event()

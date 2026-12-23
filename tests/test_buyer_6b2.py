@@ -17,11 +17,11 @@ def test_detail_valid_structure(client):
     assert "Anna" in d["location_label"] or "L1" in d["location_label"] or d["locality"]
     assert set(d.keys()) == {
         "listing_id", "title", "price_paise", "price_period", "price_display",
-        "transaction_type", "property_type", "property_subtype", "construction_status", "description",
+        "transaction_type", "property_type", "property_type_label", "property_subtype", "construction_status", "description",
         "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
         "locality", "sub_locality", "city", "district", "state", "state_code",
         "pincode", "location_label", "cover_image_url", "photo_count",
-        "gallery", "photos", "verification_status", "listing_status", "owner_name",
+        "gallery", "photos", "verification_status", "listing_status", "owner_name", "posted_as",
         # Owner-entered details added to ListingDetail in 2d65cc7.
         "furnishing", "facing", "floor_on", "total_floors",
         # Exact location keys are always present; null for guests.

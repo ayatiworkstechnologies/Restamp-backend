@@ -27,7 +27,10 @@ def _owned_listing(session, owner_id):
     """A visible seeded listing owned (both ownership columns) by a real,
     phone-registered owner, so the audited contact reveal can succeed."""
     lid = seed_listing(session, title="ACTSRC listing")
-    session.execute(text("UPDATE property_listings SET user_id = :u WHERE id = :l"), {"u": owner_id, "l": lid})
+    session.execute(
+        text("UPDATE property_listings SET user_id = :u, contact_phone = '+919840000001' WHERE id = :l"),
+        {"u": owner_id, "l": lid},
+    )
     session.execute(
         text("UPDATE physical_properties pp JOIN property_listings pl ON pl.physical_property_id = pp.id "
              "SET pp.user_id = :u WHERE pl.id = :l"),

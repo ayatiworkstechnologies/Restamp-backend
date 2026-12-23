@@ -425,6 +425,7 @@ def test_delete_photo_cloud_failure_still_succeeds_row_gone(client, monkeypatch)
         raise OSError("cloud down")
 
     monkeypatch.setattr(photo_svc, "delete_uploaded_image", boom)
+    monkeypatch.setattr(photo_svc, "delete_uploaded_image_result", boom)
     r = c.delete(f"/owner/listings/{lid}/photos/{mid}",
                  headers=auth_header(token))
     assert r.status_code == 204, r.text

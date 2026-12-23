@@ -6,16 +6,16 @@ Values in `<ANGLE_BRACKETS>` are placeholders. Verify each one on the server; no
 
 | Environment | `RESTAMP_PHOTO_STORAGE` | Why |
 |---|---|---|
-| Ubuntu production (persistent disk) | `local` | Photos under `/var/www/restamp/uploads` |
-| Render (no persistent disk) | `cloudinary` (default) | Render's filesystem is wiped on every deploy/restart |
-| Local development | either | `local` writes to `/tmp/restamp-media` by default |
+| Ubuntu production (persistent disk) | `local` (default) | Photos under `/var/www/restamp/uploads` (`https://api.restamp.in`) |
+| Render (no persistent disk) | `cloudinary` (legacy, explicit only) | Render's filesystem is wiped on every deploy/restart |
+| Local development | `local` (default) | Writes to `/tmp/restamp-media` or configured `RESTAMP_MEDIA_ROOT` |
 
 ## 1. How it works
 
 - **Upload:** `POST /owner/listings/{id}/photos` validates the photo:
   - the owner, the paid plan and the 20-photo cap
   - MIME type + extension + magic bytes
-  - size (`RESTAMP_PHOTO_MAX_BYTES`, default 10 MiB) and header dimensions (`RESTAMP_PHOTO_MAX_DIMENSION`, default 10000 px)
+  - size (`RESTAMP_PHOTO_MAX_BYTES`, default and max `1048576` bytes = 1 MB; 20 photos per property max) and header dimensions (`RESTAMP_PHOTO_MAX_DIMENSION`, default 10000 px)
 
   It then strips EXIF/GPS, XMP, IPTC and text metadata, keeping only the orientation tag, and writes the file atomically to `<RESTAMP_MEDIA_ROOT>/listings/<listing_id>/<uuid32>.<jpg|png|webp>`.
 - **Database:** `property_media.url` = `<RESTAMP_MEDIA_PUBLIC_BASE_URL>/media/<listing_id>/<uuid>.<ext>` (absolute https). `property_media.public_id` = `local:<listing_id>/<uuid>.<ext>`. Cloudinary rows keep their own URL and public id. There's no schema change, and API fields (`cover_image_url`, `gallery`, `photos`, `PhotoUploadOut.url`) are unchanged.
@@ -68,7 +68,7 @@ This creates `/var/www/restamp/uploads` and `/var/www/restamp/uploads/listings`,
 
 1. Back up: `sudo cp -p /etc/nginx/sites-available/<VHOST> /root/<VHOST>.bak-$(date +%F)`.
 2. Install the snippet: `sudo install -m 0644 deploy/nginx/restamp-media.location.conf /etc/nginx/snippets/`.
-3. Inside the existing HTTPS `server {}` for `<API_HOST>`, add `include /etc/nginx/snippets/restamp-media.location.conf;` and make sure `client_max_body_size` is at least `RESTAMP_PHOTO_MAX_BYTES` + 1 MiB. For the default 10 MiB, use `client_max_body_size 12m;`. If a different `/media/` location already exists, remove it in the same edit.
+3. Inside the existing HTTPS `server {}` for `api.restamp.in`, add `include /etc/nginx/snippets/restamp-media.location.conf;` and make sure `client_max_body_size` is at least `RESTAMP_PHOTO_MAX_BYTES` + 1 MiB (keeping `client_max_body_size 12m;` provides ample headroom above the 1 MB per-photo limit). If a different `/media/` location already exists, remove it in the same edit.
 4. Run `sudo nginx -t`. **Reload only if it succeeds** (`sudo systemctl reload nginx`). If it fails, restore the backup.
 
 What the snippet provides:
@@ -126,6 +126,6 @@ Use a dedicated test owner and listing, never a customer's.
 
 ## 10. Render
 
-`render.yaml` doesn't set `RESTAMP_PHOTO_STORAGE`, so Render uses Cloudinary.
+`render.yaml` should explicitly set `RESTAMP_PHOTO_STORAGE=cloudinary` only if running on Render without a persistent disk (the backend now defaults to `local` when unset).
 - **Don't set `local` on Render** unless a Render persistent disk is mounted and verified at `RESTAMP_MEDIA_ROOT`.
 - **Even then**, startup refuses `local` on Render until `RESTAMP_RENDER_PERSISTENT_DISK=1` is set.

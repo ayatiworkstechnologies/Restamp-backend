@@ -104,9 +104,11 @@ def test_local_upload_writes_file_with_https_url(client, local_mode):
     assert "127.0.0.1" not in body["url"] and "testserver" not in body["url"]
     assert body["byte_size"] == len(PNG_1PX) and body["is_cover"] is True
     path = _path_for(root, body["url"])
+    assert os.path.isfile(path)
     with open(path, "rb") as fh:
         assert fh.read() == PNG_1PX
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
     assert _disk_files(root) == [path]  # no temp file left
     pid = session.execute(text("SELECT public_id, url FROM property_media WHERE id=:i"),
                           {"i": body["id"]}).fetchone()
@@ -206,22 +208,31 @@ def test_signature_also_enforced_in_cloudinary_mode(client, monkeypatch):
     assert r.status_code == 422 and _cloud_uploads(calls) == []
 
 
-@pytest.mark.parametrize("content,name,mime", [
-    (PNG_1PX, "a.png", "image/jpeg"),     # extension vs MIME
-    (PNG_1PX, "a.exe", "image/png"),      # disallowed extension
-    (PNG_1PX, "a.png", "image/gif"),      # disallowed MIME
-    (b"0" * (10 * 1024 * 1024 + 1), "big.jpg", "image/jpeg"),
-    (b"\xff\xd8\xff" + b"0" * (10 * 1024 * 1024), "big.jpg", "image/jpeg"),
-    (b"", "empty.jpg", "image/jpeg"),
-])
-def test_mime_extension_size_and_empty_rejected_no_file(client, local_mode, content, name, mime):
+@pytest.mark.parametrize(
+    "content,name,mime,expected_status",
+    [
+        (PNG_1PX, "a.png", "image/jpeg", 422),     # extension vs MIME
+        (PNG_1PX, "a.exe", "image/png", 422),      # disallowed extension
+        (PNG_1PX, "a.png", "image/gif", 422),      # disallowed MIME
+        (b"0" * (1 * 1024 * 1024 + 1), "big.jpg", "image/jpeg", 413),
+        (b"\xff\xd8\xff" + b"0" * (1 * 1024 * 1024), "big.jpg", "image/jpeg", 413),
+        (b"", "empty.jpg", "image/jpeg", 422),
+    ],
+    ids=["ext-mime-mismatch", "disallowed-ext", "disallowed-mime", "oversized-raw", "oversized-jpeg", "empty"],
+)
+def test_mime_extension_size_and_empty_rejected_no_file(client, local_mode, content, name, mime, expected_status):
     root, _ = local_mode
     c, session = client
     token = _setup_owner(c, session, "+919876545608")
     lid = _create_listing(c, token, "Local Reject Flat")
     r = _upload(c, token, lid, content, name, mime)
-    assert r.status_code == 422, r.text
+    assert r.status_code == expected_status, r.text
+    if expected_status == 413:
+        assert "1 MB" in r.json()["detail"]
     assert _disk_files(root) == []
+    n = session.execute(text(
+        "SELECT COUNT(*) FROM property_media WHERE property_listing_id=:i"), {"i": lid}).fetchone()[0]
+    assert n == 0
 
 
 def test_sniff_image_mime_unit():
@@ -471,7 +482,12 @@ def test_symlinked_listing_dir_cannot_escape_root(local_mode, tmp_path_factory):
     name = "c" * 32 + ".png"
     (outside / name).write_bytes(b"keep")
     listings = storage_svc.ensure_listings_dir()
-    os.symlink(outside, listings / "42")
+    try:
+        os.symlink(outside, listings / "42")
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege (WinError 1314) is not available in this environment")
+        raise
     assert storage_svc.delete_stored_file(f"42/{name}") is False
     assert (outside / name).read_bytes() == b"keep"
     with pytest.raises(ValueError):
@@ -504,7 +520,33 @@ def test_files_persist_and_serve_after_app_restart(client, local_mode):
 # Existing Cloudinary behaviour (default mode)
 # --------------------------------------------------------------------------
 
-def test_default_mode_still_uses_cloudinary_and_writes_no_file(client, monkeypatch, tmp_path):
+def test_unset_photo_storage_defaults_to_local(client, monkeypatch, tmp_path):
+    """When RESTAMP_PHOTO_STORAGE is unset, config defaults to 'local' and new
+    uploads write to disk (never Cloudinary, even if CLOUDINARY_CLOUD_NAME is set)."""
+    from app import config as config_module
+
+    monkeypatch.delenv("RESTAMP_PHOTO_STORAGE", raising=False)
+    monkeypatch.setenv("RESTAMP_MEDIA_ROOT", str(tmp_path))
+    assert config_module._get("RESTAMP_PHOTO_STORAGE", "local").strip().lower() == "local"
+    assert config_module.Settings().PHOTO_STORAGE == "local"
+
+    calls = []
+    _mock_cloud(monkeypatch, calls)
+    monkeypatch.setattr(config_module.settings, "PHOTO_STORAGE", "local")
+    monkeypatch.setattr(config_module.settings, "MEDIA_PUBLIC_BASE_URL", BASE)
+    c, session = client
+    token = _setup_owner(c, session, "+919876545622")
+    lid = _create_listing(c, token, "Default Local Flat")
+    r = _upload(c, token, lid, PNG_1PX, "a.png", "image/png")
+    assert r.status_code == 201, r.text
+    assert _cloud_uploads(calls) == []
+    assert len(_disk_files(tmp_path)) == 1
+    pid = session.execute(text("SELECT public_id FROM property_media WHERE id=:i"),
+                          {"i": r.json()["id"]}).fetchone()[0]
+    assert pid.startswith(f"local:{lid}/")
+
+
+def test_explicit_legacy_cloudinary_mode_and_delete(client, monkeypatch, tmp_path):
     from app import config as config_module
     calls = []
     _mock_cloud(monkeypatch, calls)
@@ -608,25 +650,31 @@ def test_configurable_max_bytes_enforced_in_upload(client, local_mode, monkeypat
     token = _setup_owner(c, session, "+919876545630")
     lid = _create_listing(c, token, "Local Limit Bytes Flat")
 
-    # Set custom limit of 1 MB (1048576 bytes)
+    # Set limit to 1 MB (1048576 bytes)
     monkeypatch.setattr(config_module.settings, "PHOTO_MAX_BYTES_RAW", "1048576")
-    # File slightly over 1 MB (JPEG with pad)
-    oversized = JPEG_BYTES + b"0" * (1024 * 1024)
+    # File 1 byte over 1 MB (JPEG with pad) -> HTTP 413, no disk file, no DB row
+    oversized = JPEG_BYTES + b"0" * (1024 * 1024 - len(JPEG_BYTES) + 1)
+    assert len(oversized) == 1024 * 1024 + 1
     r = _upload(c, token, lid, oversized, "large.jpg", "image/jpeg")
-    assert r.status_code == 422, r.text
-    assert "Image exceeds 1 MB" in r.json()["detail"]
+    assert r.status_code == 413, r.text
+    assert "Each photo must be 1 MB or smaller." in r.json()["detail"]
     assert _disk_files(root) == []
+    assert session.execute(text(
+        "SELECT COUNT(*) FROM property_media WHERE property_listing_id=:i"), {"i": lid}).fetchone()[0] == 0
 
-    # File within 1 MB (standard JPEG ~150 bytes)
-    r = _upload(c, token, lid, JPEG_BYTES, "small.jpg", "image/jpeg")
+    # File exactly 1 MB -> accepted (201)
+    from tests.test_owner_photos import jpeg_bytes
+    exact_1mb = jpeg_bytes(pad=1024 * 1024 - len(jpeg_bytes(pad=0)))
+    assert len(exact_1mb) == 1024 * 1024
+    r = _upload(c, token, lid, exact_1mb, "exact.jpg", "image/jpeg")
     assert r.status_code == 201, r.text
     assert len(_disk_files(root)) == 1
 
     # Non-megabyte multiple formatting (e.g. 200000 bytes)
     monkeypatch.setattr(config_module.settings, "PHOTO_MAX_BYTES_RAW", "200000")
     r = _upload(c, token, lid, b"\xff\xd8\xff" + b"0" * 200001, "over.jpg", "image/jpeg")
-    assert r.status_code == 422
-    assert "Image exceeds 200000 bytes" in r.json()["detail"]
+    assert r.status_code == 413
+    assert "Each photo must be 200000 bytes or smaller." in r.json()["detail"]
 
 
 def test_configurable_max_dimension_enforced_in_upload(client, local_mode, monkeypatch):
@@ -688,16 +736,18 @@ def test_dimension_parsing_png_jpeg_webp():
 @pytest.mark.parametrize("bytes_raw,dim_raw,valid", [
     ("", "", True),
     ("65536", "256", True),
-    ("52428800", "30000", True),
-    ("10485760", "10000", True),
-    ("65535", "10000", False),      # bytes below min (64 KB)
-    ("52428801", "10000", False),     # bytes above max (50 MB)
-    ("10485760", "255", False),       # dim below min (256)
-    ("10485760", "30001", False),     # dim above max (30000)
+    ("1048576", "30000", True),       # max allowed bytes = 1 MB
+    ("1048576", "10000", True),
+    ("65535", "10000", False),        # bytes below min (64 KB)
+    ("1048577", "10000", False),      # bytes above max (1 MB)
+    ("10485760", "10000", False),     # legacy 10 MB no longer permitted
+    ("52428800", "10000", False),     # legacy 50 MB no longer permitted
+    ("1048576", "255", False),        # dim below min (256)
+    ("1048576", "30001", False),      # dim above max (30000)
     ("not-an-int", "10000", False),
-    ("10485760", "not-an-int", False),
+    ("1048576", "not-an-int", False),
     ("-100", "10000", False),
-    ("10485760", "-500", False),
+    ("1048576", "-500", False),
 ])
 def test_photo_limit_startup_validation(monkeypatch, bytes_raw, dim_raw, valid):
     from app import config as config_module

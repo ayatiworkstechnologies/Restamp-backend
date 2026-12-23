@@ -207,11 +207,12 @@ def test_no_private_info_media_and_schema(client):
     seed_listing(session, title="Nomed")
     r = c.get("/buyer/listings", params={"page_size": 100})
     allowed = {"listing_id", "title", "price_paise", "price_period", "price_display",
-               "transaction_type", "property_type", "property_subtype", "construction_status", "description",
+               "transaction_type", "property_type", "property_type_label", "property_subtype",
+               "construction_status", "description",
                "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
                "locality", "sub_locality", "city", "district", "state", "state_code",
                "pincode", "location_label", "cover_image_url", "photo_count",
-               "contact_accessible", "contact_access_reason"}
+               "posted_as", "contact_accessible", "contact_access_reason"}
     for item in r.json()["items"]:
         assert set(item.keys()) <= allowed, set(item.keys()) - allowed
         blob = str(item).lower()
@@ -251,14 +252,14 @@ def test_locality_substring_and_zero_match_for_explore(client):
     assert r.status_code == 200 and r.json()["total"] == 0 and r.json()["items"] == []
 
 
-def _seed_smart(session, tag, title, description, locality_name, address_line):
+def _seed_smart(session, tag, title, description, locality_name, address_line, ptype="APARTMENT"):
     """Listing with fully controlled text fields. Returns listing id."""
     pc = make_postcode(session, tag)
     session.execute(
         text("UPDATE localities SET name=:n WHERE id=(SELECT locality_id FROM postcodes WHERE id=:p)"),
         {"n": locality_name, "p": pc},
     )
-    lid = seed_listing(session, title=title, locality_postcode=pc)
+    lid = seed_listing(session, title=title, ptype=ptype, locality_postcode=pc)
     session.execute(
         text("UPDATE property_listings SET description=:d WHERE id=:l"), {"d": description, "l": lid}
     )
@@ -290,6 +291,7 @@ def test_smart_multi_term_search(client):
         description="Gated community Q9Z",
         locality_name="Anna Nagar Q9Z",
         address_line="12 Main Street",
+        ptype="VILLA",
     )
     d = _seed_smart(
         session, "-sq3",
@@ -297,6 +299,7 @@ def test_smart_multi_term_search(client):
         description="Unrelated Q9Z text",
         locality_name="Faraway Q9Z",
         address_line="99 Other Road",
+        ptype="VILLA",
     )
 
     def ids(**params):

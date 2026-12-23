@@ -154,17 +154,32 @@ def check_and_hit(db: Session, bucket_key: str, limits: tuple[Limit, ...]) -> No
         if lim.count <= 0:
             continue  # disabled limit (explicit configuration, local tests only)
         start = _window_start(now, lim.seconds)
-        stmt = (
-            mysql_insert(RateLimitWindow)
-            .values(bucket_key=bucket_key, window_start=start, hit_count=1)
-            .on_duplicate_key_update(hit_count=RateLimitWindow.hit_count + 1)
-        )
-        db.execute(stmt)
-        row = (
-            db.query(RateLimitWindow)
-            .filter(RateLimitWindow.bucket_key == bucket_key, RateLimitWindow.window_start == start)
-            .one()
-        )
+        dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "mysql")
+        if dialect_name == "mysql":
+            stmt = (
+                mysql_insert(RateLimitWindow)
+                .values(bucket_key=bucket_key, window_start=start, hit_count=1)
+                .on_duplicate_key_update(hit_count=RateLimitWindow.hit_count + 1)
+            )
+            db.execute(stmt)
+            row = (
+                db.query(RateLimitWindow)
+                .filter(RateLimitWindow.bucket_key == bucket_key, RateLimitWindow.window_start == start)
+                .one()
+            )
+        else:
+            row = (
+                db.query(RateLimitWindow)
+                .filter(RateLimitWindow.bucket_key == bucket_key, RateLimitWindow.window_start == start)
+                .first()
+            )
+            if row is None:
+                row = RateLimitWindow(bucket_key=bucket_key, window_start=start, hit_count=1)
+                db.add(row)
+                db.flush()
+            else:
+                row.hit_count += 1
+                db.flush()
         if row.hit_count > lim.count:
             waits.append(max(1, int((start + timedelta(seconds=lim.seconds) - now).total_seconds())))
     _prune(db, bucket_key, now, widest)
@@ -248,6 +263,34 @@ def places_limit(db: Session, endpoint: str, user_id: int, request: Request) -> 
     session; 429 with the longest Retry-After; keys never hold request data).
     """
     _apply_limits(db, "places", endpoint, PLACES_POLICY, user_id, request)
+
+
+_SEARCH_SUGGEST_USER_LIMITS = (Limit("user:1m", 120, 60), Limit("user:10m", 600, _TEN_MIN))
+_SEARCH_SUGGEST_IP_LIMITS = (Limit("ip:1m", 120, 60), Limit("ip:10m", 600, _TEN_MIN))
+
+
+def search_suggest_limit(db: Session, request: Request, user_id: int | None = None) -> None:
+    """Rate limit for live search autocomplete (IP-based, plus user-based when signed in)."""
+    if settings.COMM_RATE_LIMITS_DISABLED and not is_production():
+        return
+    blocked: list[HTTPException] = []
+    buckets = [(f"search:suggest:ip:{ip_bucket_id(request)}", _SEARCH_SUGGEST_IP_LIMITS)]
+    if user_id is not None:
+        buckets.insert(0, (f"search:suggest:user:{int(user_id)}", _SEARCH_SUGGEST_USER_LIMITS))
+    for key, limits in buckets:
+        try:
+            check_and_hit(db, key, limits)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_429_TOO_MANY_REQUESTS:
+                raise
+            blocked.append(exc)
+    if blocked:
+        wait = max(int(e.headers["Retry-After"]) for e in blocked)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=_RATE_LIMIT_DETAIL,
+            headers={"Retry-After": str(wait)},
+        )
 
 
 def comm_limit(db: Session, endpoint: str, user_id: int, request: Request) -> None:

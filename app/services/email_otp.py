@@ -26,15 +26,19 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import worker as worker_mod
 from ..config import (
+    DEALER_UNAVAILABLE_MESSAGE,
+    dealer_enabled,
     email_otp_per_email_limit_hour,
     email_otp_per_ip_limit_hour,
     email_otp_verify_per_ip_limit_hour,
 )
-from ..models import AdminCredential, EmailVerificationCode, User, UserEmail
+from ..models import AdminCredential, AuthIdentity, EmailVerificationCode, User, UserEmail
+from ..security import create_email_registration_token, decode_email_registration_token
 from . import capabilities, users_roles
 from . import email as email_svc
 from . import rate_limit as rl_svc
@@ -42,6 +46,7 @@ from . import rate_limit as rl_svc
 log = logging.getLogger("restamp.email_otp")
 
 EMAIL_OTP_TTL_SECONDS = 600  # 10 minutes
+EMAIL_REG_TOKEN_TTL_SECONDS = 900  # 15 minutes
 EMAIL_OTP_MAX_ATTEMPTS = 5
 EMAIL_OTP_RESEND_COOLDOWN_SECONDS = 60
 EMAIL_OTP_REQ_PER_EMAIL_HOUR = 5
@@ -52,6 +57,18 @@ EMAIL_OTP_VERIFY_PER_IP_HOUR = 30
 
 UNAVAILABLE_503 = "Email sign-in is not available right now. Please try again later."
 INVALID_CODE = "Invalid or expired code"
+REG_INVALID_DETAIL = {
+    "code": "REGISTRATION_TOKEN_INVALID",
+    "message": "Your verification session is invalid or has already been used. Please verify your email again.",
+}
+REG_EXPIRED_DETAIL = {
+    "code": "REGISTRATION_TOKEN_EXPIRED",
+    "message": "Your verification session has expired. Please verify your email again.",
+}
+EMAIL_ALREADY_REGISTERED_CODE = "EMAIL_ALREADY_REGISTERED"
+EMAIL_ALREADY_REGISTERED_MESSAGE = (
+    "This email address is already associated with an account. Please log in instead."
+)
 
 
 def _now() -> datetime:
@@ -189,14 +206,37 @@ def _ensure_verified_user_email(db: Session, user_id: int, norm_email: str, now:
         db.flush()
 
 
+def _reg_token_hash(norm_email: str, jti: str) -> str:
+    msg = f"reg:{norm_email}:{jti}".encode("utf-8")
+    return hmac.new(email_svc._secret(b"restamp-email-reg-hash"), msg, hashlib.sha256).hexdigest()
+
+
+def _invalidate_reg_tokens(db: Session, norm_email: str, now: datetime) -> None:
+    db.execute(
+        update(EmailVerificationCode)
+        .where(
+            EmailVerificationCode.email == norm_email,
+            EmailVerificationCode.purpose == "REG",
+            EmailVerificationCode.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+
+
 def verify_email_otp(
     db: Session,
     raw_email: str,
     code: str,
     account_type: str | None = None,
     request: Request | None = None,
-) -> User:
-    """Verify submitted 6-digit Email OTP and return resolved/created User."""
+) -> tuple[User | None, dict | None]:
+    """Verify submitted 6-digit Email OTP.
+
+    - Existing verified email account -> returns `(user, None)` to issue session.
+    - Brand-new email -> does NOT create a permanent User row, role, or session!
+      Issues a single-use, TTL-bound temporary registration token backed by
+      `email_verification_codes(purpose='REG')` and returns `(None, reg_info)`.
+    """
     _enforce_ip_limit(db, request, "ver", email_otp_verify_per_ip_limit_hour())
 
     try:
@@ -249,16 +289,169 @@ def verify_email_otp(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
     if user is None:
-        user = users_roles.create_user(
-            db,
-            display_name="",
-            poster_type=capabilities.normalize_account_type(account_type),
+        requested_poster_type = capabilities.normalize_account_type(account_type)
+        if requested_poster_type == "BROKER" and not dealer_enabled():
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "DEALER_UNAVAILABLE",
+                    "message": DEALER_UNAVAILABLE_MESSAGE,
+                },
+            )
+        # Defer permanent account creation until POST /auth/email/complete-registration.
+        _invalidate_reg_tokens(db, norm_email, now)
+        jti = secrets.token_urlsafe(32)
+        reg_row = EmailVerificationCode(
+            user_id=None,
+            purpose="REG",
+            email=norm_email,
+            code_hash=_reg_token_hash(norm_email, jti),
+            attempts=0,
+            expires_at=now + timedelta(seconds=EMAIL_REG_TOKEN_TTL_SECONDS),
+            created_at=now,
         )
+        db.add(reg_row)
+        db.flush()
+        reg_token, ttl = create_email_registration_token(
+            int(reg_row.id), norm_email, jti, ttl_seconds=EMAIL_REG_TOKEN_TTL_SECONDS
+        )
+        db.commit()
+        return None, {
+            "registration_token": reg_token,
+            "registration_expires_in": ttl,
+            "verified_email": norm_email,
+        }
+
+    _ensure_verified_user_email(db, user.id, norm_email, now)
+    db.commit()
+    return user, None
+
+
+def complete_email_registration(
+    db: Session,
+    *,
+    registration_token: str,
+    display_name: str,
+    phone: str,
+    role: str | None = None,
+) -> User:
+    """Atomically validate the single-use registration token and create the permanent account.
+
+    No permanent `users`, `auth_identities`, `user_emails`, `role_history`, or
+    `refresh_tokens` row is written until ALL validations succeed. Duplicate
+    phone conflicts leave the token unconsumed so the user can correct the
+    mobile number without re-verifying email OTP.
+    """
+    payload = decode_email_registration_token(registration_token)
+    try:
+        reg_id = int(payload["sub"])
+        norm_email = email_svc.normalize_email(payload["email"])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REG_INVALID_DETAIL)
+    jti = str(payload["jti"])
+
+    cleaned_name = (display_name or "").strip()
+    if not cleaned_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="display_name cannot be empty or whitespace-only",
+        )
+    if len(cleaned_name) > 255:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="display_name cannot exceed 255 characters",
+        )
+    cleaned_phone = (phone or "").strip().replace(" ", "")
+    if not cleaned_phone:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Phone number is required",
+        )
+    norm_role = users_roles.normalize_registration_role(role) if role is not None else None
+
+    now = _now()
+    reg_row = (
+        db.query(EmailVerificationCode)
+        .filter(
+            EmailVerificationCode.id == reg_id,
+            EmailVerificationCode.purpose == "REG",
+            EmailVerificationCode.email == norm_email,
+        )
+        .with_for_update()
+        .first()
+    )
+    if reg_row is None or reg_row.used_at is not None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REG_INVALID_DETAIL)
+    if reg_row.expires_at <= now:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REG_EXPIRED_DETAIL)
+    expected_hash = _reg_token_hash(norm_email, jti)
+    if not hmac.compare_digest(reg_row.code_hash, expected_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REG_INVALID_DETAIL)
+
+    # Reject admin credential collision.
+    if db.query(AdminCredential.user_id).filter(AdminCredential.username == norm_email).first() is not None:
+        reg_row.used_at = now
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REG_INVALID_DETAIL)
+
+    # Check email uniqueness before consuming token.
+    if users_roles.find_user_by_identity(db, "email", norm_email) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": EMAIL_ALREADY_REGISTERED_CODE,
+                "message": EMAIL_ALREADY_REGISTERED_MESSAGE,
+            },
+        )
+
+    # Check phone uniqueness BEFORE consuming token so the user can fix the phone number.
+    existing_phone = (
+        db.query(AuthIdentity.user_id)
+        .filter(AuthIdentity.provider == "phone", AuthIdentity.provider_identifier == cleaned_phone)
+        .first()
+    )
+    if existing_phone is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": users_roles.PHONE_ALREADY_REGISTERED_CODE,
+                "message": users_roles.PHONE_ALREADY_REGISTERED_MESSAGE,
+            },
+        )
+
+    try:
+        reg_row.used_at = now
+        user = users_roles.create_user(db, display_name="", poster_type=None)
         user.email = norm_email
         ident = users_roles.link_identity(db, user.id, "email", norm_email, verified_by="email_otp")
         ident.verified_at = now
         _ensure_verified_user_email(db, user.id, norm_email, now)
-    else:
-        _ensure_verified_user_email(db, user.id, norm_email, now)
-    db.commit()
+        users_roles.complete_registration(
+            db,
+            user.id,
+            display_name=cleaned_name,
+            role=norm_role,
+            email=norm_email,
+            phone=cleaned_phone,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if users_roles.find_user_by_identity(db, "email", norm_email) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": EMAIL_ALREADY_REGISTERED_CODE,
+                    "message": EMAIL_ALREADY_REGISTERED_MESSAGE,
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": users_roles.PHONE_ALREADY_REGISTERED_CODE,
+                "message": users_roles.PHONE_ALREADY_REGISTERED_MESSAGE,
+            },
+        )
+    db.refresh(user)
     return user

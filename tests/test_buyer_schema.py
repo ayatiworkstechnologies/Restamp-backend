@@ -25,7 +25,11 @@ def test_table_count_is_29():
     # Invoices (u7v8w9x0y1z2): + invoice_templates, invoices, invoice_deliveries.
     # Notifications (v8w9x0y1z2a3): + admin_notification_campaigns, admin_notification_deliveries.
     # User roles (z2a3b4c5d6e7): + user_roles.
-    assert len(MD.tables) == 74  # 73 + user_roles (z2a3b4c5d6e7)
+    # Account deletion (a3b4c5d6e7f8): + account_deletion_requests.
+    # Media cleanup (b4c5d6e7f8a9): + media_cleanup_tasks.
+    # User locations (c5d6e7f8a9b0): + user_locations.
+    assert len(MD.tables) == 77  # 74 + account_deletion_requests + media_cleanup_tasks + user_locations
+    assert "user_locations" in MD.tables
     assert "notifications" in MD.tables
     assert "rate_limit_windows" in MD.tables
     assert "enquiry_messages" in MD.tables and "lead_notes" in MD.tables
@@ -111,7 +115,7 @@ def test_price_index_and_fk_counts():
     idx = [i.name for i in MD.tables["property_listings"].indexes]
     assert "idx_property_listings_price_paise" in idx
     total_fk = sum(len(list(c.foreign_keys)) for t in MD.tables.values() for c in t.columns)
-    assert total_fk == 127  # 126 + user_roles (1)
+    assert total_fk == 129  # 127 + account_deletion_requests.user_id + user_locations.user_id
 
 
 def test_forbidden_schema_absent():
@@ -123,7 +127,7 @@ def test_forbidden_schema_absent():
     # approved RENT design (Task 7); only a bare `phone` column stays forbidden.
     col_names = {c.name for tbl in MD.tables.values() for c in tbl.columns}
     assert "phone" not in col_names
-    assert "saved_properties" in MD.tables and len(MD.tables) == 74
+    assert "saved_properties" in MD.tables and len(MD.tables) == 77
     for tbl in MD.tables.values():
         for c in tbl.columns:
             assert type(c.type).__name__ != "Numeric"  # no DECIMAL money

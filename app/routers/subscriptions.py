@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from .. import schemas
@@ -40,6 +41,25 @@ def public_plans(
 def my_subscriptions(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
     ensure_active_user(db, user_id)
     return sub_svc.my_subscriptions(db, user_id)
+
+
+class FreePlanActivateIn(BaseModel):
+    role: Literal["BUYER", "OWNER"]
+    plan_code: str | None = None
+
+
+@router.post("/free/activate", response_model=schemas.UserSubscriptionOut)
+def activate_free_plan(
+    body: FreePlanActivateIn,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+):
+    """Server-authoritative free plan activation for BUYER or OWNER.
+    Never calls a payment gateway and never creates a paid order or invoice."""
+    ensure_active_user(db, user_id)
+    result = sub_svc.activate_free_plan(db, user_id, body.role, plan_code=body.plan_code)
+    db.commit()
+    return result
 
 
 @router.post("/bypass", response_model=schemas.UserSubscriptionOut)

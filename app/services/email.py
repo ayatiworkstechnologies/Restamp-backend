@@ -709,7 +709,7 @@ def _deliver(db: Session, outbox_id: int, attempts: int, provider) -> str:
     if row is None or row.status != "PROCESSING":
         db.rollback()
         return "skipped"
-    wipe = {"payload": null()}  # SQL NULL: the encrypted code is gone once the row is final if row.category == "VERIFICATION" else {}
+    wipe = {"payload": null()} if row.category == "VERIFICATION" else {}  # SQL NULL: the encrypted code is gone once the row is final
     now = _utcnow_naive()
     try:
         message, reason = _prepare(db, row)

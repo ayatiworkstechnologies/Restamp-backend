@@ -67,9 +67,9 @@ def _owner_with_listings(session, postcode_id, count, title):
         pp = session.execute(text("SELECT LAST_INSERT_ID()")).scalar()
         session.execute(text(
             "INSERT INTO property_listings (physical_property_id, user_id, title, price_paise, price_period, "
-            "verification_status, listing_status, transaction_type, property_type) "
-            "VALUES (:pp, :u, :t, 500000, 'TOTAL', 'VERIFIED', 'AVAILABLE', 'BUY', 'APARTMENT')"),
-            {"pp": pp, "u": owner, "t": f"{title} {i}"})
+            "verification_status, listing_status, transaction_type, property_type, contact_phone) "
+            "VALUES (:pp, :u, :t, 500000, 'TOTAL', 'VERIFIED', 'AVAILABLE', 'BUY', 'APARTMENT', :cp)"),
+            {"pp": pp, "u": owner, "t": f"{title} {i}", "cp": phone})
         ids.append(session.execute(text("SELECT LAST_INSERT_ID()")).scalar())
     session.flush()
     return ids, phone

@@ -19,6 +19,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled
 from ..models import (
     AdminAccount,
     AuthIdentity,
@@ -59,14 +60,27 @@ def is_profile_completed(user: User | None, db: Session | None = None) -> bool:
 
 
 def normalize_registration_role(role: str | None) -> str:
-    """Normalize client registration role names (DEALER alias -> BROKER)."""
+    """Normalize client registration role names (DEALER alias -> BROKER).
+
+    When DEALER_ENABLED is false, new DEALER/BROKER registrations are rejected
+    with HTTP 422 while existing Dealer accounts remain untouched.
+    """
     v = (role or "").strip().upper()
     if v == "DEALER":
         v = "BROKER"
-    if v not in USER_ROLES:
+    if v == "BROKER" and not dealer_enabled():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Role must be BUYER, OWNER, or DEALER",
+            detail={
+                "code": "DEALER_UNAVAILABLE",
+                "message": DEALER_UNAVAILABLE_MESSAGE,
+            },
+        )
+    if v not in USER_ROLES:
+        allowed = "BUYER, OWNER, or DEALER" if dealer_enabled() else "BUYER or OWNER"
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Role must be {allowed}",
         )
     return v
 
@@ -191,16 +205,19 @@ def complete_registration(
     db: Session,
     user_id: int,
     display_name: str,
-    role: str,
+    role: str | None = None,
     email: str | None = None,
     phone: str | None = None,
 ) -> User:
-    """Complete first-time onboarding atomically: required name, role, optional email
+    """Complete first-time onboarding atomically: required name, optional email
     (on phone login) or mandatory phone (on email login).
 
-    Replaces provisional OTP-bootstrap role_history when no plan purchases exist
-    so a new Owner or Dealer is not forced to hold BUYER access unless they buy
-    a Buyer plan/credits later. Never permitted twice after profile completion.
+    Every newly registered user automatically receives both BUYER and OWNER
+    roles with BUYER as the default active role, plus independently activated
+    Free Plans for both roles (never overriding an existing paid plan or
+    creating duplicate active subscriptions). Role selection is no longer
+    required; explicit DEALER/BROKER values remain rejected while Dealer is
+    disabled. Never permitted twice after profile completion.
     """
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if user is None:
@@ -246,7 +263,8 @@ def complete_registration(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="display_name cannot exceed 255 characters",
         )
-    norm_role = normalize_registration_role(role)
+    if role is not None:
+        normalize_registration_role(role)
     user.display_name = cleaned_name
     if email_ident is not None:
         user.email = email_ident.provider_identifier
@@ -268,28 +286,23 @@ def complete_registration(
                 )
             raise
 
-    existing_avail = get_available_roles(db, user_id)
-    if not existing_avail:
-        # Registration selection only records the pending plan choice; never grant
-        # an entitlement or poster_type or active role before verified payment.
-        user.poster_type = None
-        db.query(UserCurrentRole).filter(UserCurrentRole.user_id == user_id).delete(
-            synchronize_session=False
-        )
-        db.query(RoleHistory).filter(RoleHistory.user_id == user_id).delete(
-            synchronize_session=False
-        )
-        db.query(UserRole).filter(
-            UserRole.user_id == user_id, UserRole.source == "REGISTRATION"
-        ).delete(synchronize_session=False)
+    # Every new registration automatically receives both BUYER and OWNER roles
+    # independently, with BUYER as the default active role.
+    grant_role(db, user_id, "BUYER", source="REGISTRATION_DEFAULT")
+    grant_role(db, user_id, "OWNER", source="REGISTRATION_DEFAULT")
+    if user.poster_type is None:
+        user.poster_type = "OWNER"
+    current = db.get(UserCurrentRole, user_id)
+    if current is None:
+        db.add(UserCurrentRole(user_id=user_id, role="BUYER"))
     else:
-        target_active = norm_role if norm_role in existing_avail else existing_avail[0]
-        current = db.get(UserCurrentRole, user_id)
-        if current is None:
-            db.add(UserCurrentRole(user_id=user_id, role=target_active))
-        else:
-            current.role = target_active
-    db.add(RoleHistory(user_id=user_id, role=norm_role))
+        current.role = "BUYER"
+    db.add(RoleHistory(user_id=user_id, role="BUYER"))
+    db.flush()
+
+    from . import subscriptions as sub_svc
+
+    sub_svc.activate_default_free_plans(db, user_id)
     db.flush()
     if user.email:
         from . import email as email_svc
@@ -353,7 +366,7 @@ def update_user_display_name(db: Session, user_id: int, display_name: str) -> Us
 def build_me_out(db: Session, user: User):
     """Build the canonical MeOut response for GET /auth/me, /auth/complete-registration, and PATCH /users/me."""
     from .. import schemas
-    from . import capabilities, email as email_svc
+    from . import capabilities, email as email_svc, user_locations as user_locations_svc
 
     identities = db.query(AuthIdentity).filter(AuthIdentity.user_id == user.id).all()
     providers = [r.provider for r in identities]
@@ -363,6 +376,7 @@ def build_me_out(db: Session, user: User):
     avail = get_available_roles(db, user.id)
     effective_role = resolve_effective_active_role(db, user, avail)
     pending_role = get_pending_role(db, user.id)
+    saved_location = user_locations_svc.get_user_location(db, int(user.id))
     return schemas.MeOut(
         id=user.id,
         display_name=user.display_name,
@@ -378,6 +392,7 @@ def build_me_out(db: Session, user: User):
         pending_role=pending_role,
         owner_payment_prompt_seen_at=user.owner_payment_prompt_seen_at,
         dealer_payment_prompt_seen_at=user.dealer_payment_prompt_seen_at,
+        saved_location=saved_location,
     )
 
 
@@ -428,8 +443,16 @@ def list_role_history(db: Session, user_id: int) -> list[RoleHistory]:
     )
 
 
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+
 def set_current_role(db: Session, user_id: int, role: str) -> str:
-    """Switch active role only among roles the account is entitled to hold."""
+    """Switch active role only among roles the account is entitled to hold.
+
+    Idempotent and concurrency-safe: uses MySQL INSERT ... ON DUPLICATE KEY UPDATE
+    so repeated or parallel calls within the same or concurrent transactions
+    never raise Duplicate entry for key user_current_role.PRIMARY.
+    """
     if role not in USER_ROLES:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Unknown role")
     get_user(db, user_id)
@@ -441,9 +464,24 @@ def set_current_role(db: Session, user_id: int, role: str) -> str:
         )
     current = db.get(UserCurrentRole, user_id)
     if current is None:
-        db.add(UserCurrentRole(user_id=user_id, role=role))
+        db.flush()
+        db.execute(
+            mysql_insert(UserCurrentRole)
+            .values(user_id=user_id, role=role)
+            .on_duplicate_key_update(role=role)
+        )
+        db.flush()
+        refreshed = (
+            db.query(UserCurrentRole)
+            .filter(UserCurrentRole.user_id == user_id)
+            .populate_existing()
+            .first()
+        )
+        if refreshed is not None:
+            refreshed.role = role
     else:
         current.role = role
+        db.flush()
     db.add(RoleHistory(user_id=user_id, role=role))
     return role
 

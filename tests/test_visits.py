@@ -41,6 +41,7 @@ def _listing(c, token, title=None):
             "locality": f"Visit Nagar {_SEQ['n']}",
             "city": "Chennai",
             "pincode": fresh_pincode(c),
+            "contact_phone": "+919200009999",
         },
         headers=auth_header(token),
     )
@@ -364,4 +365,4 @@ def test_visits_table_matches_model_and_head(client):
         _expected_heads()[0]
     from app.models import Base
     assert "property_visits" in Base.metadata.tables
-    assert len(Base.metadata.tables) == 74
+    assert len(Base.metadata.tables) == 77

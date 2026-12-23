@@ -173,9 +173,10 @@ def test_authenticated_flows_preserved_without_leaks(client):
     # Phone is revealed ONLY through the contact endpoint ...
     r = c.post(f"/buyer/listings/{lid}/contact", headers=h)
     assert r.status_code == 200, r.text
-    # Plus the owner's public-safe name (none saved here) and own-listing flag.
+    # Listing-specific contact_phone is returned on reveal (never falls back to account login phone),
+    # plus owner's public-safe name (none saved here) and own-listing flag.
     _b = r.json()  # Phase 3 adds unlock_status/free_unlocks_remaining/credit_balance (additive)
-    assert {k: _b[k] for k in ("phone", "owner_name", "own_listing")} == {"phone": OWNER_PHONE, "owner_name": None, "own_listing": False}
+    assert {k: _b[k] for k in ("phone", "owner_name", "own_listing")} == {"phone": LISTING_PHONE, "owner_name": None, "own_listing": False}
     assert _b["unlock_status"] in ("UNLOCKED_FREE", "ALREADY_UNLOCKED")
     # ... and appears nowhere else, even authenticated.
     r = c.get(f"/buyer/listings/{lid}", headers=h)

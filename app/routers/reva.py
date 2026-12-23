@@ -37,7 +37,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ..config import settings
+from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled, settings
 from ..db import get_db
 from ..security import get_optional_user_id
 from ..services import rate_limit as rl_svc
@@ -174,7 +174,7 @@ def _grounded_context(db: Session, user_id: Optional[int], message: str) -> dict
 def _system_prompt(role: str, language: str, grounding: dict) -> str:
     lines = [
         "You are Reva AI, a concise, professional, and helpful real estate assistant for Restamp, "
-        "India's premier 100% zero-brokerage property platform operating across Chennai.",
+        "India's property platform with 0% platform brokerage operating across India.",
         (
             "Reply in natural, polite Tamil (தமிழ்) using Tamil Unicode script. "
             "Keep brand names and technical terms in English when helpful."
@@ -182,6 +182,9 @@ def _system_prompt(role: str, language: str, grounding: dict) -> str:
             else "Reply clearly and concisely in English."
         ),
         f"The visitor's role is {role}.",
+        "Each property clearly displays whether it is POSTED BY OWNER (direct owner, zero brokerage) "
+        "or POSTED BY MEDIATOR (posted by a mediator on behalf of the owner; buyers should confirm "
+        "any applicable brokerage terms directly with the contact).",
         "Ground rules you must never break:",
         "- Quote ONLY the plans, prices, availability and listings given in the RESTAMP DATA section.",
         "- If something is not in that data, say you are not sure and point to the website — never invent "
@@ -305,10 +308,12 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
     if is_ta:
         if any(k in s for k in _PLAN_WORDS_TA):
             return "Restamp தற்போது விற்கும் உண்மையான திட்டங்கள்:\n" + reva_svc.real_plan_lines()
-        if any(k in s for k in ["தரகு", "கமிஷன்", "0%", "brokerage"]):
+        if any(k in s for k in ["தரகு", "கமிஷன்", "0%", "brokerage", "mediator", "இடைத்தரகர்"]):
             return (
-                "Restamp 100% நேரடி தரகு இல்லாத தளம். வாங்குபவர்களும் வாடகைதாரர்களும் "
-                "இடைத்தரகர்கள் இல்லாமல் நேரடியாக உரிமையாளர்களுடன் தொடர்பு கொள்ளலாம்."
+                "Restamp தளம் எந்தத் தரகுக் கட்டணமும் வசூலிப்பதில்லை (0% தளம் சார்ந்த தரகு). "
+                "ஒவ்வொரு சொத்திலும் POSTED BY OWNER (நேரடி உரிமையாளர் — தரகு இல்லை) அல்லது "
+                "POSTED BY MEDIATOR (உரிமையாளரின் சார்பில் இடைத்தரகர் பதிவிட்டது — பொருந்தக்கூடிய "
+                "தரகு விதிமுறைகளை நேரடியாக உறுதிப்படுத்தவும்) எனத் தெளிவாகக் காட்டப்படும்."
             )
         if any(k in s for k in ["பதிவு", "விற்ப", "சேர்க்க", "post", "list"]):
             return (
@@ -325,6 +330,8 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
                 "உங்களுக்கு என்ன உதவி வேண்டும்?"
             )
         if role == "Agent":
+            if not dealer_enabled():
+                return DEALER_UNAVAILABLE_MESSAGE
             return (
                 "சென்னை பகுதி முகவர் திட்டங்கள் மற்றும் வாடிக்கையாளர் தொடர்புகளை நிர்வகிக்க நான் உதவ முடியும். "
                 "எவ்வாறு உதவலாம்?"
@@ -333,16 +340,19 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
             return _snapshot_or_generic(grounding, is_ta)
         return (
             "வணக்கம்! நான் Reva AI, உங்கள் Restamp சொத்து உதவியாளர் (Agaram 2.5B தமிழ் மாதிரியால் இயக்கப்படுகிறது). "
-            "சென்னையில் வீடுகள் தேடுதல், 0% தரகு மற்றும் சொத்துப் பார்வைக்கு உதவ முடியும். என்னிடம் கேளுங்கள்!"
+            "இந்தியா முழுவதும் வீடுகள் தேடுதல், OWNER / MEDIATOR பதிவு விவரம் மற்றும் சொத்துப் பார்வைக்கு உதவ முடியும். என்னிடம் கேளுங்கள்!"
         )
 
     # English replies
-    if any(k in s for k in _PLAN_WORDS_EN) and not any(k in s for k in ["agent", "broker", "elite"]):
+    if not dealer_enabled() and any(k in s for k in ["agent", "broker", "dealer", "partner", "localities", "elite"]):
+        return DEALER_UNAVAILABLE_MESSAGE
+    if any(k in s for k in _PLAN_WORDS_EN) and not any(k in s for k in ["agent", "broker", "dealer", "elite"]):
         return "Here are the plans Restamp currently sells online:\n" + reva_svc.real_plan_lines()
-    if any(k in s for k in ["brokerage", "commission", "zero brokerage", "0%"]):
+    if any(k in s for k in ["brokerage", "commission", "zero brokerage", "0%", "mediator"]):
         return (
-            "Restamp is a direct 100% zero-brokerage platform. Buyers and tenants connect "
-            "directly with authentic property owners without middlemen or brokerage fees."
+            "Restamp charges 0% platform brokerage. Listings clearly show POSTED BY OWNER "
+            "(direct from the property owner with zero brokerage) or POSTED BY MEDIATOR "
+            "(posted by a mediator on behalf of the owner — please confirm any applicable brokerage terms directly)."
         )
 
     if any(k in s for k in ["list", "upload", "publish", "sell", "add property", "post"]):
@@ -361,7 +371,9 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
             "date and time slot. The owner receives instant notification to confirm or reschedule."
         )
 
-    if any(k in s for k in ["agent", "broker", "partner", "localities", "elite"]):
+    if any(k in s for k in ["agent", "broker", "dealer", "partner", "localities", "elite"]):
+        if not dealer_enabled():
+            return DEALER_UNAVAILABLE_MESSAGE
         return (
             "Restamp agent plans cover chosen Chennai localities with direct buyer access and a dedicated "
             "agent dashboard:\n" + reva_svc.real_plan_lines()
@@ -383,6 +395,8 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
             "What would you like assistance with?"
         )
     if role == "Agent":
+        if not dealer_enabled():
+            return DEALER_UNAVAILABLE_MESSAGE
         return (
             "I can assist you with agent locality plans, buyer leads, and the agent dashboard. "
             "How can I help your real estate business today?"
@@ -390,7 +404,7 @@ def _demo_reply(message: str, role: str, language: str, grounding: dict) -> str:
 
     return (
         "I'm Reva AI, your personal Restamp property assistant (powered by Agaram 2.5B). "
-        "I can help you search properties in Chennai, understand 0% brokerage, schedule site visits, or post a property. Ask me anything!"
+        "I can help you search properties across India, understand Owner & Mediator listings, schedule site visits, or post a property. Ask me anything!"
     )
 
 
@@ -403,7 +417,7 @@ def _snapshot_or_generic(grounding: dict, is_ta: bool) -> str:
         for card in snap.get("listings") or []:
             lines.append(f"• {card['title']} — {card['price_display']} · {card['locality']}, {card['city']}")
         if snap.get("total"):
-            lines.append("Open any property to see details and schedule a visit — no brokerage.")
+            lines.append("Open any property to see its Owner/Mediator label, details, and schedule a visit.")
         return "\n".join(lines)
     return (
         "தற்போது Restamp-ல் சரிபார்க்கப்பட்ட சொத்துகள் எதுவும் இந்தத் தேடலுக்குப் பொருந்தவில்லை. "

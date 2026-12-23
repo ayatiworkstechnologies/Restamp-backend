@@ -151,6 +151,11 @@ def render_invoice_pdf(invoice_data: dict) -> bytes:
     step(14)
     draw_text(320, y, f"User ID: #{invoice_data.get('user_id')}", size=9)
     step(13)
+    plan_role = str(payload.get("plan_role") or "").upper()
+    role_label = {"BUYER": "Buyer", "OWNER": "Owner", "BROKER": "Dealer"}.get(plan_role)
+    if role_label:
+        draw_text(320, y, f"Account Role: {role_label}", size=9)
+        step(13)
     if invoice_data.get("customer_phone"):
         draw_text(320, y, f"Phone: {invoice_data['customer_phone']}", size=9)
         step(13)

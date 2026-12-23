@@ -54,7 +54,7 @@ from ..models.properties import (
     PropertyMedia,
     RentTerms,
 )
-from ..schemas import INDIAN_PINCODE_ERROR, is_valid_indian_pincode, normalize_indian_pincode
+from ..schemas import INDIAN_PINCODE_ERROR, is_valid_indian_pincode, normalize_indian_pincode, normalize_posted_as
 from ..config import area_seeding_enabled
 from .localities import _sql_key, name_key
 from ..services.listings import format_price
@@ -806,6 +806,7 @@ def create_owner_listing(
     power_backup: str | None = None,
     facing: str | None = None,
     ownership_type: str | None = None,
+    posted_as: str = "OWNER",
     contact_phone: str | None = None,
     contact_email: str | None = None,
     rent_terms: dict | None = None,
@@ -822,6 +823,7 @@ def create_owner_listing(
     pincode = normalize_indian_pincode(pincode)
     if not pincode:
         raise ValueError(INDIAN_PINCODE_ERROR)
+    normalized_posted_as = normalize_posted_as(posted_as) or "OWNER"
     # A new submission must carry the exact map pin (pair + range), checked
     # before any mutation for the same atomicity reason.
     latitude, longitude = validate_coordinates(latitude, longitude)
@@ -895,6 +897,7 @@ def create_owner_listing(
         transaction_type=transaction_type,
         property_type=property_type,
         property_subtype=(property_subtype.strip() or None) if isinstance(property_subtype, str) else None,
+        posted_as=normalized_posted_as,
         verification_status="PENDING",
         listing_status="AVAILABLE",
         submitted_at=_utcnow_naive(),
@@ -1193,6 +1196,83 @@ def add_listing_photo(
     return media
 
 
+def owner_owns_listing_media(
+    db: Session, owner_id: int, listing_id: int, media_id: int
+) -> bool:
+    """True when media_id belongs strictly to listing_id owned by owner_id."""
+    if not owner_owns_listing(db, owner_id, listing_id):
+        return False
+    return (
+        db.query(PropertyMedia.id)
+        .filter(
+            PropertyMedia.id == media_id,
+            PropertyMedia.property_listing_id == listing_id,
+        )
+        .first()
+        is not None
+    )
+
+
+def replace_listing_photo(
+    db: Session,
+    owner_id: int,
+    listing_id: int,
+    replace_media_id: int,
+    url: str,
+    category: str | None,
+    mime_type: str | None,
+    byte_size: int | None,
+    public_id: str | None = None,
+    client_upload_id: str | None = None,
+) -> tuple[PropertyMedia | None, str | None]:
+    """Atomically replace one owned photo on the same listing.
+
+    Locks the listing row so concurrent uploads/deletes serialize cleanly.
+    Inserts the replacement row (preserving the replaced slot's order_index and
+    forcing moderation_status='PENDING') and deletes the old row inside the
+    same DB transaction. Returns ``(new_media, old_public_id)`` so the caller
+    can destroy the old stored file ONLY after DB commit succeeds.
+    Returns ``(None, None)`` if the listing or target media is not owned by
+    the caller (router maps to 404).
+    """
+    listing = _get_owned_listing_for_update(db, owner_id, listing_id)
+    if listing is None:
+        return None, None
+    old = (
+        db.query(PropertyMedia)
+        .filter(
+            PropertyMedia.id == replace_media_id,
+            PropertyMedia.property_listing_id == listing_id,
+        )
+        .first()
+    )
+    if old is None:
+        return None, None
+    old_order = old.order_index if old.order_index is not None else 0
+    old_public_id = old.public_id
+    media = PropertyMedia(
+        property_listing_id=listing_id,
+        url=url,
+        media_type="IMAGE",
+        order_index=old_order,
+        category=category,
+        mime_type=mime_type,
+        byte_size=byte_size,
+        public_id=public_id,
+        uploaded_by=owner_id,
+        uploaded_at=_utcnow_naive(),
+        client_upload_id=client_upload_id,
+        moderation_status="PENDING",
+    )
+    db.add(media)
+    db.flush()  # get media.id (duplicate client_upload_id raises IntegrityError)
+    db.delete(old)
+    db.flush()
+    if listing_photo_count(db, listing_id) > MAX_LISTING_PHOTOS:
+        raise ValueError(f"A listing can have at most {MAX_LISTING_PHOTOS} photos")
+    return media, old_public_id
+
+
 def find_uploaded_photo(
     db: Session, listing_id: int, client_upload_id: str | None
 ) -> PropertyMedia | None:
@@ -1264,7 +1344,7 @@ def _reconcile_media(
         .order_by(PropertyMedia.order_index, PropertyMedia.id)
         .all()
     )
-    existing_urls = {row.url for row in existing}
+    existing_urls = {str(row.url or "").strip() for row in existing if row.url}
     desired = _normalize_media_items(
         image_urls, photos, existing_urls, target_listing_id=listing_id
     )
@@ -1272,7 +1352,7 @@ def _reconcile_media(
     _reject_cross_listing_media_urls(db, new_urls, target_listing_id=listing_id)
     by_url: dict[str, list] = {}
     for row in existing:
-        by_url.setdefault(row.url, []).append(row)
+        by_url.setdefault(str(row.url or "").strip(), []).append(row)
     kept: list = []
     for item in desired:
         candidates = by_url.get(item["url"], [])
@@ -1377,6 +1457,9 @@ def update_owner_listing(
     )
     if phys is None:
         raise ValueError("listing has no physical property record")
+
+    if "posted_as" in updates:
+        raise ValueError("posted_as cannot be changed after listing creation")
 
     for field in _NON_NULLABLE_UPDATE_FIELDS:
         if field in updates and updates[field] is None:
@@ -2058,6 +2141,7 @@ def _row_to_dict(row) -> dict:
         "transaction_type": listing.transaction_type,
         "property_type": listing.property_type,
         "property_subtype": listing.property_subtype,
+        "posted_as": (listing.posted_as or "OWNER"),
         "price_paise": listing.price_paise,
         "price_period": listing.price_period,
         "price_display": format_price(listing.price_paise, listing.price_period),

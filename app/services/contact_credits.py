@@ -60,6 +60,14 @@ FREE_LIFETIME = 3
 
 
 def free_limit(db: Session) -> int:
+    """Authoritative Buyer free unlock limit: Admin-configured RESTAMP_BUYER_FREE
+    plan row when present; otherwise free_plan_allowances fallback."""
+    free_plan = db.query(Plan).filter(Plan.code == "RESTAMP_BUYER_FREE").first()
+    if free_plan is not None:
+        if free_plan.archived_at is not None or free_plan.status != "ACTIVE" or not free_plan.visible:
+            return 0
+        if free_plan.lead_limit is not None and free_plan.lead_limit >= 0:
+            return max(0, int(free_plan.lead_limit))
     return free_allowances.get_allowance(db, "BUYER")
 PACK_CODE = "RESTAMP_CONTACT_CREDITS_25"
 PACK_CREDITS = 25

@@ -214,11 +214,13 @@ def max_image_dimension() -> int:
 
 
 def size_exceeded_detail() -> str:
-    """Static 422 detail for an oversized upload (no client input)."""
+    """Static error detail for an oversized upload (no client input)."""
     cap = max_image_bytes()
+    if cap == 1024 * 1024:
+        return "Each photo must be 1 MB or smaller."
     if cap % (1024 * 1024) == 0:
-        return f"Image exceeds {cap // (1024 * 1024)} MB"
-    return f"Image exceeds {cap} bytes"
+        return f"Each photo must be {cap // (1024 * 1024)} MB or smaller."
+    return f"Each photo must be {cap} bytes or smaller."
 
 
 # JPEG start-of-frame markers carrying the frame size (all SOFn except

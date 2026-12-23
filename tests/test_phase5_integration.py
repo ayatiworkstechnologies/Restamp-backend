@@ -297,7 +297,7 @@ def test_regression_foundation_intact(client):
     } - {"alembic_version"}
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
     # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(tables) == 77  # 76 + user_roles (z2a3b4c5d6e7)
+    assert len(tables) == 80  # 77 metadata tables + conversations, messages, conversation_read_states
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "property_visits" in tables
@@ -307,7 +307,7 @@ def test_regression_foundation_intact(client):
             text("SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS "
                  "WHERE CONSTRAINT_SCHEMA = DATABASE()")
         ).fetchone()[0]
-        == 129
+        == 132  # 129 ORM metadata FKs + 3 conversation table FKs
     )
     idx = {
         r[0]
@@ -334,8 +334,8 @@ def test_regression_foundation_intact(client):
     from app.models import Base
 
     # Visits phase: 33 + property_visits. Viewed history: + viewed_properties.
-    # + refresh_tokens (Phase 6): refresh token table for session management
-    assert len(Base.metadata.tables) == 74
+    # + refresh_tokens (Phase 6) + account_deletion_requests + media_cleanup_tasks + user_locations
+    assert len(Base.metadata.tables) == 77
 
 
 def test_phase7_e2e_buyer_profile_owner_flow(client):

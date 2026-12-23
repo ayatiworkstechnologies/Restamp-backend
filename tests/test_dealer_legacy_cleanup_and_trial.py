@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import text
+
 from app.models import AgentLocationGroup, LocationMasterRecord, Payment, Plan, Subscription
-from tests.conftest import auth_header, register_phone
+from tests.conftest import auth_header, make_postcode, register_master_group, register_phone
 
 
 def _one_live_area(db) -> tuple[int, int]:
@@ -17,7 +19,22 @@ def _one_live_area(db) -> tuple[int, int]:
         )
         .first()
     )
-    assert rec is not None
+    if rec is None:
+        pc_id = make_postcode(db, "-dlct")
+        gid = register_master_group(db, pc_id, "Test Chennai Area")
+        grp = db.get(AgentLocationGroup, gid)
+        assert grp is not None
+        rec = (
+            db.query(LocationMasterRecord)
+            .filter(LocationMasterRecord.pincode == grp.pincode)
+            .first()
+        )
+        assert rec is not None
+        db.execute(
+            text("UPDATE location_master_records SET district='Chennai' WHERE id=:i"),
+            {"i": rec.id},
+        )
+        db.flush()
     grp = db.query(AgentLocationGroup).filter(AgentLocationGroup.pincode == rec.pincode).first()
     assert grp is not None
     return int(rec.id), int(grp.id)
@@ -72,20 +89,31 @@ def test_pin_group_free_trial_and_duplicate_claim_prevention(client):
     uid2 = c.get("/auth/me", headers=auth_header(tok2)).json()["id"]
 
     trial_plan = db.query(Plan).filter(Plan.code == "RESTAMP_AGENT_TRIAL").first()
-    if trial_plan is not None:
-        hist_pay = Payment(
-            user_id=uid2,
-            provider="FREE_TRIAL",
-            provider_payment_id=f"TRIAL-HIST-{uuid.uuid4().hex[:12]}",
-            amount_paise=0,
-            currency="INR",
-            status="SUCCESS",
-            plan_id=trial_plan.id,
-            idempotency_key=uuid.uuid4().hex,
+    if trial_plan is None:
+        trial_plan = Plan(
+            code="RESTAMP_AGENT_TRIAL",
+            name="Dealer Free Trial",
+            role="BROKER",
+            price_paise=0,
+            duration_days=None,
+            status="ACTIVE",
+            location_limit=1,
         )
-        db.add(hist_pay)
+        db.add(trial_plan)
         db.flush()
-        db.add(Subscription(user_id=uid2, plan_id=trial_plan.id, payment_id=hist_pay.id, status="EXPIRED"))
-        db.flush()
-        r_hist = c.post("/broker/trial", json={"group_id": group_id}, headers=auth_header(tok2))
-        assert r_hist.status_code == 409
+    hist_pay = Payment(
+        user_id=uid2,
+        provider="FREE_TRIAL",
+        provider_payment_id=f"TRIAL-HIST-{uuid.uuid4().hex[:12]}",
+        amount_paise=0,
+        currency="INR",
+        status="SUCCESS",
+        plan_id=trial_plan.id,
+        idempotency_key=uuid.uuid4().hex,
+    )
+    db.add(hist_pay)
+    db.flush()
+    db.add(Subscription(user_id=uid2, plan_id=trial_plan.id, payment_id=hist_pay.id, status="EXPIRED"))
+    db.flush()
+    r_hist = c.post("/broker/trial", json={"group_id": group_id}, headers=auth_header(tok2))
+    assert r_hist.status_code == 409

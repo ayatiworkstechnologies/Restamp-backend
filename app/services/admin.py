@@ -154,6 +154,7 @@ def list_listings(
     verification_status: str | None = None,
     listing_status: str | None = None,
     property_type: str | None = None,
+    posted_as: str | None = None,
     owner_user_id: int | None = None,
     q: str | None = None,
     include_removed: bool = False,
@@ -163,7 +164,7 @@ def list_listings(
     them). Removed (soft-deleted) listings only with include_removed."""
     base = listing_svc._location_joins(db.query(
         PropertyListing.id, PropertyListing.title, PropertyListing.property_type,
-        PropertyListing.transaction_type, PropertyListing.price_paise, PropertyListing.price_period,
+        PropertyListing.transaction_type, PropertyListing.posted_as, PropertyListing.price_paise, PropertyListing.price_period,
         PropertyListing.verification_status, PropertyListing.listing_status,
         PropertyListing.submitted_at, PropertyListing.deleted_at, PropertyListing.user_id,
         Locality.name.label("locality"), City.name.label("city"), Postcode.pincode,
@@ -176,6 +177,8 @@ def list_listings(
         base = base.filter(PropertyListing.listing_status == listing_status)
     if property_type is not None:
         base = base.filter(PropertyListing.property_type == property_type)
+    if posted_as is not None:
+        base = base.filter(PropertyListing.posted_as == posted_as)
     if owner_user_id is not None:
         base = base.filter(PropertyListing.user_id == owner_user_id)
     if q:
@@ -205,6 +208,7 @@ def list_listings(
             "title": r.title,
             "property_type": r.property_type,
             "transaction_type": r.transaction_type,
+            "posted_as": (r.posted_as or "OWNER"),
             "price_paise": r.price_paise,
             "price_period": r.price_period,
             "price_display": listing_svc.format_price(r.price_paise, r.price_period),

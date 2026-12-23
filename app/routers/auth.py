@@ -11,7 +11,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from .. import schemas
-from ..config import demo_otp_enabled, fixed_otp_in_production, otp_display_permitted, settings
+from ..config import (
+    DEALER_UNAVAILABLE_MESSAGE,
+    dealer_enabled,
+    demo_otp_enabled,
+    fixed_otp_in_production,
+    otp_display_permitted,
+    settings,
+)
 from ..db import get_db
 from ..models import AuthIdentity, AuditLog
 from ..security import (
@@ -141,10 +148,19 @@ def otp_verify(body: schemas.OTPVerify, request: Request, db: Session = Depends(
     if user is None:
         # The declared account type applies only to a brand-new account: it
         # never changes an existing account's poster type or mode.
+        requested_poster_type = capabilities.normalize_account_type(body.account_type)
+        if requested_poster_type == "BROKER" and not dealer_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "DEALER_UNAVAILABLE",
+                    "message": DEALER_UNAVAILABLE_MESSAGE,
+                },
+            )
         user = users_roles.create_user(
             db,
             display_name=body.phone,
-            poster_type=capabilities.normalize_account_type(body.account_type),
+            poster_type=requested_poster_type,
         )
         users_roles.link_identity(db, user.id, "phone", body.phone, verified_by="otp")
         db.commit()
@@ -171,25 +187,72 @@ def email_otp_request(
     return email_otp_service.request_email_otp(db, body.email, request=request)
 
 
-@router.post("/email/otp/verify", response_model=schemas.TokenOut)
+@router.post("/email/otp/verify", response_model=schemas.EmailOTPVerifyOut)
 def email_otp_verify(
     body: schemas.EmailOTPVerify,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Verify the 6-digit email OTP and authenticate (or bootstrap) the account."""
-    user = email_otp_service.verify_email_otp(
+    """Verify the 6-digit email OTP.
+
+    - Existing user: returns a normal authenticated TokenOut session.
+    - New email: does NOT create a permanent user row or issue a session;
+      returns a short-lived single-use `registration_token` for
+      POST /auth/email/complete-registration.
+    """
+    user, reg_info = email_otp_service.verify_email_otp(
         db,
         body.email,
         body.code,
         account_type=body.account_type,
         request=request,
     )
-    return _token_for(
+    if reg_info is not None:
+        return schemas.EmailOTPVerifyOut(
+            requires_registration=True,
+            registration_token=reg_info["registration_token"],
+            registration_expires_in=reg_info["registration_expires_in"],
+            verified_email=reg_info["verified_email"],
+            profile_completed=False,
+            available_roles=[],
+            pending_role=None,
+        )
+    tok = _token_for(
         db,
         user.id,
         amr="email_otp",
         request=request,
+    )
+    return schemas.EmailOTPVerifyOut(
+        requires_registration=False,
+        verified_email=user.email,
+        **tok.model_dump(),
+    )
+
+
+@router.post("/email/complete-registration", response_model=schemas.CompleteEmailRegistrationOut)
+def complete_email_registration(
+    body: schemas.CompleteEmailRegistrationIn,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Finalize deferred email registration in one transaction and issue session."""
+    user = email_otp_service.complete_email_registration(
+        db,
+        registration_token=body.registration_token,
+        display_name=body.display_name,
+        phone=body.phone,
+        role=body.role,
+    )
+    tok = _token_for(
+        db,
+        user.id,
+        amr="email_otp",
+        request=request,
+    )
+    return schemas.CompleteEmailRegistrationOut(
+        token=tok,
+        user=_me_out(db, user),
     )
 
 

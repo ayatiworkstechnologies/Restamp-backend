@@ -250,6 +250,7 @@ def _snapshots(db: Session, visits: list[PropertyVisit], viewer: str) -> list[di
                 "title": listing.title,
                 "price_paise": listing.price_paise,
                 "price_period": listing.price_period,
+                "posted_as": (listing.posted_as or "OWNER"),
                 "property_type": listing.property_type,
                 "locality": li["locality"],
                 "city": li["city"],

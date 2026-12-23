@@ -260,14 +260,8 @@ def ensure_can_reveal(
 
 
 def catalogue(db: Session) -> list[dict]:
-    """Return active visible Buyer plans from DB (seeding default RESTAMP
-    plans once if missing), using DB-configured price & credit limits."""
-    from . import free_allowances
-
-    for p in ALL:
-        row = _plan_row(db, p)
-        if row.code == FREE.code:
-            row.lead_limit = free_allowances.get_allowance(db, "BUYER")
+    """Return active visible Buyer plans from DB as configured by Admin.
+    Never overwrites Admin-configured limits or prices."""
     rows = (
         db.query(Plan)
         .filter(
@@ -276,7 +270,7 @@ def catalogue(db: Session) -> list[dict]:
             Plan.visible.is_(True),
             Plan.archived_at.is_(None),
         )
-        .order_by(Plan.price_paise.asc(), Plan.id.asc())
+        .order_by(Plan.sort_order.asc(), Plan.price_paise.asc(), Plan.id.asc())
         .all()
     )
     items = []
@@ -287,11 +281,15 @@ def catalogue(db: Session) -> list[dict]:
                 "code": bp.code,
                 "name": bp.name,
                 "price_paise": bp.price_paise,
+                "mrp_paise": row.mrp_paise,
                 "duration_days": bp.duration_days,
                 "lead_limit": bp.lead_limit,
                 "credits": bp.lead_limit,
                 "leads_label": bp.leads_label,
-                "is_free": row.code == FREE.code,
+                "features": list(row.features or []),
+                "recommended": bool(row.recommended),
+                "badge": row.badge,
+                "is_free": row.price_paise == 0,
             }
         )
     return items

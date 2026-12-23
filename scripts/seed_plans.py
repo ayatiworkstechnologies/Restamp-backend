@@ -22,7 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from app.config import _is_local_database_url, settings  # noqa: E402
+from app.config import _is_local_database_url, free_owner_posting_limit, settings  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.models import Plan, PlanVersion  # noqa: E402
 from app.services import agent_plans, buyer_plans  # noqa: E402
@@ -58,6 +58,13 @@ def catalogue() -> list[dict]:
     rows.append(dict(code=t.code, role="BROKER", name=t.name, description="1 locality, free trial", price_paise=0,
                      duration_days=None, location_limit=t.locality_limit, sort_order=99, visible=False,
                      features=["1 locality"]))
+    owner_free = free_owner_posting_limit()
+    if owner_free > 0:
+        desc = f"{owner_free} free property post{'s' if owner_free != 1 else ''}"
+        rows.append(dict(code="RESTAMP_OWNER_FREE", role="OWNER", name="Free Plan",
+                         description=desc, price_paise=0, mrp_paise=None, recommended=False,
+                         duration_days=None, listing_limit=owner_free, sort_order=-1,
+                         features=[desc, "Unlimited Leads", "No payment required"]))
     for i, (code, name, mrp, rupees, days, limit, feats) in enumerate(OWNER_TIERS):
         rows.append(dict(code=code, role="OWNER", name=name,
                          description="Unlimited property posts" if limit == -1 else f"{limit} property post{'s' if limit != 1 else ''}",

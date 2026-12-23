@@ -65,9 +65,9 @@ def test_similar_no_private_info(client):
         assert "user_id" not in item and "phone" not in str(item).lower()
         assert set(item.keys()) <= {
             "listing_id", "title", "price_paise", "price_period", "price_display",
-            "transaction_type", "property_type", "property_subtype", "construction_status", "description",
+            "transaction_type", "property_type", "property_type_label", "property_subtype", "construction_status", "description",
             "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
             "locality", "sub_locality", "city", "district", "state", "state_code",
             "pincode", "location_label", "cover_image_url", "photo_count",
-            "contact_accessible", "contact_access_reason",
+            "posted_as", "contact_accessible", "contact_access_reason",
         }

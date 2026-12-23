@@ -32,7 +32,42 @@ log = logging.getLogger("restamp.invoices")
 
 _GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z0-9]{13}$")
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-_UNPAID_PROVIDERS = ("ADMIN", "BYPASS", "TRIAL")
+_UNPAID_PROVIDERS = ("SIMULATED", "BYPASS", "DEMO", "ADMIN", "FREE_TRIAL", "FREE_PLAN")
+
+_KIND_TO_ROLE = {
+    "buyer": "BUYER",
+    "credits": "BUYER",
+    "owner": "OWNER",
+    "agent": "BROKER",
+    "broker": "BROKER",
+    "dealer": "BROKER",
+}
+
+
+def normalize_role_filter(role: str | None) -> str | None:
+    if role is None:
+        return None
+    val = str(role).strip().upper()
+    if val in ("DEALER", "AGENT"):
+        val = "BROKER"
+    if val not in ("BUYER", "OWNER", "BROKER"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid role filter. Expected BUYER, OWNER, or BROKER.",
+        )
+    return val
+
+
+def resolve_payment_role(payment: Payment, plan: Plan | None = None) -> str | None:
+    """Reliably resolve the role tied to a payment without guessing unknown history."""
+    if plan is not None and plan.role in ("BUYER", "OWNER", "BROKER"):
+        return str(plan.role)
+    meta = payment.checkout_metadata if isinstance(payment.checkout_metadata, dict) else None
+    if meta:
+        kind = str(meta.get("kind") or "").strip().lower()
+        if kind in _KIND_TO_ROLE:
+            return _KIND_TO_ROLE[kind]
+    return None
 
 
 def _now() -> datetime:
@@ -406,7 +441,7 @@ def ensure_invoice_for_payment(db: Session, payment: Payment) -> Invoice | None:
             if is_gst
             else "GST is not applicable/charged separately: GSTIN is not configured (total matches amount paid)."
         ),
-        "plan_role": plan.role if plan else None,
+        "plan_role": resolve_payment_role(payment, plan),
         "period_start": sub.start_date.isoformat() if sub and sub.start_date else None,
         "period_end": sub.end_date.isoformat() if sub and sub.end_date else None,
         "razorpay_order_id": payment.provider_order_id,
@@ -603,10 +638,21 @@ def render_invoice_pdf_bytes(db: Session, invoice_id: int) -> tuple[str, bytes]:
     return f"{inv.invoice_number}.pdf", pdf_svc.render_invoice_pdf(data)
 
 
-def render_user_payment_invoice_pdf(db: Session, user_id: int, payment_id: int) -> tuple[str, bytes]:
+def render_user_payment_invoice_pdf(
+    db: Session,
+    user_id: int,
+    payment_id: int,
+    *,
+    role: str | None = None,
+) -> tuple[str, bytes]:
     row = db.get(Payment, int(payment_id))
     if row is None or row.user_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    norm_role = normalize_role_filter(role)
+    if norm_role is not None:
+        plan = db.get(Plan, int(row.plan_id)) if row.plan_id else None
+        if resolve_payment_role(row, plan) != norm_role:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     if row.provider in _UNPAID_PROVIDERS or row.status != "SUCCESS":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -617,6 +663,120 @@ def render_user_payment_invoice_pdf(db: Session, user_id: int, payment_id: int) 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
     data = _invoice_out(inv)
     return f"{inv.invoice_number}.pdf", pdf_svc.render_invoice_pdf(data)
+
+
+def queue_automatic_invoice_email(
+    db: Session,
+    invoice: Invoice | None,
+    *,
+    role: str | None = None,
+) -> dict:
+    """Idempotently queue the verified payment invoice PDF email to the user's
+    registered email address. Never raises so payment activation cannot be reversed."""
+    if invoice is None:
+        return {"queued": False, "reason": "no_invoice"}
+    if invoice.provider in _UNPAID_PROVIDERS:
+        return {"queued": False, "reason": "unpaid_provider"}
+    if not email_providers.get_provider().enabled:
+        log.warning("Invoice email skipped for %s: email provider is disabled", invoice.invoice_number)
+        return {"queued": False, "reason": "email_disabled"}
+
+    dedupe_key = f"invoice:{int(invoice.id)}:auto_delivery"
+    existing = (
+        db.query(EmailOutbox)
+        .filter(EmailOutbox.user_id == int(invoice.user_id), EmailOutbox.dedupe_key == dedupe_key)
+        .first()
+    )
+    if existing is not None:
+        return {"queued": False, "reason": "already_queued", "outbox_id": int(existing.id)}
+
+    verified_email = (
+        db.query(UserEmail.email)
+        .filter(UserEmail.user_id == int(invoice.user_id), UserEmail.verified_at.isnot(None))
+        .order_by(UserEmail.verified_at.desc())
+        .scalar()
+    )
+    user_row = db.get(User, int(invoice.user_id))
+    target_email = (verified_email or (user_row.email if user_row else None) or invoice.customer_email or "").strip().lower()
+    if not target_email or not _is_valid_email(target_email):
+        log.warning("Invoice email skipped for %s: no valid registered email for user %s", invoice.invoice_number, invoice.user_id)
+        return {"queued": False, "reason": "no_recipient_email"}
+
+    snap = invoice.snapshot_payload if isinstance(invoice.snapshot_payload, dict) else {}
+    resolved_role = (role or snap.get("plan_role") or "").upper()
+    role_label = {"BUYER": "Buyer", "OWNER": "Owner", "BROKER": "Dealer"}.get(resolved_role, "Account")
+    target_kind = {"BUYER": "BUYER_PLANS", "OWNER": "OWNER_PAYMENTS"}.get(resolved_role, "ACCOUNT")
+    amount_rupees = int(invoice.total_paise or 0) / 100.0
+    plan_label = invoice.plan_name or invoice.plan_code or "Subscription Plan"
+    message = (
+        f"Thank you for your {role_label} purchase on RESTAMP. "
+        f"Your invoice {invoice.invoice_number} for {plan_label} "
+        f"(Payment ref: {invoice.transaction_id or '-'}, Amount: INR {amount_rupees:,.2f}) is attached as a PDF."
+    )
+
+    now = _now()
+    sp = db.begin_nested()
+    try:
+        delivery = InvoiceDelivery(
+            invoice_id=int(invoice.id),
+            user_id=int(invoice.user_id),
+            channel="EMAIL",
+            recipient_email=target_email[:254],
+            status="QUEUED",
+            initiated_by_admin_id=None,
+            created_at=now,
+        )
+        db.add(delivery)
+        db.flush()
+
+        outbox = EmailOutbox(
+            user_id=int(invoice.user_id),
+            notification_id=None,
+            category="ACCOUNT",
+            template="INVOICE_DELIVERY",
+            to_email=target_email[:254],
+            payload={
+                "invoice_id": int(invoice.id),
+                "delivery_id": int(delivery.id),
+                "message": message,
+                "target": target_kind,
+            },
+            dedupe_key=dedupe_key,
+            status="PENDING",
+            attempts=0,
+            next_attempt_at=now,
+            created_at=now,
+        )
+        db.add(outbox)
+        db.flush()
+
+        delivery.email_outbox_id = int(outbox.id)
+        db.flush()
+        sp.commit()
+    except IntegrityError:
+        sp.rollback()
+        existing_after = (
+            db.query(EmailOutbox)
+            .filter(EmailOutbox.user_id == int(invoice.user_id), EmailOutbox.dedupe_key == dedupe_key)
+            .first()
+        )
+        return {
+            "queued": False,
+            "reason": "already_queued",
+            "outbox_id": int(existing_after.id) if existing_after is not None else None,
+        }
+    except Exception as exc:
+        sp.rollback()
+        log.error("Failed to queue automatic invoice email for %s: %s", invoice.invoice_number, type(exc).__name__)
+        return {"queued": False, "reason": "enqueue_error"}
+
+    try:
+        from ..worker import wake_email_worker
+        wake_email_worker()
+    except Exception:
+        pass
+
+    return {"queued": True, "delivery_id": int(delivery.id), "outbox_id": int(outbox.id), "recipient_email": target_email[:254]}
 
 
 def deliver_invoice(

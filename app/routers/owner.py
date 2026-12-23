@@ -116,6 +116,7 @@ def create_listing(
             power_backup=body.power_backup,
             facing=body.facing,
             ownership_type=body.ownership_type,
+            posted_as=body.posted_as,
             contact_phone=body.contact_phone,
             contact_email=body.contact_email,
             description=body.description,
@@ -332,16 +333,20 @@ async def upload_listing_photo(
     file: UploadFile = File(...),
     category: str = Form("Living Room"),
     client_upload_id: str | None = Form(None),
+    replace_media_id: int | None = Form(None),
     db: Session = Depends(get_db),
     owner_id: int = Depends(require_poster),
 ):
     """Upload one photo file for the caller's own listing (multipart/form-data).
 
-    Fields: file (image bytes), category (one of the 7 photo categories),
+    Fields: file (image bytes, max 1 MB), category (one of the 7 photo categories),
     client_upload_id (optional, 1-64 of [A-Za-z0-9_.:-]): a stable key for
     this one photo. Repeating an upload with the same key (a retry after a
     lost response) stores nothing new and returns the stored photo with
     replayed=true and HTTP 200, so retries can never duplicate a photo.
+    replace_media_id (optional): atomically replaces one existing photo row on
+    THIS listing (same owner) inside one DB transaction, enabling safe 20/20
+    photo replacement without deleting the old photo before upload succeeds.
     The listing must belong to the authenticated owner (else 404, same as the
     detail endpoint). First photo on a listing becomes cover (order_index 0);
     later uploads append without touching the existing cover.
@@ -365,8 +370,12 @@ async def upload_listing_photo(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="Invalid client_upload_id")
 
+    if replace_media_id is not None and replace_media_id <= 0:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail="Invalid replace_media_id")
+
     # Ownership before external side effects: a foreign listing_id fails
-    # with 404 before any Cloudinary upload is spent or stored.
+    # with 404 before any storage upload is spent or stored.
     if not owner_svc.owner_owns_listing(db, owner_id, listing_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     # Idempotent retry: this exact photo is already stored -> return it.
@@ -374,24 +383,28 @@ async def upload_listing_photo(
     if existing is not None:
         response.status_code = status.HTTP_200_OK
         return _photo_out(existing, replayed=True)
-    # Gallery cap before any storage is spent (re-checked under the row lock
-    # in add_listing_photo for concurrent uploads).
-    if owner_svc.listing_photo_count(db, listing_id) >= MAX_LISTING_PHOTOS:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            detail=f"A listing can have at most {MAX_LISTING_PHOTOS} photos")
+    # Narrow replacement check: target media must belong to THIS exact listing.
+    if replace_media_id is not None:
+        if not owner_svc.owner_owns_listing_media(db, owner_id, listing_id, replace_media_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    else:
+        # Gallery cap before any storage is spent (re-checked under the row lock
+        # in add_listing_photo for concurrent uploads).
+        if owner_svc.listing_photo_count(db, listing_id) >= MAX_LISTING_PHOTOS:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"A listing can have at most {MAX_LISTING_PHOTOS} photos")
 
-    # Stream with a hard cap (MIME validated above; never trust the filename).
+    # Stream with a hard 1 MB cap on actual received bytes (never trust Content-Length).
     chunks: list[bytes] = []
     total = 0
-    max_bytes = storage_svc.max_image_bytes()  # RESTAMP_PHOTO_MAX_BYTES
+    max_bytes = storage_svc.max_image_bytes()  # RESTAMP_PHOTO_MAX_BYTES (max 1 MB)
     while True:
         chunk = await file.read(max(max_bytes // 10, 65536))
         if not chunk:
             break
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                detail=storage_svc.size_exceeded_detail())
+            raise HTTPException(status_code=413, detail=storage_svc.size_exceeded_detail())
         chunks.append(chunk)
     data = b"".join(chunks)
     if not data:
@@ -432,13 +445,22 @@ async def upload_listing_photo(
         log.warning("listing photo storage failed")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload failed")
 
+    old_public_id: str | None = None
     try:
-        media = owner_svc.add_listing_photo(
-            db, owner_id, listing_id,
-            url=secure_url,
-            category=canonical_category, mime_type=mime, byte_size=byte_size,
-            public_id=public_id, client_upload_id=upload_key,
-        )
+        if replace_media_id is not None:
+            media, old_public_id = owner_svc.replace_listing_photo(
+                db, owner_id, listing_id, replace_media_id,
+                url=secure_url,
+                category=canonical_category, mime_type=mime, byte_size=byte_size,
+                public_id=public_id, client_upload_id=upload_key,
+            )
+        else:
+            media = owner_svc.add_listing_photo(
+                db, owner_id, listing_id,
+                url=secure_url,
+                category=canonical_category, mime_type=mime, byte_size=byte_size,
+                public_id=public_id, client_upload_id=upload_key,
+            )
         if media is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         db.commit()
@@ -468,6 +490,9 @@ async def upload_listing_photo(
         db.rollback()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload failed")
 
+    # Best-effort cleanup of replaced file ONLY after DB commit succeeded.
+    if old_public_id:
+        storage_svc.delete_photo(old_public_id)
     return _photo_out(media)
 
 

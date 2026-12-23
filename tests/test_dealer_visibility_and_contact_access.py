@@ -21,6 +21,7 @@ from tests.conftest import (
     fresh_pincode,
     grant_test_posting_plan,
     paired_locality,
+    register_master_group,
     register_phone,
 )
 
@@ -41,6 +42,7 @@ def _create_verified_listing(c, owner_h: dict, title: str, pincode: str) -> int:
             "locality": paired_locality(c, pincode),
             "city": "Chennai",
             "pincode": pincode,
+            "contact_phone": "+919840410001",
             "latitude": 13.0827,
             "longitude": 80.2707,
         },
@@ -98,7 +100,13 @@ def _grant_pin_subscription(
         text("SELECT id FROM agent_location_groups WHERE pincode = :p LIMIT 1"), {"p": pincode}
     ).scalar()
     if group_id is None:
-        group_id = session.execute(text("SELECT id FROM agent_location_groups LIMIT 1")).scalar()
+        pc_id = session.execute(
+            text("SELECT id FROM postcodes WHERE pincode = :p LIMIT 1"), {"p": pincode}
+        ).scalar()
+        if pc_id is not None:
+            group_id = register_master_group(session, int(pc_id))
+        else:
+            group_id = session.execute(text("SELECT id FROM agent_location_groups LIMIT 1")).scalar()
     session.add(
         DealerPinSubscription(
             user_id=dealer_uid,
@@ -130,6 +138,11 @@ def test_dealer_sees_all_eligible_properties_and_contact_requires_active_pin(cli
             text("SELECT DISTINCT pincode FROM postcodes WHERE pincode IS NOT NULL LIMIT 2")
         ).fetchall()
     ]
+    while len(pins) < 2:
+        p = fresh_pincode(c)
+        paired_locality(c, p, f"DVis{len(pins)}")
+        if p not in pins:
+            pins.append(p)
     assert len(pins) == 2
     pin_a, pin_b = pins[0], pins[1]
     lid_a = _create_verified_listing(c, oh, "DealerVis PinA", pin_a)

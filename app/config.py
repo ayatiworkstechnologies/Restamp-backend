@@ -254,23 +254,25 @@ class Settings:
     MEDIA_ROOT: str = _get("RESTAMP_MEDIA_ROOT", "/tmp/restamp-media")
     MEDIA_URL_PREFIX: str = "/media"
 
-    # Where NEW property-photo uploads go: "cloudinary" (default, unchanged
-    # behaviour) or "local" (server disk under MEDIA_ROOT, served at
-    # MEDIA_URL_PREFIX). Existing rows are never migrated: each row's own
-    # public_id ("local:" prefix or a Cloudinary id) decides how it is
-    # deleted, so Cloudinary credentials stay required for legacy photos.
+    # Where NEW property-photo uploads go: "local" (DEFAULT — Ubuntu server
+    # disk under MEDIA_ROOT, served at MEDIA_URL_PREFIX). "cloudinary" is
+    # legacy-only and is NOT the intended Restamp deployment mode; missing
+    # RESTAMP_PHOTO_STORAGE never activates Cloudinary. Existing rows are
+    # never migrated: each row's own public_id ("local:" prefix or legacy
+    # Cloudinary id) decides how it is deleted, so Cloudinary deletion
+    # compatibility stays intact for historical media.
     # Any other value is refused at startup (validate_security_config).
-    PHOTO_STORAGE: str = _get("RESTAMP_PHOTO_STORAGE", "cloudinary").strip().lower()
+    PHOTO_STORAGE: str = _get("RESTAMP_PHOTO_STORAGE", "local").strip().lower()
     # Absolute public base URL that local photo URLs are built from, e.g.
     # "https://api.restamp.in" -> https://api.restamp.in/media/<id>/<file>.
     # REQUIRED (https) for local mode in production: request.base_url is
     # never used there, because behind Nginx it is the internal upstream
     # (http://127.0.0.1:8000) and would be stored permanently in the DB.
     MEDIA_PUBLIC_BASE_URL: str = _get("RESTAMP_MEDIA_PUBLIC_BASE_URL", "").strip()
-    # Per-photo limits for EVERY upload (local and Cloudinary). Kept as raw
-    # strings: parse_photo_limit() parses them, startup refuses a malformed
-    # or out-of-range value (validate_photo_storage_config), and unset keeps
-    # the historical defaults (10 MB; 10000 px per side).
+    # Per-photo limits for EVERY upload. Kept as raw strings:
+    # parse_photo_limit() parses them, startup refuses a malformed or
+    # out-of-range value (validate_photo_storage_config), and unset keeps
+    # the defaults (1 MB = 1048576 bytes max; 10000 px per side; 20 photos max).
     PHOTO_MAX_BYTES_RAW: str = _get("RESTAMP_PHOTO_MAX_BYTES", "")
     PHOTO_MAX_DIMENSION_RAW: str = _get("RESTAMP_PHOTO_MAX_DIMENSION", "")
 
@@ -309,6 +311,12 @@ class Settings:
     # aliases). Default OFF; ignored in production (area_seeding_enabled()),
     # so it can never switch on in a deployed environment by accident.
     AREA_SEEDING_ENABLED: bool = _get("RESTAMP_AREA_SEEDING_ENABLED", "0") == "1"
+
+    # Temporarily disables Dealer (BROKER) customer-facing visibility, new
+    # registrations, and new Dealer trials/purchases while preserving all
+    # existing Dealer accounts, historical records, settlement callbacks,
+    # location master tables, and Admin Panel access. Default OFF ("0").
+    DEALER_ENABLED: bool = _get("RESTAMP_DEALER_ENABLED", "0") == "1"
 
     # Public interactive API docs (/docs, /redoc, /openapi.json) in
     # production. Development always has them. Production only with an
@@ -649,6 +657,17 @@ def demo_payment_enabled() -> bool:
     return False
 
 
+DEALER_UNAVAILABLE_MESSAGE = (
+    "Dealer services are temporarily unavailable on Restamp. "
+    "Your existing account and transaction history remain preserved."
+)
+
+
+def dealer_enabled() -> bool:
+    """Whether Dealer (BROKER) registration, plans, and new purchases are enabled."""
+    return bool(settings.DEALER_ENABLED)
+
+
 def area_seeding_enabled() -> bool:
     """TEMPORARILY DISABLED — Chennai area seeding paused.
 
@@ -837,7 +856,10 @@ PHOTO_STORAGE_MODES = ("cloudinary", "local")
 # (default, minimum, maximum) for the per-photo limits. The byte default is
 # the historical 10 MB contract; the upper bounds stop a typo from turning
 # the upload endpoint into a memory sink (uploads are buffered in memory).
-PHOTO_MAX_BYTES_LIMITS = (10 * 1024 * 1024, 64 * 1024, 50 * 1024 * 1024)
+# Strict per-photo cap: 1 MB (1,048,576 bytes). Upper bound also locked to
+# 1 MB so env overrides cannot silently relax the per-photo contract; 20 photos
+# at 1 MB each yields a maximum combined upload size of 20 MB.
+PHOTO_MAX_BYTES_LIMITS = (1 * 1024 * 1024, 64 * 1024, 1 * 1024 * 1024)
 # 10000 px per side covers current phone cameras (e.g. 8160x6120) while
 # refusing decompression-bomb dimensions that would choke client decoders.
 PHOTO_MAX_DIMENSION_LIMITS = (10000, 256, 30000)

@@ -259,7 +259,7 @@ def test_lead_on_removed_listing_stays_visible_with_real_details(client):
     assert removed["listing_removed"] is True
     real = {"title": "OL1", "price_paise": 100, "price_period": "TOTAL", "property_type": "APARTMENT"}
     assert {k: removed["listing"][k] for k in real} == real
-    assert set(removed["listing"]) == set(real) | {"locality", "city"}
+    assert set(removed["listing"]) == set(real) | {"locality", "city", "posted_as"}
     live = _lead_for(body, live_lid)[0]
     assert live["listing_removed"] is False and live["listing"]["title"] == "OL2"
     # The removed listing's leads stay filterable and updatable by its owner.
@@ -360,7 +360,7 @@ def test_buyer_enquiry_snapshot_has_buyer_fields_only(client):
     lid, _, _ = seed_owner_listing(session)
     buyer = fresh_buyer(c)
     created = _enquire(c, buyer, lid)
-    buyer_listing = {"title", "price_paise", "price_period", "price_display", "property_type", "locality", "city", "cover_image_url"}
+    buyer_listing = {"title", "price_paise", "price_period", "price_display", "property_type", "posted_as", "locality", "city", "cover_image_url"}
     assert set(created["listing"]) == buyer_listing
     listed = c.get("/buyer/enquiries", headers=auth_header(buyer["access_token"])).json()
     assert set(listed["items"][0]["listing"]) == buyer_listing

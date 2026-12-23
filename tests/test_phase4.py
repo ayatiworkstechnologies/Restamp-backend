@@ -257,7 +257,7 @@ def test_schema_regression_29_tables(client):
                   "WHERE TABLE_SCHEMA = DATABASE()")
         ).fetchall()
     } - {"alembic_version"}
-    assert len(tables) == 77  # 76 + user_roles (z2a3b4c5d6e7)
+    assert len(tables) == 80  # 77 metadata tables + conversations, messages, conversation_read_states
     assert "viewed_properties" in tables
     assert "saved_properties" in tables
     assert "rent_terms" in tables

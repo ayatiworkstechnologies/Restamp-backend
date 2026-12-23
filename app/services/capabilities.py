@@ -160,12 +160,29 @@ def free_owner_allowance(db: Session, user_id: int) -> int:
     currently hold an active non-trial paid OWNER subscription. Owners with
     expired/cancelled subscriptions regain eligibility up to the configured
     allowance minus their previously consumed free posts.
+
+    Precedence:
+    1. Admin-configured `RESTAMP_OWNER_FREE` row in `plans` (authoritative once
+       present; if paused/hidden/archived or listing_limit=0, returns 0).
+    2. `RESTAMP_FREE_OWNER_POSTING_LIMIT` env var fallback ONLY when no
+       `RESTAMP_OWNER_FREE` row exists in `plans`.
+    3. `free_plan_allowances` table (`OWNER`) fallback.
     """
     if get_poster_type(db, user_id) != "OWNER" and "OWNER" not in users_roles.get_available_roles(db, user_id):
         return 0
     found = _posting_plan(db, user_id, "OWNER")
-    if found is not None and not found[2]:
+    if found is not None and not found[2] and found[1].code != "RESTAMP_OWNER_FREE":
         return 0
+    free_plan = db.query(Plan).filter(Plan.code == "RESTAMP_OWNER_FREE").first()
+    if free_plan is not None:
+        if free_plan.archived_at is not None or free_plan.status != "ACTIVE" or not free_plan.visible:
+            return 0
+        if free_plan.listing_limit is None or free_plan.listing_limit < 0:
+            return 0
+        return max(0, int(free_plan.listing_limit))
+    env_limit = free_owner_posting_limit()
+    if env_limit > 0:
+        return env_limit
     return free_allowances.get_allowance(db, "OWNER")
 
 

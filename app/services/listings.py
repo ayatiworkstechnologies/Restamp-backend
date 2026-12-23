@@ -7,14 +7,17 @@ detail responses carry only a phone-sanitized owner display name (or null).
 """
 from __future__ import annotations
 
+import math
 import re
 
 from sqlalchemy import asc, desc, func, or_
 from sqlalchemy.orm import Session
 
 from ..models import (
+    AmenityMaster,
     City,
     District,
+    DistrictMaster,
     Locality,
     PhysicalProperty,
     Postcode,
@@ -24,8 +27,29 @@ from ..models import (
     Taluk,
     Village,
 )
+from .search_query import (
+    STANDARD_PROPERTY_TYPES,
+    apply_parsed_text_query,
+    apply_property_type_condition,
+    canonical_property_type_label,
+    escape_like_term,
+    parse_search_query,
+    relevance_score_expr,
+)
 
 MAX_PAGE_SIZE = 100
+DEFAULT_RECOMMENDATION_RADII_KM: tuple[float, ...] = (5.0, 10.0, 25.0, 50.0, 100.0, 250.0)
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance between two WGS84 coordinates in kilometres."""
+    r = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
 def format_price(price_paise: int, period: str) -> str:
@@ -89,11 +113,7 @@ def apply_listing_filters(
     if deal is not None:
         q = q.filter(PropertyListing.transaction_type == deal)
     if property_type is not None:
-        norm_pt = property_type.strip().upper()
-        if norm_pt in {"HOUSE", "VILLA", "HOME", "HOME_VILLA", "HOME / VILLA"}:
-            q = q.filter(PropertyListing.property_type.in_(("HOUSE", "VILLA")))
-        else:
-            q = q.filter(PropertyListing.property_type == norm_pt)
+        q = apply_property_type_condition(q, property_type)
     if construction_status is not None:
         q = q.filter(PropertyListing.construction_status == construction_status)
     if furnishing is not None:
@@ -127,34 +147,16 @@ def apply_listing_filters(
     if max_price_paise is not None:
         q = q.filter(PropertyListing.price_paise <= max_price_paise)
     if query is not None:
-        # Smart multi-term text search: normalize whitespace, split into at
-        # most 5 terms, and require EVERY term (AND) to match ANY searchable
-        # field (OR): title, description, effective locality, sub-locality,
-        # address line, city, district, state, pincode.
-        for term in query.split()[:5]:
-            like = f"%{escape_like_term(term)}%"
-            q = q.filter(
-                or_(
-                    PropertyListing.title.ilike(like, escape="\\"),
-                    PropertyListing.description.ilike(like, escape="\\"),
-                    PropertyListing.property_subtype.ilike(like, escape="\\"),
-                    effective_loc.ilike(like, escape="\\"),
-                    PhysicalProperty.sub_locality.ilike(like, escape="\\"),
-                    PhysicalProperty.address_line.ilike(like, escape="\\"),
-                    City.name.ilike(like, escape="\\"),
-                    District.name.ilike(like, escape="\\"),
-                    State.name.ilike(like, escape="\\"),
-                    Postcode.pincode.ilike(like, escape="\\"),
-                )
-            )
+        q, _ = apply_parsed_text_query(
+            q,
+            query,
+            effective_loc,
+            has_explicit_property_type=property_type is not None,
+            has_explicit_bedrooms=bedrooms is not None or bedrooms_min is not None,
+            has_explicit_furnishing=furnishing is not None,
+            has_explicit_construction_status=construction_status is not None,
+        )
     return q
-
-
-def escape_like_term(term: str) -> str:
-    """Escape MySQL LIKE specials so the term matches literally."""
-    return (
-        term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    )
 
 
 def _card_row(row) -> dict:
@@ -186,6 +188,8 @@ def _card_row(row) -> dict:
         "transaction_type": listing.transaction_type,
         "property_type": listing.property_type,
         "property_subtype": listing.property_subtype,
+        "property_type_label": canonical_property_type_label(listing.property_type, listing.property_subtype),
+        "posted_as": (listing.posted_as or "OWNER"),
         "construction_status": listing.construction_status,
         "description": listing.description,
         "area_value": area_value,
@@ -333,7 +337,7 @@ def attach_dealer_contact_access_to_detail(
     return detail
 
 
-def apply_sort(q, sort: str):
+def apply_sort(q, sort: str, parsed_query=None):
     if sort == "price_asc":
         return q.order_by(asc(PropertyListing.price_paise), desc(PropertyListing.id))
     if sort == "price_desc":
@@ -342,6 +346,10 @@ def apply_sort(q, sort: str):
         return q.order_by(asc(PhysicalProperty.area_value), desc(PropertyListing.id))
     if sort == "area_desc":
         return q.order_by(desc(PhysicalProperty.area_value), desc(PropertyListing.id))
+    if parsed_query is not None and parsed_query.raw:
+        score = relevance_score_expr(parsed_query, _effective_locality_expr())
+        if score is not None:
+            return q.order_by(desc(score), desc(PropertyListing.id))
     return q.order_by(desc(PropertyListing.id))  # relevance: newest first, deterministic
 
 
@@ -358,18 +366,325 @@ def search_listings(
     if postcode_ids is not None and not postcode_ids:
         return [], 0
     sort = filters.pop("sort", "relevance")
+    parsed_query = parse_search_query(filters.get("query"))
     base = _visible(_location_joins(db.query(*_CARD_COLUMNS)))
     if postcode_ids is not None:
         base = base.filter(PhysicalProperty.postcode_id.in_(postcode_ids))
     base = apply_listing_filters(base, **filters)
     total = base.with_entities(func.count(func.distinct(PropertyListing.id))).scalar() or 0
     rows = (
-        apply_sort(base, sort)
+        apply_sort(base, sort, parsed_query=parsed_query)
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
     return [_card_row(r) for r in rows], total
+
+
+def search_nearby_recommendations(
+    db: Session,
+    *,
+    near_lat: float,
+    near_lng: float,
+    page: int = 1,
+    page_size: int = 20,
+    radius_km: float | None = None,
+    expand_radius: bool = False,
+    min_results: int | None = None,
+    postcode_ids: list[int] | None = None,
+    **filters,
+) -> tuple[list[dict], int]:
+    """Location-prioritised recommendations using existing visibility rules.
+
+    - Strictly enforces ``_visible`` (VERIFIED + AVAILABLE + not deleted).
+    - Reads ``PhysicalProperty.latitude/longitude`` internally for ranking ONLY
+      and never attaches exact coordinates to the returned cards.
+    - When ``expand_radius`` is True (or ``radius_km`` is None), progressively
+      expands across 5 -> 10 -> 25 -> 50 -> 100 -> 250 km, deduplicating by
+      ``listing_id``, closest first, and falls back to general eligible India
+      listings if fewer than ``min_results`` match within all radii.
+    - Does not persist user coordinates anywhere.
+    """
+    if postcode_ids is not None and not postcode_ids:
+        return [], 0
+    filters.pop("sort", None)
+    target_count = max(1, min(MAX_PAGE_SIZE, int(min_results or page_size or 12)))
+
+    base = _visible(_location_joins(db.query(*_CARD_COLUMNS, PhysicalProperty.latitude, PhysicalProperty.longitude)))
+    if postcode_ids is not None:
+        base = base.filter(PhysicalProperty.postcode_id.in_(postcode_ids))
+    base = apply_listing_filters(base, **filters)
+    rows = base.order_by(desc(PropertyListing.id)).all()
+
+    with_distance: list[tuple[float, int, dict]] = []
+    without_coords: list[tuple[int, dict]] = []
+    for full_row in rows:
+        card_vals = full_row[:-2]
+        prop_lat, prop_lng = full_row[-2], full_row[-1]
+        card = _card_row(card_vals)
+        if prop_lat is not None and prop_lng is not None:
+            try:
+                dist = _haversine_km(float(near_lat), float(near_lng), float(prop_lat), float(prop_lng))
+                card["distance_km"] = round(dist, 1)
+                with_distance.append((dist, int(card["listing_id"]), card))
+                continue
+            except (TypeError, ValueError):
+                pass
+        card["distance_km"] = None
+        without_coords.append((int(card["listing_id"]), card))
+
+    # Closest first; tie-break deterministically by newest listing id.
+    with_distance.sort(key=lambda item: (item[0], -item[1]))
+
+    if radius_km is not None and not expand_radius:
+        matched = [card for dist, _lid, card in with_distance if dist <= float(radius_km)]
+        total = len(matched)
+        start = (page - 1) * page_size
+        return matched[start : start + page_size], total
+
+    # Progressive radius expansion: 5 -> 10 -> 25 -> 50 -> 100 -> 250 km.
+    radii = (
+        tuple(sorted({float(radius_km), *DEFAULT_RECOMMENDATION_RADII_KM}))
+        if radius_km is not None
+        else DEFAULT_RECOMMENDATION_RADII_KM
+    )
+    selected: list[dict] = []
+    seen_ids: set[int] = set()
+    for r in radii:
+        for dist, lid, card in with_distance:
+            if lid in seen_ids or dist > r:
+                continue
+            seen_ids.add(lid)
+            selected.append(card)
+        if len(selected) >= target_count:
+            break
+
+    # Append remaining distance-ordered properties (beyond max radius), then
+    # general India listings without coordinates so recommendations stay populated.
+    if len(selected) < target_count or page > 1:
+        for _dist, lid, card in with_distance:
+            if lid not in seen_ids:
+                seen_ids.add(lid)
+                selected.append(card)
+        for lid, card in without_coords:
+            if lid not in seen_ids:
+                seen_ids.add(lid)
+                selected.append(card)
+
+    total = len(selected)
+    start = (page - 1) * page_size
+    return selected[start : start + page_size], total
+
+
+def search_suggestions(
+    db: Session,
+    query: str,
+    *,
+    deal: str | None = None,
+    state: str | None = None,
+    district: str | None = None,
+    limit: int = 10,
+) -> list[dict]:
+    """Live pan-India autocomplete combining property types, BHK, amenities, locations, and matching listings."""
+    cleaned = " ".join(str(query or "").split()).strip()
+    if not cleaned:
+        return []
+    low = cleaned.lower()
+    suggestions: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _push(item: dict) -> None:
+        if len(suggestions) >= limit:
+            return
+        k = (item["kind"], item["label"].lower())
+        if k in seen_keys:
+            return
+        seen_keys.add(k)
+        suggestions.append(item)
+
+    # 1. Property type suggestions (including synonyms like Flat -> Apartment, Villa -> Home / Villa).
+    type_aliases: list[tuple[str, str, str, tuple[str, ...]]] = [
+        ("Apartment", "APARTMENT", "Property Type", ("apartment", "flat", "penthouse")),
+        ("Home / Villa", "HOME_VILLA", "Property Type (Home & Villa)", ("home", "villa", "house", "independent house")),
+        ("Builder Floor", "BUILDER_FLOOR", "Property Type", ("builder floor", "builder")),
+        ("Plot", "PLOT", "Property Type", ("plot", "residential plot")),
+        ("Land", "AGRICULTURAL_LAND", "Property Type", ("land", "agricultural land", "farmland")),
+        ("Studio Apartment", "STUDIO_APARTMENT", "Property Type", ("studio", "studio apartment")),
+        ("Commercial", "COMMERCIAL", "Property Type", ("commercial", "office", "shop", "showroom", "warehouse")),
+    ]
+    for label, code, subtitle, keys in type_aliases:
+        if any(low in kw or kw.startswith(low) for kw in keys):
+            _push({
+                "kind": "PROPERTY_TYPE",
+                "label": label,
+                "subtitle": subtitle,
+                "query": label,
+                "property_type": code,
+            })
+
+    # 2. BHK / configuration suggestions.
+    m_bhk = re.match(r"^([1-9])\s*(?:b|bh|bhk)?$", low)
+    if m_bhk:
+        n = int(m_bhk.group(1))
+        _push({
+            "kind": "BHK",
+            "label": f"{n} BHK Properties",
+            "subtitle": "BHK Configuration",
+            "query": f"{n} BHK",
+            "bedrooms": n,
+        })
+        _push({
+            "kind": "BHK",
+            "label": f"{n} BHK Apartment",
+            "subtitle": "Configuration & Type",
+            "query": f"{n} BHK Apartment",
+            "property_type": "APARTMENT",
+            "bedrooms": n,
+        })
+        _push({
+            "kind": "BHK",
+            "label": f"{n} BHK Home / Villa",
+            "subtitle": "Configuration & Type",
+            "query": f"{n} BHK Villa",
+            "property_type": "HOME_VILLA",
+            "bedrooms": n,
+        })
+
+    # 3. Amenity suggestions from AmenityMaster (plus standard amenities).
+    esc = escape_like_term(low)
+    amenity_rows = (
+        db.query(AmenityMaster.name)
+        .filter(func.lower(AmenityMaster.name).like(f"%{esc}%", escape="\\"))
+        .order_by(AmenityMaster.name)
+        .limit(3)
+        .all()
+    )
+    for (am_name,) in amenity_rows:
+        _push({
+            "kind": "AMENITY",
+            "label": am_name,
+            "subtitle": "Feature / Amenity",
+            "query": am_name,
+        })
+    if "swimming" in low or "pool" in low:
+        _push({
+            "kind": "AMENITY",
+            "label": "Swimming Pool",
+            "subtitle": "Feature / Amenity",
+            "query": "Swimming Pool",
+        })
+
+    # 4. Pan-India locations: States, Districts, Cities & Localities from live listings + location masters.
+    state_rows = (
+        db.query(State.name)
+        .filter(
+            or_(
+                func.lower(State.name).like(f"%{esc}%", escape="\\"),
+                func.lower(State.code) == low,
+            )
+        )
+        .order_by(State.name)
+        .limit(3)
+        .all()
+    )
+    for (st_name,) in state_rows:
+        _push({
+            "kind": "LOCATION",
+            "label": st_name,
+            "subtitle": "State / UT",
+            "query": st_name,
+            "state": st_name,
+        })
+
+    dist_q = (
+        db.query(DistrictMaster.name, State.name)
+        .join(State, DistrictMaster.state_id == State.id)
+        .filter(DistrictMaster.is_active.is_(True), func.lower(DistrictMaster.name).like(f"%{esc}%", escape="\\"))
+    )
+    if state and state.strip():
+        dist_q = dist_q.filter(func.lower(State.name) == state.strip().lower())
+    for dist_name, st_name in dist_q.order_by(DistrictMaster.name).limit(4).all():
+        _push({
+            "kind": "LOCATION",
+            "label": f"{dist_name}, {st_name}",
+            "subtitle": "District",
+            "query": dist_name,
+            "state": st_name,
+            "district": dist_name,
+        })
+
+    effective_loc = _effective_locality_expr()
+    loc_q = (
+        _visible(_location_joins(
+            db.query(
+                effective_loc.label("locality"),
+                City.name.label("city"),
+                District.name.label("district"),
+                State.name.label("state"),
+                Postcode.pincode.label("pincode"),
+            ).select_from(PropertyListing)
+        ))
+        .filter(
+            or_(
+                effective_loc.ilike(f"%{esc}%", escape="\\"),
+                City.name.ilike(f"%{esc}%", escape="\\"),
+                District.name.ilike(f"%{esc}%", escape="\\"),
+                Postcode.pincode.like(f"{esc}%"),
+            )
+        )
+    )
+    if state and state.strip():
+        loc_q = loc_q.filter(func.lower(State.name) == state.strip().lower())
+    if district and district.strip():
+        loc_q = loc_q.filter(func.lower(District.name) == district.strip().lower())
+    for row in loc_q.distinct().limit(4).all():
+        loc_label = ", ".join(p for p in (row.locality, row.city, row.state) if p)
+        _push({
+            "kind": "LOCATION",
+            "label": loc_label or row.pincode,
+            "subtitle": f"Location · {row.pincode}" if row.pincode else "Location",
+            "query": row.locality or row.city or row.pincode,
+            "state": row.state,
+            "district": row.district,
+            "city": row.city,
+            "locality": row.locality,
+            "pincode": row.pincode,
+        })
+
+    # 5. Top matching verified listings across India.
+    remaining = max(0, limit - len(suggestions))
+    listing_limit = max(3, remaining)
+    cards, _ = search_listings(
+        db,
+        page=1,
+        page_size=listing_limit,
+        deal=deal,
+        state=state,
+        district=district,
+        query=cleaned,
+        sort="relevance",
+    )
+    cards = attach_media_metadata(db, cards)
+    for c in cards:
+        if len(suggestions) >= limit:
+            break
+        _push({
+            "kind": "LISTING",
+            "label": c["title"],
+            "subtitle": f"{c['price_display']} · {c['location_label']}",
+            "query": c["title"],
+            "property_type": c["property_type"],
+            "state": c.get("state"),
+            "district": c.get("district"),
+            "city": c.get("city"),
+            "locality": c.get("locality"),
+            "pincode": c.get("pincode"),
+            "listing_id": c["listing_id"],
+            "price_display": c["price_display"],
+            "cover_image_url": c.get("cover_image_url"),
+        })
+
+    return suggestions[:limit]
 
 
 def _safe_owner_name(db: Session, user_id: int) -> str | None:

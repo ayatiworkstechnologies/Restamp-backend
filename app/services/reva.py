@@ -33,6 +33,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled
 from ..models import Enquiry, PropertyListing, PropertyVisit, SavedProperty
 from . import buyer_plans
 from . import listings as listing_svc
@@ -192,7 +193,7 @@ def _snapshot_summary(filters: dict, total: int, locality: str | None) -> str:
     if filters.get("deal"):
         parts.append(f"for {filters['deal'].lower()}")
     what = " ".join(parts) if parts else "properties"
-    where = f" in {locality}" if locality else " in Chennai"
+    where = f" in {locality}" if locality else " across India"
     return f"{total} verified {what}{where} are listed right now"
 
 
@@ -214,6 +215,9 @@ def signed_in_context(db: Session, user_id: int) -> list[str]:
     except Exception:
         return lines
     if role == "BROKER":
+        if not dealer_enabled():
+            lines.append(DEALER_UNAVAILABLE_MESSAGE)
+            return lines
         try:
             status = agent_plan_svc.status_for(db, user_id)
             if status.get("has_plan"):
@@ -294,6 +298,11 @@ def real_plan_lines() -> str:
         + ("unlimited owner contacts" if p.lead_limit is None else f"up to {p.lead_limit} owner contacts")
         for p in buyer_plans.ALL
     ]
+    if not dealer_enabled():
+        return (
+            "Buyer plans (owner-contact quota):\n" + "\n".join(buyer_items)
+            + "\nThere are currently no owner subscription plans sold online; owners list properties free."
+        )
     agent_items = [
         f"• {p.name} — ₹{p.price_paise // 100:,}, {p.duration_days} days, {p.locality_limit} localities"
         for p in agent_plan_svc.PLANS

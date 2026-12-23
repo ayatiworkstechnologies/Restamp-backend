@@ -277,6 +277,7 @@ def test_photo_upload_respects_ownership_and_validation_for_free_owner(client, m
 def test_concurrent_free_owner_postings_never_exceed_two(monkeypatch):
     monkeypatch.setenv("RESTAMP_FREE_OWNER_POSTING_LIMIT", "2")
 
+    created_loc_ids: dict[str, int] = {}
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO users (display_name, poster_type) VALUES ('Concurrent Free Owner', 'OWNER')"))
         uid = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
@@ -293,8 +294,30 @@ def test_concurrent_free_owner_postings_never_exceed_two(monkeypatch):
                 "LIMIT 1"
             )
         ).fetchone()
-        assert loc_row is not None
-        locality_name, city_name, pincode = loc_row
+        if loc_row is None:
+            conn.execute(text("INSERT INTO cities (name) VALUES ('ConcurrentCity')"))
+            cid = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO districts (city_id, name) VALUES (:c, 'ConcurrentDist')"), {"c": cid})
+            did = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO taluks (district_id, name) VALUES (:d, 'ConcurrentTaluk')"), {"d": did})
+            tid = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO villages (taluk_id, name) VALUES (:t, 'ConcurrentVillage')"), {"t": tid})
+            vid = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO localities (village_id, name) VALUES (:v, 'ConcurrentLocality')"), {"v": vid})
+            lid_loc = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            conn.execute(text("INSERT INTO postcodes (locality_id, pincode) VALUES (:l, '600999')"), {"l": lid_loc})
+            pid_loc = conn.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+            created_loc_ids = {
+                "city": cid,
+                "district": did,
+                "taluk": tid,
+                "village": vid,
+                "locality": lid_loc,
+                "postcode": pid_loc,
+            }
+            locality_name, city_name, pincode = "ConcurrentLocality", "ConcurrentCity", "600999"
+        else:
+            locality_name, city_name, pincode = loc_row
 
     try:
         barrier = threading.Barrier(3, timeout=20)
@@ -371,3 +394,10 @@ def test_concurrent_free_owner_postings_never_exceed_two(monkeypatch):
             conn.execute(text("DELETE FROM physical_properties WHERE user_id=:u"), {"u": uid})
             conn.execute(text("DELETE FROM user_current_role WHERE user_id=:u"), {"u": uid})
             conn.execute(text("DELETE FROM users WHERE id=:u"), {"u": uid})
+            if created_loc_ids:
+                conn.execute(text("DELETE FROM postcodes WHERE id=:i"), {"i": created_loc_ids["postcode"]})
+                conn.execute(text("DELETE FROM localities WHERE id=:i"), {"i": created_loc_ids["locality"]})
+                conn.execute(text("DELETE FROM villages WHERE id=:i"), {"i": created_loc_ids["village"]})
+                conn.execute(text("DELETE FROM taluks WHERE id=:i"), {"i": created_loc_ids["taluk"]})
+                conn.execute(text("DELETE FROM districts WHERE id=:i"), {"i": created_loc_ids["district"]})
+                conn.execute(text("DELETE FROM cities WHERE id=:i"), {"i": created_loc_ids["city"]})

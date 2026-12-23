@@ -644,14 +644,29 @@ def _resolve_choice(
     postcodes rows are linked/created only after the limit has passed."""
     existing = set(broker_svc.active_postcode_ids(db, user_id)) if user_id else set()
     if group_ids:
+        from ..models import Postcode
+
         groups, labels, unknown = _group_choice(db, group_ids)
         if not groups:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=NOT_SERVED)
-        kept = sorted({int(g.postcode_id) for g in groups
-                       if g.postcode_id is not None and int(g.postcode_id) in existing})
+        existing_by_pin: dict[str, int] = {}
+        if existing:
+            for pc_id, pc_pin in db.query(Postcode.id, Postcode.pincode).filter(Postcode.id.in_(existing)):
+                existing_by_pin.setdefault(pc_pin, int(pc_id))
+
+        def _kept_postcode_id(g) -> int | None:
+            if g.postcode_id is not None and int(g.postcode_id) in existing:
+                return int(g.postcode_id)
+            return existing_by_pin.get(g.pincode)
+
+        kept = sorted({pid for g in groups if (pid := _kept_postcode_id(g)) is not None})
+        kept_pins = {g.pincode for g in groups if _kept_postcode_id(g) is not None}
         kept_keys = set(_slots(db, kept))
-        extra = {_group_key(g) for g in groups
-                 if g.postcode_id is None or int(g.postcode_id) not in existing} - kept_keys
+        extra = {
+            _group_key(g)
+            for g in groups
+            if g.pincode not in kept_pins and _group_key(g) not in kept_keys
+        }
         _check_limit(db, plan, kept, extra, "locations")
         postcode_ids = _materialize(db, groups) if materialize else []
         return postcode_ids, sorted(labels), unknown, []

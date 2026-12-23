@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .. import schemas
+from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled
 from ..db import get_db
 from ..deps import require_broker
 from ..security import ensure_active_user, get_current_user_id
@@ -52,7 +53,7 @@ from ..services import listings as listing_svc
 from ..services import localities as locality_svc
 from ..services import rate_limit as rl_svc
 from ..models import PhysicalProperty, PropertyListing
-from .buyer import ConstructionStatus, Deal, PropType, Sort
+from .buyer import ConstructionStatus, Deal, FurnishingType, PropType, Sort
 
 router = APIRouter(prefix="/broker", tags=["broker"])
 
@@ -123,6 +124,14 @@ def start_agent_trial(
     """Start the agent free trial with one area: unlimited owner numbers,
     properties in that area only. 409 if a plan is active or the trial was
     already used; 410 if PIN group_id is sent; 422 if the area is not served."""
+    if not dealer_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "DEALER_UNAVAILABLE",
+                "message": DEALER_UNAVAILABLE_MESSAGE,
+            },
+        )
     result = agent_plan_svc.start_trial(db, user_id, body.locality, body.group_id, area_id=body.area_id)
     db.commit()
     return result
@@ -132,12 +141,16 @@ def start_agent_trial(
 def list_agent_plans():
     """Public catalogue of purchasable agent plans (locality coverage,
     price, validity). The free trial is not sold online."""
+    if not dealer_enabled():
+        return {"items": []}
     return {"items": agent_plan_svc.catalogue()}
 
 
 @router.get("/pricing")
 def get_agent_pin_pricing(db: Session = Depends(get_db)):
     """Public per-PIN pricing configured by admins for 30-day and 60-day durations."""
+    if not dealer_enabled():
+        return {"currency": "INR", "items": []}
     return {"currency": "INR", "items": agent_pricing_svc.list_pricing(db)}
 
 
@@ -202,8 +215,11 @@ def list_broker_listings(
     broker_id: int = Depends(require_broker),
     deal: Deal | None = Query(default=None),
     property_type: PropType | None = Query(default=None),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=255),
     locality: str | None = Query(default=None, max_length=255),
     pincodes: list[str] | None = Query(default=None),
+    pincode: str | None = Query(default=None, max_length=10),
     city: str | None = Query(default=None, max_length=255),
     bedrooms: int | None = Query(default=None, ge=0, le=20),
     bedrooms_min: int | None = Query(default=None, ge=0, le=20),
@@ -211,6 +227,7 @@ def list_broker_listings(
     max_price_paise: int | None = Query(default=None, ge=0),
     q: str | None = Query(default=None, max_length=255),
     construction_status: ConstructionStatus | None = Query(default=None),
+    furnishing: FurnishingType | None = Query(default=None),
     sort: Sort = Query(default="relevance"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -238,14 +255,18 @@ def list_broker_listings(
         postcode_ids=target_postcodes,
         deal=deal,
         property_type=property_type,
+        state=state,
+        district=district,
         locality=locality,
         city=city,
+        pincode=pincode,
         bedrooms=bedrooms,
         bedrooms_min=bedrooms_min,
         min_price_paise=min_price_paise,
         max_price_paise=max_price_paise,
         query=q,
         construction_status=construction_status,
+        furnishing=furnishing,
         sort=sort,
     )
     if count_only:
@@ -307,10 +328,12 @@ def reveal_broker_listing_contact(
     rl_svc.comm_limit(db, "listing_contact", broker_id, request)
     owner_id, owner_phone = contact_svc.find_owner(db, listing_id)
     owner_name = listing_svc._safe_owner_name(db, owner_id)
+    posted_as = contact_svc.listing_posted_as(db, listing_id)
     if owner_id == broker_id:
         return schemas.ListingContactRevealOut(
             phone=owner_phone,
             owner_name=owner_name,
+            posted_as=posted_as,
             own_listing=True,
             unlock_status="OWN_LISTING",
         )
@@ -321,5 +344,6 @@ def reveal_broker_listing_contact(
     return schemas.ListingContactRevealOut(
         phone=phone,
         owner_name=owner_name,
+        posted_as=posted_as,
         unlock_status="DEALER_AREA",
     )

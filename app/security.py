@@ -20,6 +20,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 TOKEN_TYPE = "access"
 ADMIN_TOKEN_TYPE = "admin_access"
+EMAIL_REG_TOKEN_TYPE = "email_registration"
 # Authentication-method marker for sessions issued by the production fixed
 # OTP (RESTAMP_PRODUCTION_FIXED_OTP=1) or controlled server Demo OTP. Such a
 # session is an ordinary-user session only: app.deps refuses it on every
@@ -73,6 +74,63 @@ def create_admin_access_token(
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM), int(
         timedelta(minutes=ttl_minutes).total_seconds()
     )
+
+
+def create_email_registration_token(
+    reg_id: int, email: str, jti: str, ttl_seconds: int = 900
+) -> tuple[str, int]:
+    """Mint a purpose-scoped, single-use-DB-backed email registration token.
+
+    Carries `type=email_registration` (never `access` or `admin_access`), so
+    decode_token() and decode_admin_token() structurally reject it on every
+    protected endpoint.
+    """
+    ttl = max(60, int(ttl_seconds))
+    expires = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+    payload = {
+        "sub": str(int(reg_id)),
+        "email": str(email),
+        "jti": str(jti),
+        "type": EMAIL_REG_TOKEN_TYPE,
+        "exp": expires,
+    }
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM), ttl
+
+
+def decode_email_registration_token(token: str) -> dict:
+    """Validate an email registration token; reject access/admin/expired/invalid tokens."""
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "REGISTRATION_TOKEN_EXPIRED",
+                "message": "Your verification session has expired. Please verify your email again.",
+            },
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "REGISTRATION_TOKEN_INVALID",
+                "message": "Invalid verification session. Please verify your email again.",
+            },
+        )
+    if (
+        payload.get("type") != EMAIL_REG_TOKEN_TYPE
+        or not payload.get("sub")
+        or not payload.get("email")
+        or not payload.get("jti")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "REGISTRATION_TOKEN_INVALID",
+                "message": "Invalid verification session. Please verify your email again.",
+            },
+        )
+    return payload
 
 
 def decode_token(token: str) -> dict:

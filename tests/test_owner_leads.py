@@ -28,9 +28,9 @@ def seed_owner_listing(session, verification="VERIFIED", status="AVAILABLE"):
         text(
             "INSERT INTO property_listings (physical_property_id, user_id, title, "
             "price_paise, price_period, verification_status, listing_status, transaction_type, "
-            "property_type) VALUES (:pp, :u, 'OL1', 100, 'TOTAL', :v, :s, 'BUY', 'APARTMENT')"
+            "property_type, contact_phone) VALUES (:pp, :u, 'OL1', 100, 'TOTAL', :v, :s, 'BUY', 'APARTMENT', :cp)"
         ),
-        {"pp": pp, "u": owner, "v": verification, "s": status},
+        {"pp": pp, "u": owner, "v": verification, "s": status, "cp": owner_phone},
     )
     session.flush()
     lid = session.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]
@@ -174,9 +174,9 @@ def test_leads_isolated_by_selected_property(client):
         text(
             "INSERT INTO property_listings (physical_property_id, user_id, title, "
             "price_paise, price_period, verification_status, listing_status, transaction_type, "
-            "property_type) VALUES (:pp, :u, 'OL2', 200, 'TOTAL', 'VERIFIED', 'AVAILABLE', 'BUY', 'APARTMENT')"
+            "property_type, contact_phone) VALUES (:pp, :u, 'OL2', 200, 'TOTAL', 'VERIFIED', 'AVAILABLE', 'BUY', 'APARTMENT', :cp)"
         ),
-        {"pp": pp, "u": owner},
+        {"pp": pp, "u": owner, "cp": owner_phone},
     )
     session.flush()
     lid2 = session.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]

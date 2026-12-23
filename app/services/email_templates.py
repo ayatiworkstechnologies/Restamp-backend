@@ -80,6 +80,8 @@ _TARGET_PATHS = {
     "OWNER_LISTING": "/owner/dashboard/properties",
     "BUYER_ENQUIRY": "/activity",
     "BUYER_VISIT": "/activity",
+    "BUYER_PLANS": "/plans",
+    "OWNER_PAYMENTS": "/owner/dashboard/payments",
     "ACCOUNT": "/profile",
 }
 
@@ -300,7 +302,10 @@ def render(template: str, *, message: str | None = None, target_kind: str | None
         if not text:
             raise ValueError("email has no message")
         paragraphs = [text[:600]]
-        link = link_for("ACCOUNT" if spec.category == "ACCOUNT" else target_kind)
+        if template == "INVOICE_DELIVERY" and target_kind in ("BUYER_PLANS", "OWNER_PAYMENTS", "ACCOUNT"):
+            link = link_for(target_kind)
+        else:
+            link = link_for("ACCOUNT" if spec.category == "ACCOUNT" else target_kind)
     return (
         spec.subject,
         _text(spec.heading, paragraphs, code, spec.button, link),

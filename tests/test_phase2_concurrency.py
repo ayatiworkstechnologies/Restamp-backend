@@ -75,18 +75,28 @@ def _stored(uid):
         return conn.execute(text("SELECT poster_type FROM users WHERE id=:u"), {"u": uid}).scalar()
 
 
+def _stored_roles(uid) -> set[str]:
+    with engine.connect() as conn:
+        return {
+            r[0]
+            for r in conn.execute(text("SELECT role FROM user_roles WHERE user_id=:u"), {"u": uid}).fetchall()
+        }
+
+
 def test_concurrent_claims_exactly_one_wins(user_id):
     results = _race(user_id, lambda db, role: capabilities.claim_poster_type(db, user_id, role))
     errors = {r: v for r, v in results.items() if isinstance(v, HTTPException)}
-    winners = [r for r in results if r not in errors]
-    assert len(winners) == 1, results
-    (loser, exc), = errors.items()
-    assert exc.status_code == 409 and exc.detail["code"] == "POSTER_TYPE_CONFLICT"
-    assert _stored(user_id) == winners[0]
+    assert not errors, results
+    # Row lock ensures users.poster_type is atomically claimed once by the first writer
+    # while multi-role capabilities let OWNER and BROKER coexist cleanly in user_roles.
+    assert _stored(user_id) in ("OWNER", "BROKER")
+    assert {"OWNER", "BROKER"} <= _stored_roles(user_id)
 
 
 def test_concurrent_try_claims_exactly_one_true(user_id):
     results = _race(user_id, lambda db, role: capabilities.try_claim(db, user_id, role))
-    assert sorted(results.values()) == [False, True], results
+    assert sorted(results.values()) == [True, True], results
+    assert _stored(user_id) in ("OWNER", "BROKER")
+    assert {"OWNER", "BROKER"} <= _stored_roles(user_id)
     winner = [r for r, ok in results.items() if ok][0]
     assert _stored(user_id) == winner

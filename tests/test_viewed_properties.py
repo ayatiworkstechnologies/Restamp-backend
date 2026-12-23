@@ -24,10 +24,11 @@ def _seed_listing(session, title="Viewed Listing", status="AVAILABLE",
     pc = make_postcode(session, f"-vl-{_view_n['i']}")
     session.execute(text("INSERT INTO users (display_name) VALUES ('Owner')"))
     owner = session.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]
+    owner_phone = f"+91900{owner:07d}"
     session.execute(
         text("INSERT INTO auth_identities (user_id, provider, provider_identifier) "
              "VALUES (:u, 'phone', :p)"),
-        {"u": owner, "p": f"+91900{owner:07d}"},
+        {"u": owner, "p": owner_phone},
     )
     session.execute(
         text("INSERT INTO physical_properties (postcode_id, user_id) VALUES (:p, :u)"),
@@ -38,10 +39,10 @@ def _seed_listing(session, title="Viewed Listing", status="AVAILABLE",
         text(
             "INSERT INTO property_listings "
             "(physical_property_id, user_id, title, price_paise, price_period, "
-            "verification_status, listing_status, transaction_type, property_type) "
-            "VALUES (:pp, :u, :t, 100, 'TOTAL', :v, :s, 'BUY', 'APARTMENT')"
+            "verification_status, listing_status, transaction_type, property_type, contact_phone) "
+            "VALUES (:pp, :u, :t, 100, 'TOTAL', :v, :s, 'BUY', 'APARTMENT', :cp)"
         ),
-        {"pp": pp, "u": owner, "t": title, "v": verification, "s": status},
+        {"pp": pp, "u": owner, "t": title, "v": verification, "s": status, "cp": owner_phone},
     )
     session.flush()
     return session.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]

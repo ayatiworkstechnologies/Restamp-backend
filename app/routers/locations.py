@@ -47,13 +47,24 @@ def list_indian_states(
 
 @router.get("/districts", response_model=schemas.DistrictOptionsOut)
 def list_districts(
-    state_id: int = Query(ge=1),
+    state_id: int | None = Query(default=None, ge=1),
+    state: str | None = Query(default=None, max_length=100),
     q: str | None = Query(default=None, max_length=100),
-    limit: int = Query(default=20, ge=1, le=50),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
-    """Districts recorded under ``state_id`` only (never another state's)."""
-    return {"items": suggest_svc.list_districts(db, state_id, q, limit)}
+    """Districts recorded under ``state_id`` (or ``state`` name/code) only."""
+    resolved_id = state_id
+    if resolved_id is None and state and state.strip():
+        resolved_id = suggest_svc.resolve_state_id(db, state)
+        if resolved_id is None:
+            return {"items": []}
+    if resolved_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="state_id or state is required",
+        )
+    return {"items": suggest_svc.list_districts(db, resolved_id, q, limit)}
 
 
 @router.get("/localities", response_model=schemas.LocalityOptionsOut)
