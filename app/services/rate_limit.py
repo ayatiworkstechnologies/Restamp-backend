@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, Request, status
 from sqlalchemy import Connection, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..config import is_production, settings
@@ -115,6 +116,12 @@ def ip_bucket_id(request: Request) -> str:
     return hmac.new(_hmac_key(), network.encode(), hashlib.sha256).hexdigest()
 
 
+def email_bucket_id(normalized_email: str) -> str:
+    """HMAC-SHA256 (hex) of a normalized email address for rate-limit buckets.
+    Avoids storing plaintext email PII in `rate_limit_windows`."""
+    return hmac.new(_hmac_key(), f"email:{normalized_email}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _now() -> datetime:
     # Naive UTC like every other timestamp in this codebase.
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
@@ -156,17 +163,32 @@ def check_and_hit(db: Session, bucket_key: str, limits: tuple[Limit, ...]) -> No
         start = _window_start(now, lim.seconds)
         dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "mysql")
         if dialect_name == "mysql":
+            import time as _time
+
             stmt = (
                 mysql_insert(RateLimitWindow)
                 .values(bucket_key=bucket_key, window_start=start, hit_count=1)
                 .on_duplicate_key_update(hit_count=RateLimitWindow.hit_count + 1)
             )
-            db.execute(stmt)
-            row = (
-                db.query(RateLimitWindow)
-                .filter(RateLimitWindow.bucket_key == bucket_key, RateLimitWindow.window_start == start)
-                .one()
-            )
+            for attempt in range(5):
+                try:
+                    db.execute(stmt)
+                    row = (
+                        db.query(RateLimitWindow)
+                        .filter(
+                            RateLimitWindow.bucket_key == bucket_key,
+                            RateLimitWindow.window_start == start,
+                        )
+                        .one()
+                    )
+                    break
+                except OperationalError as exc:
+                    errno = getattr(getattr(exc, "orig", None), "args", [None])[0]
+                    if errno in (1213, 1205) and attempt < 4:
+                        db.rollback()
+                        _time.sleep(0.01 * (attempt + 1))
+                        continue
+                    raise
         else:
             row = (
                 db.query(RateLimitWindow)

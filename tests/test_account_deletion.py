@@ -86,15 +86,30 @@ def _register_email_user(client, session, mail_provider: MemoryProvider, email: 
     otp = _extract_latest_otp(session, mail_provider, email)
     ver = client.post("/auth/email/otp/verify", json={"email": email, "code": otp})
     assert ver.status_code == 200, ver.text
-    tok = ver.json()
-    headers = auth_header(tok["access_token"])
+    body = ver.json()
+    if body.get("requires_registration"):
+        reg_token = body.get("registration_token")
+        assert reg_token, f"Expected registration_token in {body}"
+        comp = client.post(
+            "/auth/email/complete-registration",
+            json={
+                "registration_token": reg_token,
+                "display_name": name,
+                "phone": phone,
+            },
+        )
+        assert comp.status_code == 200, comp.text
+        comp_body = comp.json()
+        tok = comp_body["token"]
+        return tok, auth_header(tok["access_token"])
+    headers = auth_header(body["access_token"])
     comp = client.post(
         "/auth/complete-registration",
-        json={"display_name": name, "email": email, "phone": phone, "role": "BUYER"},
+        json={"display_name": name, "email": email, "phone": phone},
         headers=headers,
     )
     assert comp.status_code == 200, comp.text
-    return tok, headers
+    return body, headers
 
 
 def test_policy_endpoint_and_email_template(client):
@@ -474,15 +489,27 @@ def test_authenticated_deletion_full_lifecycle_pii_privacy_and_financial_retenti
     assert "user_id" not in status_json
     assert "email" not in status_json
 
-    # 7. Verify re-login with same email creates a brand-new user ID and never restores old data
+    # 7. Verify re-login with same email requires fresh registration (no permanent user restored)
     monkeypatch.setattr(email_otp_svc, "EMAIL_OTP_RESEND_COOLDOWN_SECONDS", 0)
     re_req = c.post("/auth/email/otp/request", json={"email": "delete.me@example.com"})
     assert re_req.status_code == 200
     re_otp = _extract_latest_otp(db, mail, "delete.me@example.com")
     re_ver = c.post("/auth/email/otp/verify", json={"email": "delete.me@example.com", "code": re_otp})
     assert re_ver.status_code == 200
-    assert int(re_ver.json()["user_id"]) != uid
-    assert re_ver.json()["profile_completed"] is False
+    re_body = re_ver.json()
+    assert re_body["requires_registration"] is True
+    assert re_body["registration_token"]
+    assert re_body["profile_completed"] is False
+    re_comp = c.post(
+        "/auth/email/complete-registration",
+        json={
+            "registration_token": re_body["registration_token"],
+            "display_name": "Fresh Aarav",
+            "phone": "+919876543210",
+        },
+    )
+    assert re_comp.status_code == 200, re_comp.text
+    assert int(re_comp.json()["token"]["user_id"]) != uid
 
     # 8. Verify execute_user_deletion_and_anonymization is idempotent if called again
     deletion_svc.execute_user_deletion_and_anonymization(db, deleted_user, now)
@@ -797,7 +824,8 @@ def test_email_and_phone_release_fresh_reregistration_and_orphan_otp_cleanup(cli
     tok, headers = _register_email_user(c, db, mail, reusable_email, name="Release Me", phone=reusable_phone)
     old_uid = int(tok["user_id"])
     db.add(ContactCreditAccount(user_id=old_uid, free_unlocks_used=3, credit_balance=12, created_at=now, updated_at=now))
-    db.add(UserRole(user_id=old_uid, role="OWNER", source="PAYMENT"))
+    if db.query(UserRole).filter(UserRole.user_id == old_uid, UserRole.role == "OWNER").first() is None:
+        db.add(UserRole(user_id=old_uid, role="OWNER", source="PAYMENT"))
     db.add(
         EmailVerificationCode(
             user_id=None,
@@ -856,8 +884,9 @@ def test_email_and_phone_release_fresh_reregistration_and_orphan_otp_cleanup(cli
     assert me_new.status_code == 200
     me_json = me_new.json()
     assert me_json["id"] == new_uid
-    assert me_json["available_roles"] == []
-    assert db.query(ContactCreditAccount).filter(ContactCreditAccount.user_id == new_uid).first() is None
+    assert set(me_json["available_roles"]) == {"BUYER", "OWNER"}
+    cc_new = db.query(ContactCreditAccount).filter(ContactCreditAccount.user_id == new_uid).first()
+    assert cc_new is None or (cc_new.credit_balance == 0 and cc_new.free_unlocks_used == 0)
 
 
 def test_remote_media_cleanup_exclusive_isolation_and_retry(client, mail, monkeypatch, tmp_path):
@@ -1007,3 +1036,111 @@ def test_remote_media_cleanup_exclusive_isolation_and_retry(client, mail, monkey
     assert task.status == "COMPLETED"
     assert f"restamp/listings/{lid}/photos/exclusive.jpg" in destroyed
     assert "restamp/listings/shared/asset.jpg" not in destroyed
+
+
+def test_reg_tokens_cleaned_on_deletion_and_repeated_cycle_twice(client, mail, monkeypatch):
+    """Repeated register -> delete -> register cycles with the same email & phone
+    must purge orphaned `purpose='REG'` rows without touching other users' OTP rows."""
+    c, db = client
+    monkeypatch.setattr(email_otp_svc, "EMAIL_OTP_RESEND_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(deletion_svc, "RESEND_COOLDOWN_SECONDS", 0)
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+    cycle_email = "cycle.user@example.com"
+    cycle_phone = "+919876543333"
+    unrelated_email = "unrelated.keep@example.com"
+
+    # Seed unrelated user's LOGIN and REG records that must NEVER be deleted
+    db.add(
+        EmailVerificationCode(
+            user_id=None,
+            purpose="REG",
+            email=unrelated_email,
+            code_hash="e" * 64,
+            attempts=0,
+            expires_at=now + timedelta(minutes=15),
+            created_at=now,
+        )
+    )
+    db.add(
+        EmailVerificationCode(
+            user_id=None,
+            purpose="LOGIN",
+            email=unrelated_email,
+            code_hash="f" * 64,
+            attempts=0,
+            expires_at=now + timedelta(minutes=10),
+            created_at=now,
+        )
+    )
+    db.commit()
+
+    seen_uids = set()
+    for cycle in range(2):
+        # Register (creates purpose='LOGIN' and purpose='REG' rows)
+        tok, headers = _register_email_user(
+            c, db, mail, cycle_email, name=f"Cycle User {cycle}", phone=cycle_phone
+        )
+        uid = int(tok["user_id"])
+        assert uid not in seen_uids
+        seen_uids.add(uid)
+
+        # Add an extra orphaned unconsumed REG row for the same email
+        db.add(
+            EmailVerificationCode(
+                user_id=None,
+                purpose="REG",
+                email=cycle_email,
+                code_hash=f"{cycle}" * 64,
+                attempts=0,
+                expires_at=now + timedelta(minutes=15),
+                created_at=now,
+            )
+        )
+        db.commit()
+
+        # Delete account
+        req = c.post("/auth/delete-account/request", json={"channel": "EMAIL"}, headers=headers)
+        assert req.status_code == 200, req.text
+        del_otp = _extract_latest_otp(db, mail, cycle_email)
+        conf = c.post(
+            "/auth/delete-account/confirm",
+            json={"code": del_otp, "confirmation_text": "DELETE", "request_ref": req.json()["request_ref"]},
+            headers=headers,
+        )
+        assert conf.status_code == 200, conf.text
+        assert conf.json()["status"] == "COMPLETED"
+
+        # ALL OTP / REG records for cycle_email are purged
+        remaining_target = (
+            db.query(EmailVerificationCode)
+            .filter(EmailVerificationCode.email == cycle_email)
+            .count()
+        )
+        assert remaining_target == 0
+
+        # Unrelated user's REG and LOGIN records remain intact
+        remaining_unrelated = (
+            db.query(EmailVerificationCode)
+            .filter(EmailVerificationCode.email == unrelated_email)
+            .count()
+        )
+        assert remaining_unrelated == 2
+
+
+def test_duplicate_otp_verify_consumes_once(client, mail, monkeypatch):
+    """Submitting the same email OTP twice must succeed only once; the second call returns 401."""
+    c, db = client
+    monkeypatch.setattr(email_otp_svc, "EMAIL_OTP_RESEND_COOLDOWN_SECONDS", 0)
+    email = "singleuse.otp@example.com"
+
+    req = c.post("/auth/email/otp/request", json={"email": email})
+    assert req.status_code == 200, req.text
+    otp = _extract_latest_otp(db, mail, email)
+
+    first = c.post("/auth/email/otp/verify", json={"email": email, "code": otp})
+    assert first.status_code == 200, first.text
+    assert first.json()["requires_registration"] is True
+
+    second = c.post("/auth/email/otp/verify", json={"email": email, "code": otp})
+    assert second.status_code == 401, second.text

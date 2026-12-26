@@ -134,7 +134,9 @@ def test_email_otp_wrong_max_attempts_expired_reused_and_invalidation(client, ma
     assert c.post("/auth/email/otp/request", json={"email": email}).status_code == 200
     code1 = _extract_email_login_code(session, email, mail)
 
-    # Resend within cooldown (<60s) -> 429
+    # Requests 2..7 succeed under the 7-request burst policy; request 8 hits 60s cooldown -> 429
+    for _ in range(2, email_otp_svc.EMAIL_OTP_RESEND_BURST_LIMIT + 1):
+        assert c.post("/auth/email/otp/request", json={"email": email}).status_code == 200
     r_cool = c.post("/auth/email/otp/request", json={"email": email})
     assert r_cool.status_code == 429 and int(r_cool.headers.get("Retry-After", "0")) >= 1
 
@@ -142,6 +144,12 @@ def test_email_otp_wrong_max_attempts_expired_reused_and_invalidation(client, ma
     session.execute(
         text("UPDATE email_verification_codes SET created_at = created_at - INTERVAL 65 SECOND WHERE email=:e"),
         {"e": email},
+    )
+    session.execute(
+        text(
+            "UPDATE rate_limit_windows SET window_start = window_start - INTERVAL 65 SECOND "
+            "WHERE bucket_key LIKE 'emailotp:cool:email:%'"
+        )
     )
     session.flush()
     assert c.post("/auth/email/otp/request", json={"email": email}).status_code == 200
@@ -208,6 +216,14 @@ def test_email_otp_hourly_rate_limit_and_admin_refusal(client, mail):
             text("UPDATE email_verification_codes SET created_at = created_at - INTERVAL 61 SECOND WHERE email=:e"),
             {"e": rl_email},
         )
+        # Simulate waiting past the 60-second burst cooldown after every 7th request
+        if (idx + 1) % email_otp_svc.EMAIL_OTP_RESEND_BURST_LIMIT == 0:
+            session.execute(
+                text(
+                    "UPDATE rate_limit_windows SET window_start = window_start - INTERVAL 61 SECOND "
+                    "WHERE bucket_key LIKE 'emailotp:cool:email:%'"
+                )
+            )
         session.flush()
     assert c.post("/auth/email/otp/request", json={"email": rl_email}).status_code == 429
 

@@ -12,6 +12,7 @@ from app.services import email as email_svc
 from app.services import email_change as email_change_svc
 from app.services import email_otp as email_otp_svc
 from app.services import email_providers
+from app.services import rate_limit as rl_svc
 from app.services.email_providers import EmailSendError, MemoryProvider
 from tests.conftest import auth_header, register_phone
 from tests.test_email import _Shared, _outbox, _run
@@ -331,17 +332,30 @@ def test_email_change_smtp_failure_handled_by_outbox_retries(client):
 def test_email_otp_rate_limits_dev_50_vs_production_stricter(client, mail, monkeypatch):
     c, session = client
 
-    # 1. Local dev allows 50 requests/hour per email (subject to 60s cooldown), blocks #51
+    # 1. Local dev allows 50 requests/hour per email (subject to 7-request burst + 60s cooldown), blocks #51
     dev_email = "dev.limit50@example.com"
-    for _ in range(50):
+    dev_cool_key = f"emailotp:cool:email:{rl_svc.email_bucket_id(dev_email)}"
+    for i in range(50):
         r = c.post("/auth/email/otp/request", json={"email": dev_email})
-        assert r.status_code == 200, r.text
-        session.execute(
-            text("UPDATE email_verification_codes SET created_at = created_at - INTERVAL 61 SECOND WHERE email=:e"),
-            {"e": dev_email},
-        )
-        session.flush()
-    assert c.post("/auth/email/otp/request", json={"email": dev_email}).status_code == 429
+        assert r.status_code == 200, (i, r.text)
+        if (i + 1) % email_otp_svc.EMAIL_OTP_RESEND_BURST_LIMIT == 0:
+            # Expire the armed 60s burst cooldown in rate_limit_windows (hourly counter stays intact)
+            updated = session.execute(
+                text(
+                    "UPDATE rate_limit_windows "
+                    "SET window_start = window_start - INTERVAL 61 SECOND "
+                    "WHERE bucket_key = :k"
+                ),
+                {"k": dev_cool_key},
+            )
+            assert updated.rowcount == 1
+            session.flush()
+    # Clear IP bucket before #51 so the 429 proves the independent per-email hourly cap
+    session.execute(text("DELETE FROM rate_limit_windows WHERE bucket_key LIKE 'emailotp:req:ip:%'"))
+    session.flush()
+    r_dev_over = c.post("/auth/email/otp/request", json={"email": dev_email})
+    assert r_dev_over.status_code == 429, r_dev_over.text
+    assert "hour" in r_dev_over.json()["detail"].lower()
 
     # 2. Local dev per-IP limit allows 50 requests/hour on clean bucket, blocks #51
     session.execute(text("DELETE FROM rate_limit_windows WHERE bucket_key LIKE 'emailotp:req:ip:%'"))
@@ -351,26 +365,35 @@ def test_email_otp_rate_limits_dev_50_vs_production_stricter(client, mail, monke
         assert r.status_code == 200, (i, r.text)
     assert c.post("/auth/email/otp/request", json={"email": "dev.ip50@example.com"}).status_code == 429
 
-    # 3. Production keeps strict 5/hr per email and 20/hr per IP even if dev env vars exist
+    # 3. Production keeps strict 7/hr per email and 20/hr per IP even if dev env vars exist
     session.execute(text("DELETE FROM rate_limit_windows WHERE bucket_key LIKE 'emailotp:req:ip:%'"))
     session.flush()
     monkeypatch.setenv("RESTAMP_EMAIL_OTP_DEV_REQ_PER_EMAIL_HOUR", "999")
     monkeypatch.setenv("RESTAMP_EMAIL_OTP_DEV_REQ_PER_IP_HOUR", "999")
     monkeypatch.setattr(settings, "ENV", "production")
 
-    prod_email = "prod.limit5@example.com"
-    for i in range(5):
+    prod_email = "prod.limit7@example.com"
+    prod_cool_key = f"emailotp:cool:email:{rl_svc.email_bucket_id(prod_email)}"
+    for i in range(7):
         r = c.post("/auth/email/otp/request", json={"email": prod_email})
         assert r.status_code == 200, (i, r.text)
-        session.execute(
-            text("UPDATE email_verification_codes SET created_at = created_at - INTERVAL 61 SECOND WHERE email=:e"),
-            {"e": prod_email},
-        )
-        session.flush()
-    assert c.post("/auth/email/otp/request", json={"email": prod_email}).status_code == 429
+    # 7th request armed the 60s burst cooldown; expire it to verify the independent 7/hr cap blocks #8
+    updated = session.execute(
+        text(
+            "UPDATE rate_limit_windows "
+            "SET window_start = window_start - INTERVAL 61 SECOND "
+            "WHERE bucket_key = :k"
+        ),
+        {"k": prod_cool_key},
+    )
+    assert updated.rowcount == 1
+    session.flush()
+    r_prod_over = c.post("/auth/email/otp/request", json={"email": prod_email})
+    assert r_prod_over.status_code == 429, r_prod_over.text
+    assert "hour" in r_prod_over.json()["detail"].lower()
 
-    # Already hit IP 5 times above + 1 blocked; 14 more across distinct emails reach 20, then #21 hits IP 429
-    for i in range(14):
+    # Already hit IP 7 times above + 1 blocked; 12 more across distinct emails reach 20, then #21 hits IP 429
+    for i in range(12):
         r = c.post("/auth/email/otp/request", json={"email": f"prod.ip{i}@example.com"})
         assert r.status_code == 200, (i, r.text)
     assert c.post("/auth/email/otp/request", json={"email": "prod.ip.over@example.com"}).status_code == 429

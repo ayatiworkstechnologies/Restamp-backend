@@ -25,8 +25,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from .. import worker as worker_mod
@@ -37,7 +37,14 @@ from ..config import (
     email_otp_per_ip_limit_hour,
     email_otp_verify_per_ip_limit_hour,
 )
-from ..models import AdminCredential, AuthIdentity, EmailVerificationCode, User, UserEmail
+from ..models import (
+    AdminCredential,
+    AuthIdentity,
+    EmailVerificationCode,
+    RateLimitWindow,
+    User,
+    UserEmail,
+)
 from ..security import create_email_registration_token, decode_email_registration_token
 from . import capabilities, users_roles
 from . import email as email_svc
@@ -48,7 +55,9 @@ log = logging.getLogger("restamp.email_otp")
 EMAIL_OTP_TTL_SECONDS = 600  # 10 minutes
 EMAIL_REG_TOKEN_TTL_SECONDS = 900  # 15 minutes
 EMAIL_OTP_MAX_ATTEMPTS = 5
+EMAIL_OTP_RESEND_BURST_LIMIT = 7
 EMAIL_OTP_RESEND_COOLDOWN_SECONDS = 60
+EMAIL_OTP_HOURLY_WINDOW_SECONDS = 3600
 EMAIL_OTP_REQ_PER_EMAIL_HOUR = 5
 EMAIL_OTP_REQ_PER_IP_HOUR = 20
 EMAIL_OTP_DEV_REQ_PER_EMAIL_HOUR = 50
@@ -90,6 +99,90 @@ def _invalidate_login_codes(db: Session, norm_email: str, now: datetime) -> None
         )
         .values(used_at=now)
     )
+    email_svc.cancel_pending_login_otp_outbox(db, norm_email, now)
+
+
+def _request_id(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    rid = (
+        request.headers.get("x-request-id")
+        or request.headers.get("x-correlation-id")
+        or getattr(getattr(request, "state", None), "request_id", None)
+    )
+    return str(rid).strip()[:64] if rid else None
+
+
+def _log_verify_rejection(
+    reason: str,
+    *,
+    email_hash: str,
+    request: Request | None,
+    code_id: int | None = None,
+    attempts: int | None = None,
+) -> None:
+    """Emit safe structured diagnostics with NO plaintext OTP, hash, token, or email."""
+    req_id = _request_id(request)
+    log.info(
+        "email_otp_verify_rejected reason=%s email_ref=%s code_id=%s attempts=%s request_id=%s",
+        reason,
+        email_hash[:12],
+        code_id,
+        attempts,
+        req_id or "-",
+        extra={
+            "event": "email_otp_verify_rejected",
+            "reason": reason,
+            "email_ref": email_hash[:12],
+            "code_id": code_id,
+            "attempts": attempts,
+            "request_id": req_id,
+        },
+    )
+
+
+def _classify_used_otp_match(
+    db: Session,
+    norm_email: str,
+    candidate_hash: str,
+    *,
+    active_record_id: int | None = None,
+) -> str | None:
+    """Check recent used LOGIN rows solely for diagnostics (never grants access).
+
+    Returns:
+      - `"matches_superseded"` if the submitted code matches an older row that
+        was replaced by a newer LOGIN row (`id > matched.id`).
+      - `"already_consumed"` if it matches the latest LOGIN row (already used).
+      - `None` otherwise.
+    """
+    recent_used = (
+        db.query(EmailVerificationCode.id, EmailVerificationCode.code_hash)
+        .filter(
+            EmailVerificationCode.email == norm_email,
+            EmailVerificationCode.purpose == "LOGIN",
+            EmailVerificationCode.used_at.is_not(None),
+        )
+        .order_by(EmailVerificationCode.id.desc())
+        .limit(10)
+        .all()
+    )
+    for row_id, row_hash in recent_used:
+        if hmac.compare_digest(row_hash, candidate_hash):
+            if active_record_id is not None and active_record_id > int(row_id):
+                return "matches_superseded"
+            newer_exists = (
+                db.query(EmailVerificationCode.id)
+                .filter(
+                    EmailVerificationCode.email == norm_email,
+                    EmailVerificationCode.purpose == "LOGIN",
+                    EmailVerificationCode.id > int(row_id),
+                )
+                .first()
+                is not None
+            )
+            return "matches_superseded" if newer_exists else "already_consumed"
+    return None
 
 
 def _enforce_ip_limit(db: Session, request: Request | None, scope: str, limit: int) -> None:
@@ -99,6 +192,200 @@ def _enforce_ip_limit(db: Session, request: Request | None, scope: str, limit: i
         f"emailotp:{scope}:ip:{ip_id}",
         (rl_svc.Limit("ip:1h", limit, 3600),),
     )
+
+
+_LOCK_SENTINEL_TS = datetime(2099, 1, 1, 0, 0, 0)
+
+
+def _acquire_email_otp_lock(db: Session, email_hash: str) -> None:
+    """Serialize concurrent OTP requests for the same email using a single
+    MySQL InnoDB row lock on the current transaction connection.
+
+    Uses zero extra pool connections, never leaks locks across pooled
+    connections, retries transient gap-lock deadlocks on first row creation,
+    and releases automatically on commit/rollback.
+    """
+    dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "mysql")
+    if dialect_name != "mysql":
+        return
+    import time as _time
+
+    lock_key = f"emailotp:lock:email:{email_hash}"
+    for attempt in range(8):
+        try:
+            row = db.execute(
+                text(
+                    "SELECT id FROM rate_limit_windows "
+                    "WHERE bucket_key = :k AND window_start = :ws FOR UPDATE"
+                ),
+                {"k": lock_key, "ws": _LOCK_SENTINEL_TS},
+            ).first()
+            if row is not None:
+                return
+            db.execute(
+                text(
+                    "INSERT INTO rate_limit_windows (bucket_key, window_start, hit_count) "
+                    "VALUES (:k, :ws, 0)"
+                ),
+                {"k": lock_key, "ws": _LOCK_SENTINEL_TS},
+            )
+            db.execute(
+                text(
+                    "SELECT id FROM rate_limit_windows "
+                    "WHERE bucket_key = :k AND window_start = :ws FOR UPDATE"
+                ),
+                {"k": lock_key, "ws": _LOCK_SENTINEL_TS},
+            ).first()
+            return
+        except IntegrityError:
+            db.rollback()
+            continue
+        except OperationalError as exc:
+            errno = getattr(getattr(exc, "orig", None), "args", [None])[0]
+            if errno in (1213, 1205) and attempt < 7:
+                db.rollback()
+                _time.sleep(0.01 * (attempt + 1))
+                continue
+            raise
+
+
+def _email_hourly_wait(db: Session, hourly_key: str, now: datetime, limit: int) -> tuple[bool, int]:
+    """Return `(exceeded, retry_after_seconds)` for the independent hourly window."""
+    if limit <= 0:
+        return False, 0
+    window_start = rl_svc._window_start(now, EMAIL_OTP_HOURLY_WINDOW_SECONDS)
+    row = (
+        db.query(RateLimitWindow)
+        .filter(
+            RateLimitWindow.bucket_key == hourly_key,
+            RateLimitWindow.window_start == window_start,
+        )
+        .first()
+    )
+    if row is not None and row.hit_count >= limit:
+        wait = max(
+            1,
+            int((window_start + timedelta(seconds=EMAIL_OTP_HOURLY_WINDOW_SECONDS) - now).total_seconds()),
+        )
+        return True, wait
+    return False, 0
+
+
+def _record_email_hourly_hit(db: Session, hourly_key: str, now: datetime) -> None:
+    window_start = rl_svc._window_start(now, EMAIL_OTP_HOURLY_WINDOW_SECONDS)
+    row = (
+        db.query(RateLimitWindow)
+        .filter(
+            RateLimitWindow.bucket_key == hourly_key,
+            RateLimitWindow.window_start == window_start,
+        )
+        .first()
+    )
+    if row is None:
+        db.add(RateLimitWindow(bucket_key=hourly_key, window_start=window_start, hit_count=1))
+    else:
+        row.hit_count += 1
+    db.query(RateLimitWindow).filter(
+        RateLimitWindow.bucket_key == hourly_key,
+        RateLimitWindow.window_start < now - timedelta(seconds=EMAIL_OTP_HOURLY_WINDOW_SECONDS),
+    ).delete(synchronize_session=False)
+
+
+def _check_and_record_email_otp_limits(
+    db: Session,
+    norm_email: str,
+    now: datetime,
+    *,
+    per_email_limit: int,
+    burst_limit: int,
+    cooldown_seconds: int,
+) -> tuple[str, str]:
+    """Enforce the 7-request burst + 60-second cooldown policy alongside the
+    independent hourly per-email limit using `rate_limit_windows`.
+
+    State survives OTP row deletion/consumption because counters live in
+    `rate_limit_windows` keyed only by HMAC-SHA256 of the normalized email.
+    Must be called while holding `_acquire_email_otp_lock`.
+    """
+    email_hash = rl_svc.email_bucket_id(norm_email)
+    burst_key = f"emailotp:burst:email:{email_hash}"
+    cooldown_key = f"emailotp:cool:email:{email_hash}"
+    hourly_key = f"emailotp:req:email:{email_hash}"
+
+    # 1. Check active cooldown (and reset burst counter cleanly once expired).
+    cool_row = (
+        db.query(RateLimitWindow)
+        .filter(RateLimitWindow.bucket_key == cooldown_key)
+        .order_by(RateLimitWindow.id.desc())
+        .first()
+    )
+    if cool_row is not None:
+        cooldown_until = cool_row.window_start
+        if cooldown_seconds > 0 and now < cooldown_until:
+            wait = max(1, int((cooldown_until - now).total_seconds()))
+            unit = "second" if wait == 1 else "seconds"
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many OTP requests. Please wait {wait} {unit} before requesting another code.",
+                headers={"Retry-After": str(wait)},
+            )
+        # Cooldown expired: clear both cooldown marker and burst counter.
+        db.query(RateLimitWindow).filter(
+            RateLimitWindow.bucket_key.in_((cooldown_key, burst_key))
+        ).delete(synchronize_session=False)
+        db.flush()
+
+    # 2. Enforce the independent hourly per-email security limit.
+    hourly_exceeded, hourly_wait = _email_hourly_wait(db, hourly_key, now, per_email_limit)
+    if hourly_exceeded:
+        mins = max(1, (hourly_wait + 59) // 60)
+        unit = "minute" if mins == 1 else "minutes"
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many OTP requests this hour. Please try again in {mins} {unit}.",
+            headers={"Retry-After": str(hourly_wait)},
+        )
+
+    # 3. Record this request in the burst counter and arm cooldown on the Nth hit.
+    if cooldown_seconds > 0 and burst_limit > 0:
+        burst_row = (
+            db.query(RateLimitWindow)
+            .filter(RateLimitWindow.bucket_key == burst_key)
+            .order_by(RateLimitWindow.id.desc())
+            .first()
+        )
+        if (
+            burst_row is None
+            or (now - burst_row.window_start).total_seconds() >= EMAIL_OTP_HOURLY_WINDOW_SECONDS
+        ):
+            db.query(RateLimitWindow).filter(
+                RateLimitWindow.bucket_key == burst_key
+            ).delete(synchronize_session=False)
+            burst_row = RateLimitWindow(bucket_key=burst_key, window_start=now, hit_count=1)
+            db.add(burst_row)
+            db.flush()
+        else:
+            burst_row.hit_count += 1
+            db.flush()
+
+        if burst_row.hit_count >= burst_limit:
+            cooldown_until = now + timedelta(seconds=cooldown_seconds)
+            db.query(RateLimitWindow).filter(
+                RateLimitWindow.bucket_key == cooldown_key
+            ).delete(synchronize_session=False)
+            db.add(
+                RateLimitWindow(
+                    bucket_key=cooldown_key,
+                    window_start=cooldown_until,
+                    hit_count=burst_row.hit_count,
+                )
+            )
+            db.flush()
+
+    # 4. Increment independent hourly counter for accepted requests.
+    _record_email_hourly_hit(db, hourly_key, now)
+    db.flush()
+    return burst_key, cooldown_key
 
 
 def request_email_otp(db: Session, raw_email: str, request: Request | None = None) -> dict:
@@ -118,67 +405,59 @@ def request_email_otp(db: Session, raw_email: str, request: Request | None = Non
 
     now = _now()
     per_email_limit = email_otp_per_email_limit_hour()
-    recent = (
-        db.query(EmailVerificationCode.created_at)
-        .filter(
-            EmailVerificationCode.email == norm_email,
-            EmailVerificationCode.purpose == "LOGIN",
-            EmailVerificationCode.created_at >= now - timedelta(hours=1),
-        )
-        .order_by(EmailVerificationCode.created_at.desc())
-        .all()
-    )
-    if recent:
-        elapsed = (now - recent[0][0]).total_seconds()
-        if elapsed < EMAIL_OTP_RESEND_COOLDOWN_SECONDS:
-            wait = max(1, int(EMAIL_OTP_RESEND_COOLDOWN_SECONDS - elapsed))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Please wait before requesting another verification code.",
-                headers={"Retry-After": str(wait)},
-            )
-    if len(recent) >= per_email_limit:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many OTP requests. Please try again later.",
-            headers={"Retry-After": "3600"},
+    email_hash = rl_svc.email_bucket_id(norm_email)
+    try:
+        _acquire_email_otp_lock(db, email_hash)
+        _check_and_record_email_otp_limits(
+            db,
+            norm_email,
+            now,
+            per_email_limit=per_email_limit,
+            burst_limit=EMAIL_OTP_RESEND_BURST_LIMIT,
+            cooldown_seconds=EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
         )
 
-    existing_user = users_roles.find_user_by_identity(db, "email", norm_email)
-    existing_uid = int(existing_user.id) if existing_user is not None else None
+        existing_user = users_roles.find_user_by_identity(db, "email", norm_email)
+        existing_uid = int(existing_user.id) if existing_user is not None else None
 
-    _invalidate_login_codes(db, norm_email, now)
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    record = EmailVerificationCode(
-        user_id=existing_uid,
-        purpose="LOGIN",
-        email=norm_email,
-        code_hash=_login_code_hash(norm_email, code),
-        attempts=0,
-        expires_at=now + timedelta(seconds=EMAIL_OTP_TTL_SECONDS),
-        created_at=now,
-    )
-    db.add(record)
-    db.flush()
+        _invalidate_login_codes(db, norm_email, now)
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        record = EmailVerificationCode(
+            user_id=existing_uid,
+            purpose="LOGIN",
+            email=norm_email,
+            code_hash=_login_code_hash(norm_email, code),
+            attempts=0,
+            expires_at=now + timedelta(seconds=EMAIL_OTP_TTL_SECONDS),
+            created_at=now,
+        )
+        db.add(record)
+        db.flush()
 
-    queued = email_svc._enqueue(
-        db,
-        user_id=existing_uid,
-        category="VERIFICATION",
-        template="EMAIL_LOGIN_OTP",
-        to_email=norm_email,
-        payload={
-            "code_enc": email_svc._fernet().encrypt(code.encode("ascii")).decode("ascii"),
-            "code_id": int(record.id),
-        },
-        dedupe_key=f"email-login:{int(record.id)}",
-        notification_id=None,
-    )
-    if not queued:
+        queued = email_svc._enqueue(
+            db,
+            user_id=existing_uid,
+            category="VERIFICATION",
+            template="EMAIL_LOGIN_OTP",
+            to_email=norm_email,
+            payload={
+                "code_enc": email_svc._fernet().encrypt(code.encode("ascii")).decode("ascii"),
+                "code_id": int(record.id),
+            },
+            dedupe_key=f"email-login:{int(record.id)}",
+            notification_id=None,
+        )
+        if not queued:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=UNAVAILABLE_503)
+
+        db.commit()
+    except HTTPException:
+        db.commit()  # persist any cooldown reset performed before raising 429 & release row lock
+        raise
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=UNAVAILABLE_503)
-
-    db.commit()
+        raise
     worker_mod.wake_email_worker()
     log.info("Issued Email Login OTP challenge (code omitted)")
     return {
@@ -247,10 +526,13 @@ def verify_email_otp(
             detail="Invalid email address",
         )
 
+    email_hash = rl_svc.email_bucket_id(norm_email)
     candidate = (code or "").strip()
     if not (candidate.isdigit() and len(candidate) == 6):
+        _log_verify_rejection("mismatch", email_hash=email_hash, request=request)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
+    expected = _login_code_hash(norm_email, candidate)
     now = _now()
     record = (
         db.query(EmailVerificationCode)
@@ -263,15 +545,48 @@ def verify_email_otp(
         .with_for_update()
         .first()
     )
-    if record is None or record.expires_at <= now or int(record.attempts or 0) >= EMAIL_OTP_MAX_ATTEMPTS:
+    if record is None:
+        used_reason = _classify_used_otp_match(db, norm_email, expected)
+        _log_verify_rejection(
+            used_reason or "no_active_record",
+            email_hash=email_hash,
+            request=request,
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
+    if record.expires_at <= now:
+        _log_verify_rejection(
+            "expired",
+            email_hash=email_hash,
+            request=request,
+            code_id=int(record.id),
+            attempts=int(record.attempts or 0),
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
+    if int(record.attempts or 0) >= EMAIL_OTP_MAX_ATTEMPTS:
+        _log_verify_rejection(
+            "max_attempts",
+            email_hash=email_hash,
+            request=request,
+            code_id=int(record.id),
+            attempts=int(record.attempts or 0),
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
-    expected = _login_code_hash(norm_email, candidate)
     if not hmac.compare_digest(record.code_hash, expected):
+        used_reason = _classify_used_otp_match(
+            db, norm_email, expected, active_record_id=int(record.id)
+        )
         record.attempts = int(record.attempts or 0) + 1
         if record.attempts >= EMAIL_OTP_MAX_ATTEMPTS:
             record.used_at = now
         db.commit()
+        _log_verify_rejection(
+            used_reason or "mismatch",
+            email_hash=email_hash,
+            request=request,
+            code_id=int(record.id),
+            attempts=int(record.attempts or 0),
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
     record.used_at = now
@@ -281,11 +596,23 @@ def verify_email_otp(
     admin_cred = db.query(AdminCredential.user_id).filter(AdminCredential.username == norm_email).first()
     if admin_cred is not None:
         db.commit()
+        _log_verify_rejection(
+            "admin_blocked",
+            email_hash=email_hash,
+            request=request,
+            code_id=int(record.id),
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
     user = users_roles.find_user_by_identity(db, "email", norm_email)
     if user is not None and users_roles.is_admin(db, user.id):
         db.commit()
+        _log_verify_rejection(
+            "admin_blocked",
+            email_hash=email_hash,
+            request=request,
+            code_id=int(record.id),
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_CODE)
 
     if user is None:

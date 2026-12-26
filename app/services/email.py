@@ -545,6 +545,50 @@ def _finish(db: Session, outbox_id: int, attempts: int, values: dict) -> None:
     db.commit()
 
 
+def _format_ist_time(dt_utc_naive: datetime | None) -> str | None:
+    """Format a naive UTC timestamp as `12:14 PM IST` for OTP email clarity."""
+    if dt_utc_naive is None:
+        return None
+    ist = dt_utc_naive + timedelta(hours=5, minutes=30)
+    hour_12 = ist.hour % 12 or 12
+    ampm = "AM" if ist.hour < 12 else "PM"
+    return f"{hour_12}:{ist.minute:02d} {ampm} IST"
+
+
+def cancel_pending_login_otp_outbox(db: Session, norm_email: str, now: datetime) -> int:
+    """Cancel any still-PENDING queued EMAIL_LOGIN_OTP emails for `norm_email`
+    when a newer OTP supersedes them. Emails already handed to SMTP cannot be
+    recalled, but `_deliver()` also rechecks validity immediately before send."""
+    result = db.execute(
+        update(EmailOutbox)
+        .where(
+            EmailOutbox.template == "EMAIL_LOGIN_OTP",
+            EmailOutbox.to_email == norm_email,
+            EmailOutbox.status == "PENDING",
+        )
+        .values(
+            status="FAILED",
+            failed_at=now,
+            last_error="superseded",
+            payload=null(),
+        )
+    )
+    return int(result.rowcount or 0)
+
+
+def _check_login_otp_still_valid(db: Session, payload: dict) -> str | None:
+    """Return None when the EMAIL_LOGIN_OTP code is still active, else drop reason."""
+    code_id = int(payload.get("code_id") or 0)
+    if code_id <= 0:
+        return "superseded"
+    record = db.get(EmailVerificationCode, code_id)
+    if record is None or record.purpose != "LOGIN" or record.used_at is not None:
+        return "superseded"
+    if record.expires_at <= _utcnow_naive():
+        return "expired"
+    return None
+
+
 def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | None]:
     """(message, None) when the row may be sent now, else (None, reason)."""
     payload = row.payload or {}
@@ -567,7 +611,12 @@ def _prepare(db: Session, row: EmailOutbox) -> tuple[EmailMessage | None, str | 
             code = _fernet().decrypt(str(payload.get("code_enc") or "").encode("ascii")).decode("ascii")
         except (InvalidToken, ValueError):
             return None, "unreadable"
-        subject, text, html = email_templates.render("EMAIL_LOGIN_OTP", code=code, code_minutes=10)
+        subject, text, html = email_templates.render(
+            "EMAIL_LOGIN_OTP",
+            code=code,
+            code_minutes=10,
+            requested_at_ist=_format_ist_time(record.created_at),
+        )
         return EmailMessage(row.to_email, subject, text, html), None
 
     if row.user_id is None:
@@ -717,10 +766,22 @@ def _deliver(db: Session, outbox_id: int, attempts: int, provider) -> str:
         log.error("Email %s could not be prepared: %s", row.template, type(exc).__name__)
         message, reason = None, "render_error"
     category = row.category
+    template = row.template
+    login_otp_payload = dict(row.payload or {}) if template == "EMAIL_LOGIN_OTP" else None
     db.rollback()  # end the read transaction: nothing is held while the provider is called
     if message is None:
         _finish(db, outbox_id, attempts, {"status": "FAILED", "failed_at": now, "last_error": reason, **wipe})
         return "dropped"
+    # Final pre-SMTP validity check: prevents sending an OTP that was superseded
+    # or expired between _prepare() and SMTP handoff (cannot recall mail already
+    # accepted by SMTP, so we recheck right before provider.send).
+    if template == "EMAIL_LOGIN_OTP" and login_otp_payload is not None:
+        stale_reason = _check_login_otp_still_valid(db, login_otp_payload)
+        db.rollback()
+        if stale_reason is not None:
+            log.info("Cancelled stale EMAIL_LOGIN_OTP outbox_id=%d reason=%s", outbox_id, stale_reason)
+            _finish(db, outbox_id, attempts, {"status": "FAILED", "failed_at": _utcnow_naive(), "last_error": stale_reason, **wipe})
+            return "dropped"
     try:
         message_id = provider.send(message, f"restamp-outbox-{outbox_id}")
     except EmailSendError as exc:

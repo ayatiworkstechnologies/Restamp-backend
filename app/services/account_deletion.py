@@ -686,7 +686,7 @@ def execute_user_deletion_and_anonymization(db: Session, user: User, now: dateti
         db.query(EmailVerificationCode).filter(
             EmailVerificationCode.user_id.is_(None),
             EmailVerificationCode.email.in_(sorted(verified_emails)),
-            EmailVerificationCode.purpose.in_(("LOGIN", "VERIFY", "EMAIL_CHANGE", DELETE_ACCOUNT_PURPOSE)),
+            EmailVerificationCode.purpose.in_(("LOGIN", "REG", "VERIFY", "EMAIL_CHANGE", DELETE_ACCOUNT_PURPOSE)),
         ).delete(synchronize_session=False)
 
     # Scrub email addresses and encrypted OTP payloads from outbox / delivery history

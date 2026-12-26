@@ -575,9 +575,19 @@ def _positive_env_int(name: str, default: int) -> int:
 
 
 def email_otp_per_email_limit_hour() -> int:
-    """Hourly per-email OTP limit: 50 in local dev (env-tunable), strictly 5 in production."""
+    """Hourly per-email OTP limit: 50 in local dev (env-tunable), strictly 7 in production.
+
+    Aligned with the 7-request burst + 60-second cooldown policy in
+    `services/email_otp.py`:
+    - In production, a user may request up to 7 OTPs within an hour without a
+      60-second wait between requests 1–7.
+    - The 7th accepted request arms the 60-second burst cooldown AND reaches the
+      independent 7/hour production cap, preventing abuse while still letting
+      users resend smoothly across delayed-email retries.
+    - Per-IP limits (20/hr request, 30/hr verify) remain enforced independently.
+    """
     if is_production():
-        return min(5, _positive_env_int("RESTAMP_EMAIL_OTP_PROD_REQ_PER_EMAIL_HOUR", 5))
+        return min(7, _positive_env_int("RESTAMP_EMAIL_OTP_PROD_REQ_PER_EMAIL_HOUR", 7))
     return _positive_env_int("RESTAMP_EMAIL_OTP_DEV_REQ_PER_EMAIL_HOUR", 50)
 
 

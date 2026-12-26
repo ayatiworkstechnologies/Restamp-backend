@@ -264,7 +264,8 @@ def _text(heading: str, paragraphs: list[str], code: str | None, button: str | N
 
 
 def render(template: str, *, message: str | None = None, target_kind: str | None = None,
-           code: str | None = None, code_minutes: int | None = None) -> tuple[str, str, str]:
+           code: str | None = None, code_minutes: int | None = None,
+           requested_at_ist: str | None = None) -> tuple[str, str, str]:
     """(subject, text, html) for one email. Raises KeyError for an unknown template."""
     spec = template_spec(template)
     if spec is None:
@@ -273,8 +274,15 @@ def render(template: str, *, message: str | None = None, target_kind: str | None
         if not code:
             raise ValueError("verification email needs a code")
         if template == "EMAIL_LOGIN_OTP":
+            timing_line = (
+                f"Requested at {requested_at_ist}. "
+                if requested_at_ist
+                else ""
+            )
             paragraphs = [
                 f"Enter this 6-digit code in {BRAND} to sign in to your account.",
+                f"{timing_line}If you requested another code afterward, use the latest email. "
+                "Previous codes are no longer valid.",
                 f"The code expires in {int(code_minutes or 10)} minutes and can only be used once. "
                 "If you did not request a sign-in code, you can safely ignore this email.",
             ]
