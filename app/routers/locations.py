@@ -28,6 +28,7 @@ from ..security import ensure_active_user, get_current_user_id, get_optional_use
 from ..services import agent_plans as agent_plan_svc
 from ..services import google_places as places_svc
 from ..services import location_master as location_master_svc
+from ..services import location_resolution as location_resolve_svc
 from ..services import location_suggest as suggest_svc
 from ..services import rate_limit as rl_svc
 
@@ -157,6 +158,29 @@ def buyer_discovery_options(
     }
 
 
+@router.get("/hierarchy")
+def location_hierarchy(
+    db: Session = Depends(get_db),
+    state_limit: int = Query(default=12, ge=1, le=36),
+    city_limit: int = Query(default=8, ge=1, le=20),
+    locality_limit: int = Query(default=12, ge=1, le=30),
+    project_limit: int = Query(default=6, ge=1, le=20),
+):
+    """Public dynamic State -> City -> Localities & Projects hierarchy.
+
+    Built from actual verified listings and published location master records.
+    Localities remain strictly nested beneath their parent State -> City, and
+    projects reflect only real available listings.
+    """
+    return location_resolve_svc.get_location_hierarchy(
+        db,
+        state_limit=state_limit,
+        city_limit=city_limit,
+        locality_limit=locality_limit,
+        project_limit=project_limit,
+    )
+
+
 @router.get("/agent-groups")
 def agent_location_groups(
     db: Session = Depends(get_db),
@@ -248,3 +272,89 @@ def locations_places_details(
         # place_location returns None when Google has no usable coordinates.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     return result
+
+
+@router.get("/search/autocomplete", response_model=schemas.LocationAutocompleteResponse)
+def search_locations_autocomplete(
+    request: Request,
+    q: str = Query(min_length=places_svc.QUERY_MIN, max_length=places_svc.QUERY_MAX),
+    session_token: str | None = Query(default=None, max_length=64),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=255),
+    limit: int = Query(default=8, ge=1, le=12),
+    db: Session = Depends(get_db),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """Public Pan-India location autocomplete (Google Places API (New) + Restamp DB masters).
+
+    Shared by Website and Mobile App for both guests and signed-in users.
+    The Google Maps server API key stays strictly server-side.
+    """
+    rl_svc.search_suggest_limit(db, request, user_id=user_id)
+    return location_resolve_svc.autocomplete_locations(
+        db,
+        q,
+        session_token=session_token,
+        state=state,
+        district=district,
+        limit=limit,
+    )
+
+
+@router.post("/resolve", response_model=schemas.LocationResolveOut)
+def resolve_location_post(
+    request: Request,
+    body: schemas.LocationResolveRequest,
+    db: Session = Depends(get_db),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """Public centralized location-resolution endpoint shared by Website and Mobile App."""
+    rl_svc.search_suggest_limit(db, request, user_id=user_id)
+    return location_resolve_svc.resolve_location(
+        db,
+        place_id=body.place_id,
+        session_token=body.session_token,
+        query=body.query,
+        state=body.state,
+        district=body.district,
+        city=body.city,
+        locality=body.locality,
+        sub_locality=body.sub_locality,
+        pincode=body.pincode,
+        label=body.label,
+        formatted_address=body.formatted_address,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        use_google_for_query=body.use_google_for_query,
+    )
+
+
+@router.get("/resolve", response_model=schemas.LocationResolveOut)
+def resolve_location_get(
+    request: Request,
+    place_id: str | None = Query(default=None, max_length=255),
+    session_token: str | None = Query(default=None, max_length=64),
+    q: str | None = Query(default=None, max_length=200),
+    state: str | None = Query(default=None, max_length=100),
+    district: str | None = Query(default=None, max_length=255),
+    city: str | None = Query(default=None, max_length=255),
+    locality: str | None = Query(default=None, max_length=255),
+    pincode: str | None = Query(default=None, max_length=12),
+    use_google: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user_id: int | None = Depends(get_optional_user_id),
+):
+    """GET variant of /locations/resolve for direct URL/SSR location resolution."""
+    rl_svc.search_suggest_limit(db, request, user_id=user_id)
+    return location_resolve_svc.resolve_location(
+        db,
+        place_id=place_id,
+        session_token=session_token,
+        query=q,
+        state=state,
+        district=district,
+        city=city,
+        locality=locality,
+        pincode=pincode,
+        use_google_for_query=use_google,
+    )

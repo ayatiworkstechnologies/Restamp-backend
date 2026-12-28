@@ -113,8 +113,6 @@ def _plan_and_kind(db: Session, kind: str, code: str, duration_days: int | None 
         if code == buyer_plan_svc.FREE.code:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         row = db.query(Plan).filter(Plan.code == code, Plan.role == "BUYER").first()
-        if row is None and code in buyer_plan_svc.BY_CODE:
-            row = buyer_plan_svc._plan_row(db, buyer_plan_svc.BY_CODE[code])
         if (
             row is None
             or row.status != "ACTIVE"

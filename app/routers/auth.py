@@ -6,6 +6,7 @@ successful verification (standard OTP registration), default role BUYER.
 Google: unknown identities NEVER auto-create (404 GOOGLE_UNKNOWN); the client
 must onboard through an approved flow before the Google identity can be linked.
 """
+import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -42,6 +43,7 @@ from ..services.refresh_tokens import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+log = logging.getLogger("restamp.auth")
 
 
 def _client_meta(request: Request | None) -> tuple[str | None, str | None]:
@@ -59,15 +61,33 @@ def _token_for(
     *,
     request: Request | None = None,
     refresh_token: str | None = None,
+    reconcile: bool = False,
 ) -> schemas.TokenOut:
     # Every login path (OTP, Google, refresh) issues its token here: a suspended
     # or closed account gets 403 "Account disabled" instead of a session.
     ensure_active_user(db, user_id)
     user = users_roles.get_user(db, user_id)
+    completed = users_roles.is_profile_completed(user, db)
+    if reconcile and completed:
+        try:
+            users_roles.reconcile_user_dual_roles(db, user_id)
+            db.commit()
+            user = users_roles.get_user(db, user_id)
+        except Exception as exc:
+            db.rollback()
+            log.error(
+                "login_reconcile_failed user_id=%s error_type=%s",
+                user_id,
+                exc.__class__.__name__,
+                extra={
+                    "event": "login_reconcile_failed",
+                    "user_id": user_id,
+                    "error_type": exc.__class__.__name__,
+                },
+            )
     avail = users_roles.get_available_roles(db, user_id)
     role = users_roles.resolve_effective_active_role(db, user, avail)
     pending = users_roles.get_pending_role(db, user_id)
-    completed = users_roles.is_profile_completed(user, db)
     token, ttl = create_access_token(user_id, role, amr=amr)
     if refresh_token is None:
         ip, ua = _client_meta(request)
@@ -174,6 +194,7 @@ def otp_verify(body: schemas.OTPVerify, request: Request, db: Session = Depends(
         user.id,
         amr=amr,
         request=request,
+        reconcile=True,
     )
 
 
@@ -222,6 +243,7 @@ def email_otp_verify(
         user.id,
         amr="email_otp",
         request=request,
+        reconcile=True,
     )
     return schemas.EmailOTPVerifyOut(
         requires_registration=False,

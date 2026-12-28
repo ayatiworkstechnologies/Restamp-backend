@@ -422,6 +422,7 @@ class ListingCard(BaseModel):
     distance_km: float | None = None
     contact_accessible: bool | None = None
     contact_access_reason: str | None = None
+    own_listing: bool = False
 
 
 class ListingsResponse(BaseModel):
@@ -2990,6 +2991,10 @@ class AdminFreeAllowancesUpdateIn(BaseModel):
 class MyRoleSubscription(BaseModel):
     subscription: UserSubscriptionOut | None = None
     usage: dict = Field(default_factory=dict)
+    has_active_subscription: bool = False
+    subscription_state: str = "NEVER_ACTIVATED"
+    using_fallback_allowance: bool = False
+    is_paid: bool = False
 
 
 class MySubscriptionsOut(BaseModel):
@@ -3131,6 +3136,65 @@ class PlaceSuggestionOut(BaseModel):
 
 class PlaceSuggestionsResponse(BaseModel):
     items: list[PlaceSuggestionOut]
+
+
+class LocationAutocompleteItem(BaseModel):
+    source: Literal["GOOGLE_PLACES", "DATABASE"]
+    place_id: str | None = None
+    primary_text: str
+    secondary_text: str = ""
+    full_text: str = ""
+    location_level: Literal["STATE", "DISTRICT", "CITY", "LOCALITY", "PINCODE", "PROJECT", "LOCATION"] = "LOCATION"
+    state: str | None = None
+    district: str | None = None
+    city: str | None = None
+    locality: str | None = None
+    pincode: str | None = None
+    types: list[str] = Field(default_factory=list)
+
+
+class LocationAutocompleteResponse(BaseModel):
+    items: list[LocationAutocompleteItem]
+    google_status: Literal["OK", "UNAVAILABLE", "ERROR"] = "OK"
+
+
+class LocationResolveRequest(BaseModel):
+    place_id: str | None = Field(default=None, max_length=255)
+    session_token: str | None = Field(default=None, max_length=64)
+    query: str | None = Field(default=None, max_length=200)
+    state: str | None = Field(default=None, max_length=100)
+    district: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=255)
+    locality: str | None = Field(default=None, max_length=255)
+    sub_locality: str | None = Field(default=None, max_length=255)
+    pincode: str | None = Field(default=None, max_length=12)
+    label: str | None = Field(default=None, max_length=255)
+    formatted_address: str | None = Field(default=None, max_length=500)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    use_google_for_query: bool = False
+
+
+class LocationResolveOut(BaseModel):
+    place_id: str | None = None
+    label: str = ""
+    formatted_address: str | None = None
+    location_level: Literal["LOCALITY", "PINCODE", "CITY", "DISTRICT", "STATE", "PROJECT", "UNRESOLVED"] = "UNRESOLVED"
+    state_id: int | None = None
+    state: str | None = None
+    state_code: str | None = None
+    district_id: int | None = None
+    district: str | None = None
+    district_source: Literal["MASTER", "POSTCODE", "DISTRICT_MASTER", "GOOGLE", "UNRESOLVED"] = "UNRESOLVED"
+    city_id: int | None = None
+    city: str | None = None
+    locality_id: int | None = None
+    locality: str | None = None
+    sub_locality: str | None = None
+    pincode: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    source: Literal["DATABASE", "GOOGLE_PLACES", "HYBRID", "UNRESOLVED"] = "UNRESOLVED"
 
 
 class PlaceStateOptionOut(BaseModel):

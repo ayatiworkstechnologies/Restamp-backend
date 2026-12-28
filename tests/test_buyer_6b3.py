@@ -69,5 +69,6 @@ def test_similar_no_private_info(client):
             "area_value", "area_unit", "bedrooms", "bathrooms", "address_line",
             "locality", "sub_locality", "city", "district", "state", "state_code",
             "pincode", "location_label", "cover_image_url", "photo_count",
-            "posted_as", "contact_accessible", "contact_access_reason",
+            "posted_as", "contact_accessible", "contact_access_reason", "distance_km",
+            "own_listing",
         }

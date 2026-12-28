@@ -216,16 +216,12 @@ def test_enquiry_403_means_wrong_role(client):
     c, _ = client
     token, lids = _seed_all_deals(c)
     lid = lids["BUY"]
-    # Phase 1 (approved): buyer capability exists in every mode, so an
-    # OWNER-mode account is never refused with 403 here. `lid` is its OWN
-    # listing: the enquiry hits the self-enquiry rule (422) and the contact
-    # reveal returns its own number flagged own_listing (no lead, no audit).
+    # OWNER mode is blocked by BUYER_MODE_REQUIRED before reaching own-property actions.
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(token))
-    assert r.status_code == 422, r.text
-    assert r.json() == {"detail": "Cannot enquire on your own listing"}, r.text
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "BUYER_MODE_REQUIRED", r.text
     r = c.post(f"/buyer/listings/{lid}/contact", headers=auth_header(token))
-    assert r.status_code == 200 and r.json()["own_listing"] is True, r.text
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "BUYER_MODE_REQUIRED", r.text
     # BROKER (agent) passes the role gate but is area-limited: with no plan
     # area the enquiry is refused with the upgrade code, not the role error.
     broker_reg = register_phone(c, "+919100888803")
@@ -235,17 +231,16 @@ def test_enquiry_403_means_wrong_role(client):
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(broker))
     assert r.status_code == 402 and r.json()["detail"]["code"] == "AREA_NOT_PURCHASED", r.text
-    # Switching back to BUYER restores access (self-serve preserved): the
-    # role gate now passes. `lid` is this account's OWN listing, so the
-    # request reaches the self-enquiry rule (422, added in the 2026-10-30
-    # security review) instead of the 403 role refusal.
+    # Switching back to BUYER passes the role gate, then hits centralized OWN_PROPERTY_ACTION_BLOCKED.
     uid_owner = c.get("/users/me/role", headers=auth_header(token)).json()["user_id"]
     grant_test_role(c, uid_owner, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(token)).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": lid},
                headers=auth_header(token))
-    assert r.status_code == 422, r.text
-    assert r.json() == {"detail": "Cannot enquire on your own listing"}, r.text
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }, r.text
     # The broker switching to BUYER gets the full buyer path on that listing.
     grant_test_role(c, broker_reg["user_id"], "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(broker)).status_code == 200

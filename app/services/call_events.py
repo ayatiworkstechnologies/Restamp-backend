@@ -31,6 +31,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ..deps import ensure_not_own_listing
 from ..models import ActivityLog, PhysicalProperty, PropertyListing
 from . import listings as listing_svc
 
@@ -61,13 +62,7 @@ def record_call_tap(
     physical = db.get(PhysicalProperty, listing.physical_property_id) if listing is not None else None
     if listing is None or physical is None or physical.user_id != listing.user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    if buyer_id == listing.user_id:
-        # Ownership is decided by the stored listing owner (both ownership
-        # columns already agree above), never by the caller's current role.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Cannot record a call on your own listing",
-        )
+    ensure_not_own_listing(listing.user_id, buyer_id)
     now = _utcnow_naive_seconds()
     recent = (
         db.query(ActivityLog)

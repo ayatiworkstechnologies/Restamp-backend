@@ -1,7 +1,7 @@
 """Admin-managed global free-plan allowances for Owner, Buyer, and Dealer.
 
 Source of truth: `free_plan_allowances` table (seeded by migration t6u7v8w9x0y1):
-  - OWNER:  2 free property posts  (existing & new Owners without an active paid plan)
+  - OWNER:  3 free property posts  (existing & new Owners without an active paid plan)
   - BUYER:  3 free contact credits (lifetime free unlocks in contact_credit_accounts)
   - BROKER: 1 free PIN-group slot  (free PIN selections via dealer_free_pin_grants)
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session
 
@@ -33,7 +33,7 @@ from ..models import (
     Subscription,
 )
 
-DEFAULTS: dict[str, int] = {"BUYER": 3, "OWNER": 2, "BROKER": 1}
+DEFAULTS: dict[str, int] = {"BUYER": 3, "OWNER": 3, "BROKER": 1}
 ROLES_ORDER = ("BUYER", "OWNER", "BROKER")
 MAX_FREE_LIMIT = 1000
 
@@ -140,12 +140,26 @@ def _stats_for_role(db: Session, role: str, limit: int) -> dict:
             or 0
         )
     elif role == "OWNER":
+        free_owner_sub_ids = (
+            db.query(Subscription.id)
+            .join(Plan, Plan.id == Subscription.plan_id)
+            .filter(
+                Plan.role == "OWNER",
+                or_(Plan.code == "RESTAMP_OWNER_FREE", Subscription.source == "FREE_PLAN"),
+            )
+            .scalar_subquery()
+        )
         subq = (
             db.query(
                 PropertyListing.user_id.label("uid"),
                 func.count(PropertyListing.id).label("cnt"),
             )
-            .filter(PropertyListing.subscription_id.is_(None))
+            .filter(
+                or_(
+                    PropertyListing.subscription_id.is_(None),
+                    PropertyListing.subscription_id.in_(free_owner_sub_ids),
+                )
+            )
             .group_by(PropertyListing.user_id)
             .subquery()
         )

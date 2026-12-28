@@ -164,9 +164,9 @@ def free_owner_allowance(db: Session, user_id: int) -> int:
     Precedence:
     1. Admin-configured `RESTAMP_OWNER_FREE` row in `plans` (authoritative once
        present; if paused/hidden/archived or listing_limit=0, returns 0).
-    2. `RESTAMP_FREE_OWNER_POSTING_LIMIT` env var fallback ONLY when no
-       `RESTAMP_OWNER_FREE` row exists in `plans`.
-    3. `free_plan_allowances` table (`OWNER`) fallback.
+    2. Existing Admin-configured `free_plan_allowances` row for `OWNER`.
+    3. `RESTAMP_FREE_OWNER_POSTING_LIMIT` env var fallback ONLY when neither DB row exists.
+    4. Default `free_plan_allowances` seed (3).
     """
     if get_poster_type(db, user_id) != "OWNER" and "OWNER" not in users_roles.get_available_roles(db, user_id):
         return 0
@@ -180,6 +180,10 @@ def free_owner_allowance(db: Session, user_id: int) -> int:
         if free_plan.listing_limit is None or free_plan.listing_limit < 0:
             return 0
         return max(0, int(free_plan.listing_limit))
+    from ..models import FreePlanAllowance
+    fa_row = db.get(FreePlanAllowance, "OWNER")
+    if fa_row is not None:
+        return max(0, int(fa_row.allowance_limit))
     env_limit = free_owner_posting_limit()
     if env_limit > 0:
         return env_limit

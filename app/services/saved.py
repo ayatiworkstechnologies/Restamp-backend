@@ -11,7 +11,8 @@ from sqlalchemy import func as _func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import PropertyListing, SavedProperty
+from ..deps import ensure_not_own_listing
+from ..models import PhysicalProperty, PropertyListing, SavedProperty
 from . import listings as listing_svc
 
 
@@ -37,6 +38,16 @@ def save_listing(db: Session, buyer_id: int, listing_id: int) -> tuple[dict, boo
     )
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    # Authoritative ownership check: owners cannot wishlist their own listing.
+    owner_row = (
+        db.query(PropertyListing.user_id, PhysicalProperty.user_id)
+        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
+        .filter(PropertyListing.id == listing_id)
+        .first()
+    )
+    if owner_row is None or owner_row[0] != owner_row[1]:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    ensure_not_own_listing(owner_row[1], buyer_id)
     try:
         # Savepoint: a concurrent duplicate rolls back only this INSERT,
         # never the caller's wider transaction (e.g. test seeds, prior reads).

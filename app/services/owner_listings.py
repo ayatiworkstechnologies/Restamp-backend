@@ -885,10 +885,21 @@ def create_owner_listing(
     from . import subscriptions as sub_svc
 
     cur_owner_sub = sub_svc.current(db, owner_id, "OWNER")
+    # Never link free-plan listings to a subscription_id so they are never
+    # misclassified as paid-plan listings. Legacy linked rows are also counted
+    # as free in subscriptions.free_owner_listing_count().
+    is_free_owner_sub = (
+        cur_owner_sub is not None
+        and cur_owner_sub[1].code == sub_svc.OWNER_FREE_CODE
+    )
     listing = PropertyListing(
         physical_property_id=phys.id,
         user_id=owner_id,
-        subscription_id=cur_owner_sub[0].id if cur_owner_sub is not None else None,
+        subscription_id=(
+            None
+            if (cur_owner_sub is None or is_free_owner_sub)
+            else cur_owner_sub[0].id
+        ),
         title=title,
         price_paise=price_paise,
         price_period=price_period,

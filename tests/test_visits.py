@@ -112,10 +112,16 @@ def test_buyer_schedule_rejected_cases(client):
                                          "scheduled_at": FUTURE()}, headers=h).status_code == 404
     # Self-visit: switch the owner to BUYER and schedule on their own listing.
     lid2 = _listing(c, otoken)
-    c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(otoken))
+    from tests.conftest import grant_test_role
+    o_uid = c.get("/users/me/role", headers=auth_header(otoken)).json()["user_id"]
+    grant_test_role(c, o_uid, "BUYER")
+    assert c.post("/users/me/role", json={"role": "BUYER"}, headers=auth_header(otoken)).status_code == 200
     r = c.post("/buyer/visits", json={"property_listing_id": lid2, "scheduled_at": FUTURE()},
                headers=auth_header(otoken))
-    assert r.status_code == 422, r.text
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }, r.text
     # Overlong note and empty PATCH.
     assert c.post("/buyer/visits", json={"property_listing_id": lid2, "scheduled_at": FUTURE(),
                                          "note": "x" * 2001}, headers=h).status_code == 422

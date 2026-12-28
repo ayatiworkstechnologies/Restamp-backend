@@ -3,8 +3,8 @@
 A "lead" is one DISTINCT property whose owner phone the buyer revealed.
 Re-revealing a property already counted in the current window is free.
 
-Tiers (validity from activation; FREE is a rolling window):
-    RESTAMP FREE       0 leads..3     free     15 days (rolling)
+Tiers (validity from activation; FREE is lifetime with no expiry):
+    RESTAMP FREE       0 leads..3     free     Lifetime (no expiry)
     RESTAMP PLUS       up to 10       ₹1,499   30 days
     RESTAMP PRO        up to 30       ₹2,499   60 days
     RESTAMP UNLIMITED  unlimited      ₹4,999   90 days
@@ -36,12 +36,12 @@ class BuyerPlan:
     code: str
     name: str
     price_paise: int
-    duration_days: int
+    duration_days: int | None
     lead_limit: int | None  # None = unlimited
     leads_label: str
 
 
-FREE = BuyerPlan("RESTAMP_BUYER_FREE", "RESTAMP FREE", 0, 15, 3, "0 – 3 leads")
+FREE = BuyerPlan("RESTAMP_BUYER_FREE", "RESTAMP FREE", 0, None, 3, "0 – 3 leads")
 PAID = (
     BuyerPlan("RESTAMP_BUYER_PLUS", "RESTAMP PLUS", 149900, 30, 10, "4 – 10 leads"),
     BuyerPlan("RESTAMP_BUYER_PRO", "RESTAMP PRO", 249900, 60, 30, "11 – 30 leads"),
@@ -81,19 +81,23 @@ def _plan_row(db: Session, plan: BuyerPlan) -> Plan:
 
 def _from_row(row: Plan, sub: Subscription | None = None) -> BuyerPlan:
     """The buyer plan as currently stored, or frozen subscription snapshot when provided."""
+    is_free_code = row.code == FREE.code
     if sub is not None and getattr(sub, "snapshot_captured", False):
         limit = sub.snapshot_lead_limit if sub.snapshot_lead_limit is None or sub.snapshot_lead_limit >= 0 else None
         label = "Unlimited leads" if limit is None else f"Up to {limit} leads"
         name = sub.snapshot_plan_name or row.name
         price = int(sub.snapshot_price_paise) if sub.snapshot_price_paise is not None else int(row.price_paise)
-        days = int(sub.snapshot_duration_days) if sub.snapshot_duration_days is not None else (row.duration_days or 0)
+        days = None if is_free_code else (
+            int(sub.snapshot_duration_days) if sub.snapshot_duration_days is not None else (row.duration_days or 0)
+        )
         return BuyerPlan(row.code, name, price, days, limit, row.description or label)
     known = BY_CODE.get(row.code)
     if row.role is None and known is not None:
         return known
     limit = row.lead_limit if row.lead_limit is None or row.lead_limit >= 0 else None
     label = "Unlimited leads" if limit is None else f"Up to {limit} leads"
-    return BuyerPlan(row.code, row.name, row.price_paise, row.duration_days or 0, limit, row.description or label)
+    days = None if is_free_code else (row.duration_days or 0)
+    return BuyerPlan(row.code, row.name, row.price_paise, days, limit, row.description or label)
 
 
 def _active_paid(db: Session, buyer_id: int):
@@ -164,8 +168,8 @@ def _window(db: Session, buyer_id: int):
     if active:
         sub, plan = active
         return plan, sub.start_date, sub.end_date, sub
-    now = _now()
-    return FREE, now - timedelta(days=FREE.duration_days), None, None
+    # Lifetime free allowance: never apply a 15-day rolling cutoff.
+    return FREE, datetime.min, None, None
 
 
 def _revealed_ids(db: Session, buyer_id: int, since: datetime) -> set[int]:
@@ -282,7 +286,7 @@ def catalogue(db: Session) -> list[dict]:
                 "name": bp.name,
                 "price_paise": bp.price_paise,
                 "mrp_paise": row.mrp_paise,
-                "duration_days": bp.duration_days,
+                "duration_days": None if row.code == FREE.code else bp.duration_days,
                 "lead_limit": bp.lead_limit,
                 "credits": bp.lead_limit,
                 "leads_label": bp.leads_label,

@@ -31,6 +31,7 @@ from ..models import (
     User,
     PropertyListing,
 )
+from ..deps import ensure_not_own_listing
 from ..services import notifications as notification_svc
 from ..services import enquiries as enquiry_svc
 from . import notifications as notif_svc
@@ -141,6 +142,9 @@ def create_conversation(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Property listing not found or not accessible",
             )
+        if user_id_1 == user_id_2:
+            ensure_not_own_listing(listing.user_id, user_id_1)
+            ensure_not_own_listing(user_id_1, user_id_2)
 
     # Try to create the conversation; IntegrityError means it already exists
     try:

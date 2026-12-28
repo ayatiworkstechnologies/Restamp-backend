@@ -13,6 +13,7 @@ Business rules enforced here (never in the frontend):
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -33,6 +34,7 @@ from ..models import (
 )
 
 USER_ROLES = ("BUYER", "OWNER", "BROKER")
+log = logging.getLogger("restamp.users_roles")
 BUYER_FREE_PLAN_CODE = "RESTAMP_BUYER_FREE"
 PHONE_ALREADY_REGISTERED_CODE = "PHONE_ALREADY_REGISTERED"
 PHONE_ALREADY_REGISTERED_MESSAGE = (
@@ -86,15 +88,24 @@ def normalize_registration_role(role: str | None) -> str:
 
 
 def grant_role(db: Session, user_id: int, role: str, *, source: str = "SYSTEM") -> None:
-    """Idempotently record an independent role grant for `user_id`."""
+    """Idempotently record an independent role grant for `user_id`.
+
+    If a provisional legacy `source="REGISTRATION"` row exists and a real
+    entitlement grant arrives (`source != "REGISTRATION"`), upgrade the row's
+    source in place so `get_available_roles()` recognizes the entitlement
+    without creating a duplicate record.
+    """
     if role not in USER_ROLES:
         return
     existing = (
-        db.query(UserRole.id)
+        db.query(UserRole)
         .filter(UserRole.user_id == user_id, UserRole.role == role)
         .first()
     )
     if existing is not None:
+        if existing.source == "REGISTRATION" and source != "REGISTRATION":
+            existing.source = source[:32]
+            db.flush()
         return
     db.flush()
     sp = db.begin_nested()
@@ -315,9 +326,97 @@ def complete_registration(
                         email_svc.set_email(db, int(user.id), user.email)
                     elif existing_email.verified_at is not None and existing_email.email == email_svc.normalize_email(user.email):
                         email_svc.enqueue_welcome_email(db, int(user.id))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning(
+                    "welcome_email_enqueue_failed user_id=%s error_type=%s",
+                    user_id,
+                    exc.__class__.__name__,
+                )
     return user
+
+
+def reconcile_user_dual_roles(db: Session, user_id: int) -> dict:
+    """Safe, idempotent login-time reconciliation for existing active accounts.
+
+    Rules:
+    - Skips inactive, admin, BROKER (Dealer), and orphaned (no AuthIdentity) users.
+    - Grants BUYER and OWNER via grant_role() (upgrades legacy source="REGISTRATION"
+      rows in place without creating duplicates).
+    - Sets poster_type='OWNER' only when unset.
+    - Preserves any existing valid active role; defaults to BUYER only if missing/invalid.
+    - Activates missing default free plans independently via savepoints; never
+      overwrites paid subscriptions, never resets consumed allowances, and never
+      raises to break an otherwise successful login.
+    - Emits structured, PII-free logs only.
+    """
+    outcome = {
+        "reconciled": False,
+        "skipped_reason": None,
+        "granted_roles": [],
+        "free_plans": {"BUYER": None, "OWNER": None},
+    }
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
+    if user is None:
+        outcome["skipped_reason"] = "user_not_found"
+        return outcome
+    if user.status != "active":
+        outcome["skipped_reason"] = "user_not_active"
+        return outcome
+    if is_admin(db, user_id):
+        outcome["skipped_reason"] = "admin_account"
+        return outcome
+    has_identity = (
+        db.query(AuthIdentity.id).filter(AuthIdentity.user_id == user_id).first() is not None
+    )
+    if not has_identity:
+        outcome["skipped_reason"] = "orphaned_no_auth_identities"
+        return outcome
+    if user.poster_type == "BROKER":
+        outcome["skipped_reason"] = "broker_poster_type"
+        return outcome
+
+    before_avail = set(get_available_roles(db, user_id))
+    grant_role(db, user_id, "BUYER", source="LOGIN_RECONCILE")
+    grant_role(db, user_id, "OWNER", source="LOGIN_RECONCILE")
+    after_avail = set(get_available_roles(db, user_id))
+    outcome["granted_roles"] = sorted(after_avail - before_avail)
+
+    if user.poster_type is None:
+        user.poster_type = "OWNER"
+        db.flush()
+
+    cur_row = db.get(UserCurrentRole, user_id)
+    if cur_row is None or cur_row.role not in USER_ROLES or cur_row.role not in after_avail:
+        target = "OWNER" if (cur_row is not None and cur_row.role == "OWNER" and "OWNER" in after_avail) else "BUYER"
+        if cur_row is None:
+            db.add(UserCurrentRole(user_id=user_id, role=target))
+        else:
+            cur_row.role = target
+        db.add(RoleHistory(user_id=user_id, role=target))
+        db.flush()
+
+    from . import subscriptions as sub_svc
+
+    sp = db.begin_nested()
+    try:
+        outcome["free_plans"] = sub_svc.activate_default_free_plans(db, user_id)
+        sp.commit()
+    except Exception as exc:
+        sp.rollback()
+        log.error(
+            "login_reconcile_free_plans_failed user_id=%s error_type=%s",
+            user_id,
+            exc.__class__.__name__,
+        )
+
+    outcome["reconciled"] = True
+    if outcome["granted_roles"]:
+        log.info(
+            "login_reconcile_roles_granted user_id=%s granted=%s",
+            user_id,
+            ",".join(outcome["granted_roles"]),
+        )
+    return outcome
 
 
 def create_user(

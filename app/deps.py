@@ -62,6 +62,68 @@ def require_buyer_entitlement(
     return user_id
 
 
+OWN_PROPERTY_ACTION_BLOCKED_CODE = "OWN_PROPERTY_ACTION_BLOCKED"
+OWN_PROPERTY_ACTION_BLOCKED_MESSAGE = "You cannot perform this action on your own property."
+
+
+def ensure_not_own_listing(owner_id: int | None, actor_id: int | None) -> None:
+    """Reject any Buyer action targeting a listing owned by the caller.
+
+    Always compare authoritative database owner IDs against the authenticated
+    user ID from the JWT context — never trust frontend payloads or active
+    roles alone. Raises HTTP 403 ``OWN_PROPERTY_ACTION_BLOCKED`` before any
+    unlock, credit deduction, audit, enquiry, visit, or wishlist write.
+    """
+    if owner_id is not None and actor_id is not None and int(owner_id) == int(actor_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": OWN_PROPERTY_ACTION_BLOCKED_CODE,
+                "message": OWN_PROPERTY_ACTION_BLOCKED_MESSAGE,
+            },
+        )
+
+
+def ensure_buyer_action_mode(db: Session, user_id: int) -> None:
+    """Re-verify the caller's live active role in DB is not OWNER.
+
+    Called by ``require_buyer_action_mode`` and again right after any
+    rate-limit commit inside Buyer mutation endpoints to close the TOCTOU
+    window during concurrent role switches.
+    """
+    role = users_roles.get_current_role(db, user_id)
+    if role == "OWNER":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "BUYER_MODE_REQUIRED",
+                "message": (
+                    "To contact the property owner, view their number, request a site visit "
+                    "or send an enquiry, please switch to Buyer mode."
+                ),
+            },
+        )
+
+
+def require_buyer_action_mode(
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+) -> int:
+    """Enforce that OWNER-mode sessions cannot execute Buyer action mutations.
+
+    Browsing, search, property details, read-only saved list (`GET /buyer/saved`),
+    viewed history, and plan reads stay accessible in OWNER mode. Contact reveal,
+    enquiries, site visit writes, call-event writes, and saved-property writes
+    (`POST`/`DELETE /buyer/saved/{listing_id}`) are refused with 403
+    ``BUYER_MODE_REQUIRED`` until the user explicitly switches to BUYER mode.
+    BROKER (Dealer) area-gated behavior and role-less legacy test accounts
+    remain unaffected.
+    """
+    ensure_active_user(db, user_id)
+    ensure_buyer_action_mode(db, user_id)
+    return user_id
+
+
 # Buyer activity (wishlist, enquiries, visits, viewed, call taps, owner
 # contact) works independently of a paid Buyer plan; agents (BROKER mode)
 # keep their PIN-area gate inside the endpoints.
@@ -153,6 +215,7 @@ __all__ = [
     "require_admin_permission",
     "require_broker",
     "require_buyer",
+    "require_buyer_action_mode",
     "require_buyer_entitlement",
     "require_buyer_or_agent",
     "require_owner",

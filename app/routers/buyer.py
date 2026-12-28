@@ -10,7 +10,13 @@ from sqlalchemy.orm import Session
 
 from .. import schemas
 from ..db import get_db
-from ..deps import require_buyer, require_buyer_or_agent
+from ..deps import (
+    ensure_buyer_action_mode,
+    ensure_not_own_listing,
+    require_buyer,
+    require_buyer_action_mode,
+    require_buyer_or_agent,
+)
 from ..security import ensure_active_user, get_current_user_id, get_optional_user_id
 from ..services import listings as listing_svc
 from ..services import call_events as call_svc
@@ -108,6 +114,10 @@ def list_listings(
     locality: str | None = Query(default=None, max_length=255),
     city: str | None = Query(default=None, max_length=255),
     pincode: str | None = Query(default=None, max_length=10),
+    state_id: int | None = Query(default=None, ge=1),
+    district_id: int | None = Query(default=None, ge=1),
+    city_id: int | None = Query(default=None, ge=1),
+    locality_id: int | None = Query(default=None, ge=1),
     bedrooms: int | None = Query(default=None, ge=0, le=20),
     bedrooms_min: int | None = Query(default=None, ge=0, le=20),
     min_price_paise: int | None = Query(default=None, ge=0),
@@ -143,6 +153,10 @@ def list_listings(
         locality=locality,
         city=city,
         pincode=pincode,
+        state_id=state_id,
+        district_id=district_id,
+        city_id=city_id,
+        locality_id=locality_id,
         bedrooms=bedrooms,
         bedrooms_min=bedrooms_min,
         min_price_paise=min_price_paise,
@@ -175,6 +189,8 @@ def list_listings(
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
     items = listing_svc.attach_media_metadata(db, cards)
+    if user_id is not None:
+        items = listing_svc.attach_own_listing_flags(db, items, viewer_user_id=user_id)
     if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
         items = listing_svc.attach_dealer_contact_access(db, items, broker_id=user_id)
     return schemas.ListingsResponse(
@@ -208,6 +224,7 @@ def get_listing(
         listing_svc.attach_exact_location(db, detail, listing_id)
     if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
         listing_svc.attach_dealer_contact_access_to_detail(db, detail, listing_id, broker_id=user_id)
+    listing_svc.attach_own_listing_flag_to_detail(db, detail, listing_id, viewer_user_id=user_id)
     return detail
 
 
@@ -233,6 +250,8 @@ def get_similar(
     cards = listing_svc.find_similar(db, listing_id, limit=limit)
     if cards is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if user_id is not None:
+        cards = listing_svc.attach_own_listing_flags(db, cards, viewer_user_id=user_id)
     if user_id is not None and users_roles.get_current_role(db, user_id) == "BROKER":
         return listing_svc.attach_dealer_contact_access(db, cards, broker_id=user_id)
     return cards
@@ -243,26 +262,25 @@ def reveal_listing_contact(
     request: Request,
     listing_id: int,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     # M8: communication rate limit FIRST (it commits the session; nothing
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "listing_contact", buyer_id, request)
+    ensure_buyer_action_mode(db, buyer_id)
     # Buyer-plan lead quota: a NEW property beyond the plan's limit is
     # refused with 402 BUYER_PLAN_REQUIRED before anything is revealed.
     # The 402 carries only the last 4 digits of the owner's number (teaser);
     # an invisible/uncontactable listing still answers 404 first.
     owner_id, owner_phone = contact_svc.find_owner(db, listing_id)
+    # Centralized ownership enforcement BEFORE any area gate, unlock, credit
+    # deduction, audit row, or lead creation (even if the user switched roles).
+    ensure_not_own_listing(owner_id, buyer_id)
     role = _agent_area_gate(db, buyer_id, listing_id)
     # The owner's public-safe name (same rule as the public listing detail:
     # never phone-based) so the contact sheet names the real owner.
     owner_name = listing_svc._safe_owner_name(db, owner_id)
     posted_as = contact_svc.listing_posted_as(db, listing_id)
-    if owner_id == buyer_id:
-        # Owner (switched to buyer mode) viewing their OWN listing: it's their
-        # own number — no lead, no audit, no quota (create_enquiry would 422).
-        return schemas.ListingContactRevealOut(phone=owner_phone, owner_name=owner_name, posted_as=posted_as,
-                                               own_listing=True, unlock_status="OWN_LISTING")
     if role == "BROKER":
         # Dealer (agent mode) inside its purchased areas (gate above): the
         # SEPARATE Dealer locality entitlement. No buyer unlock is created and
@@ -371,11 +389,12 @@ def create_buyer_enquiry(
     request: Request,
     body: schemas.EnquiryCreate,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     # M8: communication rate limit FIRST (it commits the session; nothing
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "enquiry_create", buyer_id, request)
+    ensure_buyer_action_mode(db, buyer_id)
     if body.property_listing_id <= 0:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     # The sender's role (BUYER or BROKER) is recorded on a new lead so the
@@ -425,7 +444,7 @@ def get_buyer_enquiry(
 def save_buyer_listing(
     listing_id: int,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     _agent_area_gate(db, buyer_id, listing_id)
     card, created = saved_svc.save_listing(db, buyer_id, listing_id)
@@ -453,7 +472,7 @@ def list_buyer_saved(
 def unsave_buyer_listing(
     listing_id: int,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     if saved_svc.unsave_listing(db, buyer_id, listing_id):
         db.commit()
@@ -465,7 +484,7 @@ def schedule_buyer_visit(
     request: Request,
     body: schemas.VisitCreate,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     """Schedule a visit on a verified, available listing (lands PENDING;
     the owner/dealer is notified and alone confirms or rejects it).
@@ -478,6 +497,7 @@ def schedule_buyer_visit(
     # M8: communication rate limit FIRST (it commits the session; nothing
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "buyer_visit_create", buyer_id, request)
+    ensure_buyer_action_mode(db, buyer_id)
     if body.property_listing_id <= 0:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid request")
     role = _agent_area_gate(db, buyer_id, body.property_listing_id)
@@ -522,7 +542,7 @@ def update_buyer_visit(
     visit_id: int,
     body: schemas.VisitUpdate,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     """Cancel own open visit (PENDING or CONFIRMED) — the only buyer move
     under strict Phase 5. 404 when not owned, 422 for any other status, any
@@ -531,6 +551,7 @@ def update_buyer_visit(
     # M8: communication rate limit FIRST (it commits the session; nothing
     # of this endpoint's own work may be pending yet).
     rl_svc.comm_limit(db, "buyer_visit_status", buyer_id, request)
+    ensure_buyer_action_mode(db, buyer_id)
     sp = db.begin_nested()
     try:
         visit = visit_svc.transition_visit(
@@ -601,7 +622,7 @@ def list_buyer_viewed(
 def record_call_event(
     listing_id: int,
     db: Session = Depends(get_db),
-    buyer_id: int = Depends(require_buyer_or_agent),
+    buyer_id: int = Depends(require_buyer_action_mode),
 ):
     """Record that the caller TAPPED a Call button for this listing (not that
     a call happened). 404 unless the listing is publicly visible. A repeat

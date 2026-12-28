@@ -25,12 +25,13 @@ Invariants:
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..config import (
@@ -55,6 +56,7 @@ from ..models import (
 from . import capabilities, users_roles
 
 ROLES = ("BUYER", "OWNER", "BROKER")
+log = logging.getLogger("restamp.subscriptions")
 BILLING_CYCLES = ("one_time", "monthly", "quarterly", "yearly")
 BYPASS_PROVIDER = "BYPASS"
 DEMO_PROVIDER = "DEMO"
@@ -73,10 +75,11 @@ def owner_free_limit(db: Session) -> int:
     Precedence:
     1. Admin-configured `RESTAMP_OWNER_FREE` row in `plans` (authoritative once
        it exists; if paused/hidden/archived or listing_limit=0, returns 0).
-    2. `RESTAMP_FREE_OWNER_POSTING_LIMIT` env var ONLY as fallback when no
-       `RESTAMP_OWNER_FREE` row exists in `plans`.
-    3. `free_plan_allowances` table (`OWNER`) fallback.
+    2. Existing Admin-configured `free_plan_allowances` row for `OWNER`.
+    3. `RESTAMP_FREE_OWNER_POSTING_LIMIT` env var ONLY when neither DB row exists.
+    4. Default `free_plan_allowances` seed (3).
     """
+    from ..models import FreePlanAllowance
     from . import free_allowances
 
     row = db.query(Plan).filter(Plan.code == OWNER_FREE_CODE).first()
@@ -86,6 +89,9 @@ def owner_free_limit(db: Session) -> int:
         if row.listing_limit is None or row.listing_limit < 0:
             return 0
         return max(0, int(row.listing_limit))
+    fa_row = db.get(FreePlanAllowance, "OWNER")
+    if fa_row is not None:
+        return max(0, int(fa_row.allowance_limit))
     env_limit = free_owner_posting_limit()
     if env_limit > 0:
         return env_limit
@@ -182,6 +188,9 @@ def _active_counts(db: Session) -> dict[int, int]:
 
 def plan_to_dict(plan: Plan, active_subscribers: int = 0) -> dict:
     d = _snapshot(plan)
+    if plan.code in (BUYER_FREE_CODE, OWNER_FREE_CODE):
+        # Lifetime free plans never carry an expiry duration, even if a legacy DB row is stale.
+        d["duration_days"] = None
     d.update({
         "id": plan.id,
         "is_free": plan.price_paise == 0,
@@ -365,6 +374,8 @@ def update_plan(
     if plan.archived_at is not None:
         raise _bad("Archived plans cannot be edited")
     fields = _validate_fields(data, partial=True)
+    if plan.code in (BUYER_FREE_CODE, OWNER_FREE_CODE) and "duration_days" in fields and fields["duration_days"] is not None:
+        raise _bad("Free plans have lifetime validity and cannot have an expiry duration.")
     before = _snapshot(plan)
     t = now()
     clean_note = (note or "").strip()[:500] or None
@@ -430,6 +441,8 @@ def publish_plan(db: Session, admin_id: int, plan_id: int, note: str | None = No
     dirty = False
     if plan.has_draft and isinstance(plan.draft_payload, dict):
         validated = _validate_fields(plan.draft_payload, partial=False)
+        if plan.code in (BUYER_FREE_CODE, OWNER_FREE_CODE) and validated.get("duration_days") is not None:
+            raise _bad("Free plans have lifetime validity and cannot have an expiry duration.")
         for k, v in validated.items():
             if getattr(plan, k) != v:
                 setattr(plan, k, v)
@@ -568,15 +581,35 @@ def owner_listing_count(db: Session, owner_id: int) -> int:
         PropertyListing.user_id == owner_id, PropertyListing.deleted_at.is_(None)).scalar() or 0
 
 
+def _owner_free_sub_ids_q(db: Session, owner_id: int | None = None):
+    """Subscription IDs corresponding to the lifetime free Owner plan (never paid)."""
+    q = (
+        db.query(Subscription.id)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(
+            Plan.role == "OWNER",
+            or_(Plan.code == OWNER_FREE_CODE, Subscription.source == FREE_PROVIDER),
+        )
+    )
+    if owner_id is not None:
+        q = q.filter(Subscription.user_id == owner_id)
+    return q
+
+
 def free_owner_listing_count(db: Session, owner_id: int) -> int:
     """Count all free-allowance listings ever created by this Owner (including
-    soft-deleted rows so deleting a listing cannot reset free usage), excluding
-    listings created under a paid Owner subscription (`subscription_id IS NOT NULL`)."""
+    soft-deleted rows so deleting a listing cannot reset free usage). Counts
+    both unlinked rows (subscription_id IS NULL) and legacy rows linked to a
+    RESTAMP_OWNER_FREE / FREE_PLAN subscription; excludes paid subscriptions."""
+    free_sub_ids = _owner_free_sub_ids_q(db, owner_id).scalar_subquery()
     return (
         db.query(func.count(PropertyListing.id))
         .filter(
             PropertyListing.user_id == owner_id,
-            PropertyListing.subscription_id.is_(None),
+            or_(
+                PropertyListing.subscription_id.is_(None),
+                PropertyListing.subscription_id.in_(free_sub_ids),
+            ),
         )
         .scalar()
         or 0
@@ -756,7 +789,23 @@ def ensure_owner_can_create(db: Session, owner_id: int) -> None:
 
 
 def _sub_dict(sub: Subscription, plan: Plan, payment: Payment | None = None) -> dict:
+    is_lifetime_free = plan.code in (BUYER_FREE_CODE, OWNER_FREE_CODE)
     terms = sub_terms(sub, plan)
+    if is_lifetime_free:
+        # Stale duration_days/end_date on legacy free rows must never expose expiry.
+        terms = {**terms, "duration_days": None}
+    effective_end = None if is_lifetime_free else sub.end_date
+    if is_lifetime_free:
+        if sub.status == "CANCELLED":
+            effective_status = "CANCELLED"
+        elif sub.suspended_at is not None:
+            effective_status = "SUSPENDED"
+        elif sub.status == "ACTIVE":
+            effective_status = "ACTIVE"
+        else:
+            effective_status = sub_status(sub)
+    else:
+        effective_status = sub_status(sub)
     plan_dict = plan_to_dict(plan)
     plan_dict.update({
         "name": terms["name"],
@@ -772,8 +821,8 @@ def _sub_dict(sub: Subscription, plan: Plan, payment: Payment | None = None) -> 
     })
     return {
         "id": sub.id, "user_id": sub.user_id, "plan": plan_dict, "plan_version": terms["plan_version"],
-        "status": sub_status(sub),
-        "start_date": sub.start_date, "end_date": sub.end_date, "source": sub.source,
+        "status": effective_status,
+        "start_date": sub.start_date, "end_date": effective_end, "source": sub.source,
         "assigned_by_user_id": sub.assigned_by_user_id, "ended_reason": sub.ended_reason,
         "pin_count": sub.pin_count,
         "duration_days": terms["duration_days"],
@@ -795,6 +844,36 @@ def sub_status(sub: Subscription) -> str:
     return "ACTIVE"
 
 
+def _historical_role_state(db: Session, user_id: int, role: str) -> str:
+    """Classify the role's subscription state when no active current row exists."""
+    latest = (
+        db.query(Subscription)
+        .join(Plan, Plan.id == Subscription.plan_id)
+        .filter(Subscription.user_id == user_id, Plan.role == role)
+        .order_by(Subscription.id.desc())
+        .first()
+    )
+    if latest is None:
+        return "NEVER_ACTIVATED"
+    if latest.status == "CANCELLED":
+        return "CANCELLED"
+    if latest.status == "ACTIVE" and latest.suspended_at is not None:
+        return "SUSPENDED"
+    return "EXPIRED"
+
+
+def _active_state_flags(sub: Subscription, plan: Plan, pay: Payment | None) -> tuple[str, bool]:
+    """Return (subscription_state, is_paid) for an active DB subscription row."""
+    price = sub_terms(sub, plan)["price_paise"]
+    is_free_row = price == 0 or (pay is not None and pay.provider == FREE_PROVIDER)
+    if is_free_row:
+        return "ACTIVE_FREE", False
+    is_paid_row = bool(pay is not None and pay.status == "SUCCESS" and pay.provider not in UNPAID_PROVIDERS)
+    if is_paid_row:
+        return "ACTIVE_PAID", True
+    return "ACTIVE_UNPAID", False
+
+
 def my_subscriptions(db: Session, user_id: int) -> dict:
     """The caller's current plan per role with limits and usage (user-facing)."""
     from . import agent_plans, buyer_plans
@@ -802,7 +881,7 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
     for role in ROLES:
         cur = current(db, user_id, role)
         if cur is None and role == "BUYER":
-            t = now()
+            # Lifetime free Buyer plan never expires even if legacy end_date is in the past.
             cur = (
                 db.query(Subscription, Plan)
                 .join(Plan, Plan.id == Subscription.plan_id)
@@ -811,16 +890,29 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
                     Subscription.status == "ACTIVE",
                     Plan.code == BUYER_FREE_CODE,
                     Subscription.suspended_at.is_(None),
-                    (Subscription.end_date.is_(None)) | (Subscription.end_date > t),
                 )
                 .order_by(Subscription.start_date.desc(), Subscription.id.desc())
                 .first()
             )
-        entry: dict = {"subscription": None, "usage": {}}
+        has_active = cur is not None
+        is_paid_sub = False
+        using_fallback = False
         if cur is not None:
             sub, plan = cur
             pay = db.get(Payment, sub.payment_id)
-            entry["subscription"] = _sub_dict(sub, plan, pay)
+            sub_dict = _sub_dict(sub, plan, pay)
+            state, is_paid_sub = _active_state_flags(sub, plan, pay)
+        else:
+            sub_dict = None
+            state = _historical_role_state(db, user_id, role)
+        entry: dict = {
+            "subscription": sub_dict,
+            "usage": {},
+            "has_active_subscription": has_active,
+            "subscription_state": state,
+            "using_fallback_allowance": False,
+            "is_paid": is_paid_sub,
+        }
         if role == "OWNER":
             if cur is not None:
                 if cur[1].code == OWNER_FREE_CODE:
@@ -833,10 +925,13 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
                 free_limit = capabilities.free_owner_allowance(db, user_id)
                 limit = free_limit if free_limit > 0 else None
                 used = free_owner_listing_count(db, user_id) if free_limit > 0 else 0
+                using_fallback = free_limit > 0
             entry["usage"] = {"listings_used": used, "listing_limit": limit,
                               "listings_remaining": None if limit is None else max(limit - used, 0)}
         elif role == "BUYER":
             s = buyer_plans.status_for(db, user_id)
+            if cur is None and bool(s.get("is_free")):
+                using_fallback = True
             entry["usage"] = {"leads_used": s["leads_used"], "lead_limit": s["lead_limit"], "leads_remaining": s["leads_remaining"],
                               "plan_code": s["plan_code"], "plan_name": s["plan_name"]}
         else:
@@ -847,6 +942,7 @@ def my_subscriptions(db: Session, user_id: int) -> dict:
                                       "localities_remaining": s.get("localities_remaining")}
             except HTTPException:
                 entry["usage"] = {}
+        entry["using_fallback_allowance"] = using_fallback
         out["subscriptions"][role] = entry
     return out
 
@@ -886,7 +982,8 @@ def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str,
                       idempotency_key=idempotency_key or uuid.uuid4().hex, paid_at=None)
     db.add(payment)
     db.flush()
-    days = validity_days if validity_days is not None else plan.duration_days
+    is_lifetime_free = plan.code in (BUYER_FREE_CODE, OWNER_FREE_CODE)
+    days = None if is_lifetime_free else (validity_days if validity_days is not None else plan.duration_days)
     sub = Subscription(user_id=user_id, plan_id=plan.id, payment_id=payment.id, start_date=t,
                        end_date=(t + timedelta(days=days)) if days else None, status="ACTIVE",
                        source=source, assigned_by_user_id=admin_id, updated_at=t)
@@ -896,6 +993,8 @@ def _activate(db: Session, user_id: int, plan: Plan, provider: str, source: str,
         total_price_paise=plan.price_paise if source == "ADMIN" else amount_paise,
         duration_days=days,
     )
+    if is_lifetime_free:
+        sub.snapshot_duration_days = None
     db.add(sub)
     db.flush()
     if plan.role == "OWNER":
@@ -1159,20 +1258,48 @@ def activate_free_plan(
             .filter(
                 Subscription.user_id == user_id,
                 Subscription.plan_id == plan.id,
-                Subscription.status == "ACTIVE",
-                Subscription.suspended_at.is_(None),
             )
             .order_by(Subscription.id.desc())
             .first()
         )
         if existing_free is not None:
-            users_roles.grant_role(db, user_id, "BUYER", source=FREE_PROVIDER)
-            if switch_current_role:
-                users_roles.set_current_role(db, user_id, "BUYER")
-            pay = db.get(Payment, existing_free.payment_id)
-            out = _sub_dict(existing_free, plan, pay)
-            out["already_active"] = True
-            return out
+            if existing_free.status == "ACTIVE" and existing_free.suspended_at is None:
+                users_roles.grant_role(db, user_id, "BUYER", source=FREE_PROVIDER)
+                if switch_current_role:
+                    users_roles.set_current_role(db, user_id, "BUYER")
+                pay = db.get(Payment, existing_free.payment_id)
+                out = _sub_dict(existing_free, plan, pay)
+                out["already_active"] = True
+                return out
+            prior_status = (
+                "SUSPENDED"
+                if existing_free.status == "ACTIVE" and existing_free.suspended_at is not None
+                else str(existing_free.status)
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "FREE_PLAN_ALREADY_USED",
+                    "prior_status": prior_status,
+                    "message": "Your free Buyer allowance has already been used. Choose a paid plan to unlock more contacts.",
+                },
+            )
+
+        from . import contact_credits as credit_svc
+
+        credit_ent = credit_svc.summary(db, user_id)
+        if (
+            int(credit_ent.get("free_unlocks_total") or 0) > 0
+            and int(credit_ent.get("free_unlocks_used") or 0) >= int(credit_ent.get("free_unlocks_total") or 0)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "FREE_PLAN_ALREADY_USED",
+                    "prior_status": "ALLOWANCE_EXHAUSTED",
+                    "message": "Your free Buyer contact credits have already been used. Choose a paid plan to unlock more contacts.",
+                },
+            )
 
         sub, _ended = _activate(
             db,
@@ -1236,15 +1363,25 @@ def activate_free_plan(
 
     used_free = free_owner_listing_count(db, user_id)
     prior_free = (
-        db.query(Subscription.id)
+        db.query(Subscription.status, Subscription.suspended_at)
         .filter(Subscription.user_id == user_id, Subscription.plan_id == plan.id)
+        .order_by(Subscription.id.desc())
         .first()
     )
     if prior_free is not None or used_free >= free_limit:
+        if prior_free is not None:
+            prior_status = (
+                "SUSPENDED"
+                if prior_free.status == "ACTIVE" and prior_free.suspended_at is not None
+                else str(prior_free.status)
+            )
+        else:
+            prior_status = "ALLOWANCE_EXHAUSTED"
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "code": "FREE_PLAN_ALREADY_USED",
+                "prior_status": prior_status,
                 "message": "Your free Owner posting allowance has already been used. Choose a paid plan to post more properties.",
             },
         )
@@ -1277,22 +1414,92 @@ def activate_default_free_plans(db: Session, user_id: int) -> dict[str, dict | N
 
     Uses savepoints per role so an Admin-disabled Free Plan or already-active
     subscription for one role never blocks or affects the other role, and never
-    changes the user's default active role away from BUYER.
+    changes the user's default active role away from BUYER. Emits structured,
+    PII-free logs for every role outcome so partial failures never go unnoticed.
     """
     results: dict[str, dict | None] = {"BUYER": None, "OWNER": None}
     for role_name in ("BUYER", "OWNER"):
+        plan_code = BUYER_FREE_CODE if role_name == "BUYER" else OWNER_FREE_CODE
         sp = db.begin_nested()
         try:
-            results[role_name] = activate_free_plan(
+            activated = activate_free_plan(
                 db, user_id, role_name, switch_current_role=False
             )
             sp.commit()
+            results[role_name] = activated
+            result_label = "already_active" if activated.get("already_active") else "activated"
+            resolved_code = (activated.get("plan") or {}).get("code") or plan_code
+            log.info(
+                "default_free_plan_activation user_id=%s role=%s plan_code=%s result=%s reason=-",
+                user_id,
+                role_name,
+                resolved_code,
+                result_label,
+                extra={
+                    "event": "default_free_plan_activation",
+                    "user_id": user_id,
+                    "role": role_name,
+                    "plan_code": resolved_code,
+                    "result": result_label,
+                    "reason": None,
+                },
+            )
         except HTTPException as exc:
             sp.rollback()
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             code = detail.get("code")
+            prior_status = detail.get("prior_status")
+            reason = f"{code}:{prior_status}" if (code and prior_status) else (code or f"HTTP_{exc.status_code}")
             if code in ("FREE_PLAN_UNAVAILABLE", "FREE_PLAN_ALREADY_USED", "PAID_PLAN_ACTIVE", "FREE_PLAN_NOT_FOUND"):
+                log.warning(
+                    "default_free_plan_activation user_id=%s role=%s plan_code=%s result=skipped reason=%s",
+                    user_id,
+                    role_name,
+                    plan_code,
+                    reason,
+                    extra={
+                        "event": "default_free_plan_activation",
+                        "user_id": user_id,
+                        "role": role_name,
+                        "plan_code": plan_code,
+                        "result": "skipped",
+                        "reason": reason,
+                    },
+                )
                 continue
+            log.error(
+                "default_free_plan_activation user_id=%s role=%s plan_code=%s result=error reason=%s",
+                user_id,
+                role_name,
+                plan_code,
+                reason,
+                extra={
+                    "event": "default_free_plan_activation",
+                    "user_id": user_id,
+                    "role": role_name,
+                    "plan_code": plan_code,
+                    "result": "error",
+                    "reason": reason,
+                },
+            )
+            raise
+        except Exception as exc:
+            sp.rollback()
+            log.error(
+                "default_free_plan_activation user_id=%s role=%s plan_code=%s result=error reason=%s",
+                user_id,
+                role_name,
+                plan_code,
+                exc.__class__.__name__,
+                extra={
+                    "event": "default_free_plan_activation",
+                    "user_id": user_id,
+                    "role": role_name,
+                    "plan_code": plan_code,
+                    "result": "error",
+                    "reason": exc.__class__.__name__,
+                },
+            )
             raise
     return results
 

@@ -248,6 +248,21 @@ for _group in _SYNONYM_GROUPS:
         _SYNONYM_INDEX[_term] = _group
 
 
+def expand_location_synonyms(term: str | None) -> list[str]:
+    """Return `term` plus known historical/alternate Indian city/state spellings."""
+    clean = " ".join(str(term or "").split()).strip()
+    if not clean:
+        return []
+    low = clean.lower()
+    out: list[str] = [clean]
+    seen = {low}
+    for syn in _SYNONYM_INDEX.get(low, ()):
+        if syn not in seen:
+            seen.add(syn)
+            out.append(syn)
+    return out
+
+
 @dataclass
 class ParsedSearchQuery:
     raw: str

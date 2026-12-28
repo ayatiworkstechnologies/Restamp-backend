@@ -51,6 +51,7 @@ from ..models import (
     PhysicalProperty,
     PropertyListing,
 )
+from ..deps import ensure_not_own_listing
 from . import listings as listing_svc
 from . import contact_guard
 from . import notifications as notification_svc
@@ -387,14 +388,7 @@ def create_enquiry(
     physical = db.get(PhysicalProperty, listing.physical_property_id)
     if physical is None or physical.user_id != listing.user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    if physical.user_id == buyer_id:
-        # Same rule as visits and call taps: an owner switched to BUYER mode
-        # must not create a lead on (or inflate the counts of) their own
-        # listing. Checked before any read or write of enquiry state.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Cannot enquire on your own listing",
-        )
+    ensure_not_own_listing(physical.user_id, buyer_id)
     body = _clean_message(message)
 
     def _active(current: bool = False) -> Enquiry | None:

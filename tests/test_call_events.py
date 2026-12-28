@@ -62,8 +62,9 @@ def test_only_visible_listings_and_buyers(client):
     lid, _, _ = seed_owner_listing(session)
     assert c.post(f"/buyer/listings/{lid}/call-events").status_code == 401
     ho, _ = owner_header(c, phone)
-    # Phase 1 (approved): buyer capability exists in every mode. (owner of this listing calling their own number is still recorded as a tap)
-    assert c.post(f"/buyer/listings/{lid}/call-events", headers=ho).status_code in (201, 422)
+    # OWNER-mode sessions are blocked from recording Buyer call taps (403 BUYER_MODE_REQUIRED).
+    r_owner = c.post(f"/buyer/listings/{lid}/call-events", headers=ho)
+    assert r_owner.status_code == 403 and r_owner.json()["detail"]["code"] == "BUYER_MODE_REQUIRED"
     assert c.get("/buyer/call-events").status_code == 401
     assert _events(session, buyer["user_id"], hidden) == []
 
@@ -121,7 +122,10 @@ def test_owner_cannot_record_a_call_on_own_listing_even_in_buyer_mode(client):
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=ho).status_code == 200  # buyer mode
 
     r = c.post(f"/buyer/listings/{own_lid}/call-events", headers=ho)
-    assert r.status_code == 422 and r.json() == {"detail": "Cannot record a call on your own listing"}
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }
     assert _events(session, owner_id, own_lid) == []
 
     # The same account, as a buyer, may still record calls on someone else's listing.

@@ -61,6 +61,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityLog, ContactRevealAudit, Enquiry, PhysicalProperty, PropertyListing
 from ..models.visits import PropertyVisit
+from ..deps import ensure_not_own_listing
 from . import notifications as notification_svc
 
 LEAD_CLOSED_DETAIL = "Lead is closed"
@@ -307,8 +308,7 @@ def create_buyer_visit(
     cannot silently read as a buyer's)."""
     listing = _visible_listing(db, listing_id)
     owner_id = _consistent_owner_id(db, listing)
-    if buyer_id == owner_id:
-        raise ValueError("cannot schedule a visit on your own listing")
+    ensure_not_own_listing(owner_id, buyer_id)
     if _lead_closed(db, listing_id, buyer_id, owner_id, for_update=True):
         raise ValueError(LEAD_CLOSED_DETAIL)
     moment = _normalize_scheduled_at(scheduled_at)

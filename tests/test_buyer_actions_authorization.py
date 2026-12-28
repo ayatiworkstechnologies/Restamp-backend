@@ -160,17 +160,17 @@ def test_visit_requires_authentication(client):
 # --- Buyer authorization (the 403 matrix) ---------------------------------
 
 def test_enquiry_rejects_non_buyer_roles(client):
-    """Phase 1: an OWNER-mode account keeps buyer capability, so on its OWN
-    listing it is refused by the own-listing rule (422). Agents (BROKER)
-    pass the role gate but act only inside their plan's areas: an agent with
-    no area gets 402 AGENT_AREA_NOT_IN_PLAN (see test_agent_trial.py)."""
+    """OWNER-mode sessions are blocked from Buyer enquiry actions (403
+    BUYER_MODE_REQUIRED). Agents (BROKER) pass the mode gate but act only
+    inside their plan's areas: an agent with no area gets 402
+    AREA_NOT_PURCHASED."""
     c, _ = client
     _, otoken = _owner(c)
     lid = _listing(c, otoken)
 
     r = c.post("/buyer/enquiries", json=_enquiry_body(lid), headers=auth_header(otoken))
-    assert r.status_code == 422, r.text
-    assert r.json() == {"detail": "Cannot enquire on your own listing"}, r.text
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "BUYER_MODE_REQUIRED", r.text
 
     broker = _register(c)
     grant_test_role(c, broker["user_id"], "BROKER")
@@ -193,10 +193,10 @@ def test_visit_rejects_non_buyer_roles(client):
     _, otoken = _owner(c)
     lid = _listing(c, otoken)
 
-    # Phase 1 (approved): buyer capability exists in every mode. Own listing -> own-listing rule.
+    # OWNER-mode sessions are blocked from scheduling Buyer visits (403 BUYER_MODE_REQUIRED).
     r = c.post("/buyer/visits", json=_visit_body(lid), headers=auth_header(otoken))
-    assert r.status_code == 422, r.text
-    assert r.json() == {"detail": "cannot schedule a visit on your own listing"}, r.text
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "BUYER_MODE_REQUIRED", r.text
 
     r = c.get("/buyer/visits", headers=auth_header(otoken))
     assert r.status_code == 200, r.text
@@ -381,11 +381,9 @@ def test_visit_payload_contract(client):
 # --- The self-serve recovery the app now uses -----------------------------
 
 def test_role_switch_restores_buyer_access(client):
-    """Phase 1 (approved): buyer capability exists in EVERY mode. An account
-    in OWNER mode can act as a buyer on someone else's listing; switching
-    modes keeps the same user id and never locks the buyer side.
-    (Name kept for history; it previously asserted the OWNER-mode lock.)
-    """
+    """OWNER-mode sessions may browse/read but are blocked from Buyer contact,
+    enquiry, and visit mutations (403 BUYER_MODE_REQUIRED). Switching back to
+    BUYER mode restores full Buyer actions on the same account."""
     c, _ = client
     # Another owner's listing — the one the switching account browses.
     _, other_token = _owner(c)
@@ -399,9 +397,9 @@ def test_role_switch_restores_buyer_access(client):
 
     assert _current_role(c, token)["role"] == "OWNER"
 
-    # Available while the account is in OWNER mode.
+    # Blocked while the account is in OWNER mode; read-only history stays open.
     r = c.post("/buyer/enquiries", json=_enquiry_body(listing_id), headers=h)
-    assert r.status_code == 201, r.text
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "BUYER_MODE_REQUIRED", r.text
     assert c.get("/buyer/visits", headers=h).status_code == 200
 
     # The sanctioned self-serve switch (requires BUYER role entitlement).
@@ -411,10 +409,9 @@ def test_role_switch_restores_buyer_access(client):
     assert r.json()["role"] == "BUYER", r.text
     assert _current_role(c, token)["user_id"] == account["user_id"]
 
-    # Same account in BUYER mode: the repeat message joins the SAME open
-    # enquiry (one active lead per buyer+listing) -> 200, not a new lead.
+    # Same account in BUYER mode: enquiry and visit creation now succeed.
     r = c.post("/buyer/enquiries", json=_enquiry_body(listing_id, "Now it works"), headers=h)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 201, r.text
     r = c.post("/buyer/visits", json=_visit_body(listing_id), headers=h)
     assert r.status_code == 201, r.text
     r = c.get("/buyer/visits", headers=h)

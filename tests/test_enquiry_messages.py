@@ -169,7 +169,10 @@ def test_owner_cannot_enquire_on_own_listing_even_in_buyer_mode(client):
     grant_test_role(c, owner_id, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=ho).status_code == 200
     r = c.post("/buyer/enquiries", json={"property_listing_id": own_lid, "message": "Self lead?"}, headers=ho)
-    assert r.status_code == 422 and r.json() == {"detail": "Cannot enquire on your own listing"}
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }
     assert session.execute(text("SELECT COUNT(*) FROM enquiries WHERE buyer_user_id=:u"), {"u": owner_id}).scalar() == 0
     assert session.execute(text("SELECT COUNT(*) FROM enquiry_messages WHERE sender_user_id=:u"), {"u": owner_id}).scalar() == 0
     assert c.post("/buyer/enquiries", json={"property_listing_id": other_lid, "message": "Hi"}, headers=ho).status_code == 201

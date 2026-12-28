@@ -10,15 +10,17 @@ from __future__ import annotations
 import math
 import re
 
-from sqlalchemy import asc, desc, func, or_
+from sqlalchemy import asc, desc, exists, func, or_
 from sqlalchemy.orm import Session
 
 from ..models import (
+    AgentLocationGroup,
     AmenityMaster,
     City,
     District,
     DistrictMaster,
     Locality,
+    LocalityAlias,
     PhysicalProperty,
     Postcode,
     PropertyListing,
@@ -33,6 +35,7 @@ from .search_query import (
     apply_property_type_condition,
     canonical_property_type_label,
     escape_like_term,
+    expand_location_synonyms,
     parse_search_query,
     relevance_score_expr,
 )
@@ -101,6 +104,10 @@ def apply_listing_filters(
     locality: str | None = None,
     city: str | None = None,
     pincode: str | None = None,
+    state_id: int | None = None,
+    district_id: int | None = None,
+    city_id: int | None = None,
+    locality_id: int | None = None,
     bedrooms: int | None = None,
     bedrooms_min: int | None = None,
     min_price_paise: int | None = None,
@@ -118,24 +125,57 @@ def apply_listing_filters(
         q = q.filter(PropertyListing.construction_status == construction_status)
     if furnishing is not None:
         q = q.filter(PhysicalProperty.furnishing == furnishing)
-    if state is not None and state.strip():
+    if state_id is not None:
+        q = q.filter(State.id == state_id)
+    elif state is not None and state.strip():
         st = state.strip()
-        like_state = f"%{escape_like_term(st)}%"
-        q = q.filter(
-            or_(
-                State.name.ilike(like_state, escape="\\"),
-                func.lower(State.code) == st.lower(),
-            )
-        )
-    if district is not None and district.strip():
-        like_dist = f"%{escape_like_term(district.strip())}%"
-        q = q.filter(District.name.ilike(like_dist, escape="\\"))
-    if locality is not None and locality.strip():
-        like_loc = f"%{escape_like_term(locality.strip())}%"
-        q = q.filter(effective_loc.ilike(like_loc, escape="\\"))
-    if city is not None and city.strip():
-        like_city = f"%{escape_like_term(city.strip())}%"
-        q = q.filter(City.name.ilike(like_city, escape="\\"))
+        st_conds = []
+        for syn in expand_location_synonyms(st):
+            like_state = f"%{escape_like_term(syn)}%"
+            st_conds.append(State.name.ilike(like_state, escape="\\"))
+            st_conds.append(func.lower(State.code) == syn.lower())
+        if st.upper() in {"TS", "TG"}:
+            st_conds.append(func.upper(State.code).in_(("TS", "TG")))
+        q = q.filter(or_(*st_conds))
+    if district_id is not None:
+        q = q.filter(District.id == district_id)
+    elif district is not None and district.strip():
+        dist_conds = [
+            District.name.ilike(f"%{escape_like_term(syn)}%", escape="\\")
+            for syn in expand_location_synonyms(district.strip())
+        ]
+        q = q.filter(or_(*dist_conds))
+    if locality_id is not None:
+        q = q.filter(Locality.id == locality_id)
+    elif locality is not None and locality.strip():
+        loc_raw = locality.strip()
+        loc_conds = []
+        for syn in expand_location_synonyms(loc_raw):
+            like_loc = f"%{escape_like_term(syn)}%"
+            alias_key = re.sub(r"[^a-z0-9]", "", syn.lower())
+            loc_conds.extend([
+                effective_loc.ilike(like_loc, escape="\\"),
+                Locality.name.ilike(like_loc, escape="\\"),
+                PhysicalProperty.sub_locality.ilike(like_loc, escape="\\"),
+                Village.name.ilike(like_loc, escape="\\"),
+                Taluk.name.ilike(like_loc, escape="\\"),
+            ])
+            if alias_key:
+                loc_conds.append(
+                    exists().where(
+                        LocalityAlias.locality_id == Locality.id,
+                        LocalityAlias.alias_key == alias_key,
+                    )
+                )
+        q = q.filter(or_(*loc_conds))
+    if city_id is not None:
+        q = q.filter(City.id == city_id)
+    elif city is not None and city.strip():
+        city_conds = [
+            City.name.ilike(f"%{escape_like_term(syn)}%", escape="\\")
+            for syn in expand_location_synonyms(city.strip())
+        ]
+        q = q.filter(or_(*city_conds))
     if pincode is not None and pincode.strip():
         q = q.filter(Postcode.pincode == pincode.strip())
     if bedrooms is not None:
@@ -289,6 +329,54 @@ def attach_media_metadata(db: Session, cards: list[dict]) -> list[dict]:
         return cards
     ids = [c["listing_id"] for c in cards]
     return attach_covers(cards, fetch_cover_map(db, ids), fetch_photo_count_map(db, ids))
+
+
+def attach_own_listing_flags(
+    db: Session, cards: list[dict], *, viewer_user_id: int | None
+) -> list[dict]:
+    """Annotate listing cards with ``own_listing`` from authoritative DB owner IDs.
+
+    Never exposes raw owner user IDs; guests and missing/diverged rows get ``False``.
+    Does not alter visibility or ranking.
+    """
+    if not cards or viewer_user_id is None:
+        return cards
+    ids = [int(c["listing_id"]) for c in cards]
+    own_ids = {
+        int(lid)
+        for (lid,) in db.query(PropertyListing.id)
+        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
+        .filter(
+            PropertyListing.id.in_(ids),
+            PropertyListing.user_id == viewer_user_id,
+            PhysicalProperty.user_id == viewer_user_id,
+        )
+        .all()
+    }
+    for card in cards:
+        card["own_listing"] = int(card["listing_id"]) in own_ids
+    return cards
+
+
+def attach_own_listing_flag_to_detail(
+    db: Session, detail: dict, listing_id: int, *, viewer_user_id: int | None
+) -> dict:
+    """Annotate a listing detail dict with ``own_listing`` from authoritative DB owner IDs."""
+    if viewer_user_id is None:
+        detail["own_listing"] = False
+        return detail
+    row = (
+        db.query(PropertyListing.user_id, PhysicalProperty.user_id)
+        .join(PhysicalProperty, PhysicalProperty.id == PropertyListing.physical_property_id)
+        .filter(PropertyListing.id == listing_id)
+        .first()
+    )
+    detail["own_listing"] = bool(
+        row is not None
+        and int(row[0]) == int(viewer_user_id)
+        and int(row[1]) == int(viewer_user_id)
+    )
+    return detail
 
 
 def attach_dealer_contact_access(
@@ -596,10 +684,15 @@ def search_suggestions(
             "state": st_name,
         })
 
+    syns = expand_location_synonyms(cleaned)
+    dist_syn_conds = [
+        func.lower(DistrictMaster.name).like(f"%{escape_like_term(s.lower())}%", escape="\\")
+        for s in syns
+    ]
     dist_q = (
         db.query(DistrictMaster.name, State.name)
         .join(State, DistrictMaster.state_id == State.id)
-        .filter(DistrictMaster.is_active.is_(True), func.lower(DistrictMaster.name).like(f"%{esc}%", escape="\\"))
+        .filter(DistrictMaster.is_active.is_(True), or_(*dist_syn_conds))
     )
     if state and state.strip():
         dist_q = dist_q.filter(func.lower(State.name) == state.strip().lower())
@@ -613,7 +706,49 @@ def search_suggestions(
             "district": dist_name,
         })
 
+    # Master PIN/locality groups so suburbs (e.g. Tambaram, Medavakkam, Whitefield)
+    # and PIN codes appear even when there are zero live listings yet.
+    alg_syn_conds = [
+        or_(
+            func.lower(AgentLocationGroup.primary_name).like(f"%{escape_like_term(s.lower())}%", escape="\\"),
+            AgentLocationGroup.pincode.like(f"{escape_like_term(s)}%", escape="\\"),
+        )
+        for s in syns
+    ]
+    alg_q = db.query(AgentLocationGroup).filter(
+        AgentLocationGroup.is_active.is_(True),
+        or_(*alg_syn_conds),
+    )
+    if state and state.strip():
+        alg_q = alg_q.filter(func.lower(AgentLocationGroup.state) == state.strip().lower())
+    if district and district.strip():
+        alg_q = alg_q.filter(func.lower(AgentLocationGroup.district) == district.strip().lower())
+    for grp in alg_q.order_by(AgentLocationGroup.primary_name.asc()).limit(4).all():
+        loc_label = ", ".join(p for p in (grp.primary_name, grp.district, grp.state) if p)
+        _push({
+            "kind": "LOCATION",
+            "label": loc_label or grp.pincode,
+            "subtitle": f"Location · {grp.pincode}" if grp.pincode else "Location",
+            "query": grp.primary_name or grp.pincode,
+            "state": grp.state,
+            "district": grp.district,
+            "city": grp.city,
+            "locality": grp.primary_name,
+            "pincode": grp.pincode,
+        })
+
     effective_loc = _effective_locality_expr()
+    loc_conds = []
+    for s in syns:
+        se = escape_like_term(s)
+        loc_conds.extend([
+            effective_loc.ilike(f"%{se}%", escape="\\"),
+            Locality.name.ilike(f"%{se}%", escape="\\"),
+            PhysicalProperty.sub_locality.ilike(f"%{se}%", escape="\\"),
+            City.name.ilike(f"%{se}%", escape="\\"),
+            District.name.ilike(f"%{se}%", escape="\\"),
+            Postcode.pincode.like(f"{se}%", escape="\\"),
+        ])
     loc_q = (
         _visible(_location_joins(
             db.query(
@@ -624,14 +759,7 @@ def search_suggestions(
                 Postcode.pincode.label("pincode"),
             ).select_from(PropertyListing)
         ))
-        .filter(
-            or_(
-                effective_loc.ilike(f"%{esc}%", escape="\\"),
-                City.name.ilike(f"%{esc}%", escape="\\"),
-                District.name.ilike(f"%{esc}%", escape="\\"),
-                Postcode.pincode.like(f"{esc}%"),
-            )
-        )
+        .filter(or_(*loc_conds))
     )
     if state and state.strip():
         loc_q = loc_q.filter(func.lower(State.name) == state.strip().lower())

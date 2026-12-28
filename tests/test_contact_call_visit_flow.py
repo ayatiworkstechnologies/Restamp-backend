@@ -92,9 +92,10 @@ def test_own_listing_is_flagged_and_lead_contact_shape_is_unchanged(client):
     lid, _, phone = _listing(session, "Self Owner")
     h = _owner_in_buyer_mode(c, phone)
     r = c.post(f"/buyer/listings/{lid}/contact", headers=h)
-    _b = r.json()  # Phase 3 adds unlock_status (OWN_LISTING: nothing consumed)
-    assert r.status_code == 200 and {k: _b[k] for k in ("phone", "owner_name", "own_listing")} == {"phone": phone, "owner_name": "Self Owner", "own_listing": True}
-    assert _b["unlock_status"] == "OWN_LISTING" and _b["credit_balance"] is None
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }
     # Owner -> buyer lead contact keeps its phone-only response.
     hb, _ = _buyer(c)
     lead = c.post("/buyer/enquiries", json={"property_listing_id": lid, "message": "hi"}, headers=hb).json()
@@ -159,7 +160,10 @@ def test_calls_on_your_own_listing_are_not_tracked(client):
     lid, _, phone = _listing(session, "Own Caller")
     h = _owner_in_buyer_mode(c, phone)
     r = c.post(f"/buyer/listings/{lid}/call-events", headers=h)
-    assert r.status_code == 422 and r.json()["detail"] == "Cannot record a call on your own listing"
+    assert r.status_code == 403 and r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }
 
 
 # --- Site visits ----------------------------------------------------------------------

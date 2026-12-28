@@ -23,7 +23,7 @@ def test_catalogue_lists_four_restamp_plans(client):
     c, _ = client
     items = c.get("/buyer/plans").json()["items"]
     assert [(i["name"], i["price_paise"], i["duration_days"], i["lead_limit"]) for i in items] == [
-        ("RESTAMP FREE", 0, 15, 3),
+        ("RESTAMP FREE", 0, None, 3),
         ("RESTAMP PLUS", 149900, 30, 10),
         ("RESTAMP PRO", 249900, 60, 30),
         ("RESTAMP UNLIMITED", 499900, 90, None),
@@ -92,8 +92,9 @@ def test_free_and_unknown_codes_cannot_be_purchased(client):
 
 
 def test_owner_viewing_own_listing_gets_number_without_lead_or_quota(client):
-    """An owner switched to BUYER mode revealing their OWN listing gets their
-    number back (200) — no 422, no lead, no audit, no quota use."""
+    """Updated policy: an owner switched to BUYER mode revealing their OWN
+    listing is refused with 403 OWN_PROPERTY_ACTION_BLOCKED — no phone reveal,
+    no lead, no audit, no quota use."""
     from tests.test_owner_leads import enquiry_count, owner_header
 
     c, session = client
@@ -102,8 +103,11 @@ def test_owner_viewing_own_listing_gets_number_without_lead_or_quota(client):
     grant_test_role(c, uid, "BUYER")
     assert c.post("/users/me/role", json={"role": "BUYER"}, headers=h).status_code == 200
     r = _reveal(c, h, lid)
-    assert r.status_code == 200, r.text
-    assert r.json()["phone"] == phone
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == {
+        "code": "OWN_PROPERTY_ACTION_BLOCKED",
+        "message": "You cannot perform this action on your own property.",
+    }
     assert enquiry_count(session, uid, lid) == 0
     assert audit_count(session, uid, lid) == 0
     assert c.get("/buyer/plan", headers=h).json()["leads_used"] == 0

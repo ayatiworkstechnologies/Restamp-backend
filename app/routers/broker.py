@@ -42,7 +42,7 @@ from sqlalchemy.orm import Session
 from .. import schemas
 from ..config import DEALER_UNAVAILABLE_MESSAGE, dealer_enabled
 from ..db import get_db
-from ..deps import require_broker
+from ..deps import ensure_not_own_listing, require_broker
 from ..security import ensure_active_user, get_current_user_id
 from ..services import agent_plans as agent_plan_svc
 from ..services import agent_pricing as agent_pricing_svc
@@ -272,6 +272,7 @@ def list_broker_listings(
     if count_only:
         return schemas.ListingsResponse(items=[], page=page, page_size=page_size, total=total)
     items = listing_svc.attach_media_metadata(db, cards)
+    items = listing_svc.attach_own_listing_flags(db, items, viewer_user_id=broker_id)
     items = listing_svc.attach_dealer_contact_access(db, items, broker_id=broker_id)
     return schemas.ListingsResponse(
         items=items,
@@ -294,6 +295,7 @@ def get_broker_listing(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     detail["cover_image_url"] = listing_svc.fetch_cover_map(db, [listing_id]).get(listing_id)
     listing_svc.attach_dealer_contact_access_to_detail(db, detail, listing_id, broker_id=broker_id)
+    listing_svc.attach_own_listing_flag_to_detail(db, detail, listing_id, viewer_user_id=broker_id)
     if detail.get("contact_accessible"):
         listing_svc.attach_exact_location(db, detail, listing_id)
     else:
@@ -312,6 +314,7 @@ def get_broker_similar(
     cards = listing_svc.find_similar(db, listing_id, limit=limit)
     if cards is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    cards = listing_svc.attach_own_listing_flags(db, cards, viewer_user_id=broker_id)
     return listing_svc.attach_dealer_contact_access(db, cards, broker_id=broker_id)
 
 
@@ -327,16 +330,9 @@ def reveal_broker_listing_contact(
     property's PIN group. Never consumes Buyer credits."""
     rl_svc.comm_limit(db, "listing_contact", broker_id, request)
     owner_id, owner_phone = contact_svc.find_owner(db, listing_id)
+    ensure_not_own_listing(owner_id, broker_id)
     owner_name = listing_svc._safe_owner_name(db, owner_id)
     posted_as = contact_svc.listing_posted_as(db, listing_id)
-    if owner_id == broker_id:
-        return schemas.ListingContactRevealOut(
-            phone=owner_phone,
-            owner_name=owner_name,
-            posted_as=posted_as,
-            own_listing=True,
-            unlock_status="OWN_LISTING",
-        )
     agent_plan_svc.ensure_listing_in_plan(db, broker_id, listing_id)
     phone, _audit = contact_svc.reveal_contact(db, broker_id, listing_id)
     enquiry_svc.create_enquiry(db, broker_id, listing_id, None, source_role="BROKER")
