@@ -20,6 +20,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -44,15 +45,51 @@ _MAX_MEM = 64 * 1024 * 1024
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.@+-]{2,190}$")
 _SPECIAL_RE = re.compile(r"[^A-Za-z0-9\s]")
+# Default bootstrap allowlist used ONLY when RESTAMP_AUTHORIZED_ADMIN_EMAILS
+# is unset. Subsequent admins provisioned by an authorized active SUPER_ADMIN
+# (via POST /admin/staff or scripts/create_admin_staff.py) are authorized by
+# the operator's live DB permissions rather than this single-email constant.
 AUTHORIZED_ADMIN_EMAIL = "s.roshan0202@gmail.com"
+AUTHORIZED_ADMIN_EMAILS_ENV = "RESTAMP_AUTHORIZED_ADMIN_EMAILS"
 
 _DUMMY_SALT = b"restamp-admin-dummy-salt"
 
 
+def authorized_admin_emails() -> tuple[str, ...]:
+    """Normalized emails allowed for out-of-band bootstrap / allowlist checks.
+
+    Reads comma-separated emails from RESTAMP_AUTHORIZED_ADMIN_EMAILS when set
+    (failing closed if set with no valid entries). When unset, preserves the
+    single legacy default AUTHORIZED_ADMIN_EMAIL for backward compatibility.
+    """
+    raw = os.environ.get(AUTHORIZED_ADMIN_EMAILS_ENV)
+    if raw is None or raw == "":
+        return (AUTHORIZED_ADMIN_EMAIL.strip().lower(),)
+    if not raw.strip():
+        return ()
+    emails: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if cleaned and _USERNAME_RE.match(cleaned) and cleaned not in seen:
+            seen.add(cleaned)
+            emails.append(cleaned)
+    return tuple(emails)
+
+
 def is_authorized_admin_email(email: str | None) -> bool:
-    """Return True only for the single normalized authorized Admin email."""
+    """Return True only when the normalized email is in authorized_admin_emails()."""
     normalized = str(email or "").strip().lower()
-    return bool(normalized) and hmac.compare_digest(normalized, AUTHORIZED_ADMIN_EMAIL)
+    if not normalized:
+        return False
+    allowed = authorized_admin_emails()
+    if not allowed:
+        return False
+    matched = False
+    for candidate in allowed:
+        if hmac.compare_digest(normalized, candidate):
+            matched = True
+    return matched
 
 
 def _utcnow_naive() -> datetime:
@@ -217,6 +254,19 @@ def set_admin_credentials(
     admin_acct = db.get(AdminAccount, target_user_id)
     if admin_acct is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if actor_admin_id is not None and actor_admin_id != target_user_id:
+        actor_user = db.get(User, actor_admin_id)
+        actor_acct = db.get(AdminAccount, actor_admin_id)
+        if (
+            actor_user is None
+            or actor_user.status != "active"
+            or actor_acct is None
+            or not admin_rbac.has_permission(actor_acct.admin_role, "settings.manage_team")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="settings.manage_team permission required",
+            )
     if actor_admin_id is None and not is_authorized_admin_email(norm_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
